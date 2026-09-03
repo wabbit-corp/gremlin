@@ -1,6 +1,6 @@
 # Gremlin design
 
-Status: proposed design, version 0.1  
+Status: proposed design, version 0.2
 Date: 2026-09-03
 
 ## 1. Summary
@@ -11,9 +11,10 @@ alongside a Git repository.
 
 Gremlin has two persistent layers:
 
-1. Immutable, signed event files are the canonical source of truth. In a private
-   repository their payloads are encrypted. The files are designed to merge in
-   Git without sharing one append target.
+1. Immutable, signed events stored as Git objects behind dedicated Gremlin refs
+   are the canonical source of truth. In a private repository their payloads
+   are encrypted. Per-replica append refs avoid one shared mutation target and
+   keep Gremlin operations out of the source working tree.
 2. A local, untracked SQLite database is a queryable materialized view. Private
    repositories use SQLCipher. The database can always be rebuilt from the
    events and snapshots and is never part of the Git interchange format.
@@ -33,9 +34,10 @@ and locking boundaries portable to Windows.
 - Keep private issue-tracking and agent-working data safe when a repository is
   public or copied by an untrusted party.
 - Work without a hosted service or network connection.
-- Support several Gremlin processes in one checkout, including at least eight
-  coding agents performing short concurrent operations.
-- Make Git merges routine by avoiding a shared append-only text file.
+- Support several Gremlin processes in one repository, including at least eight
+  coding agents operating from the same checkout or independent worktrees.
+- Keep ordinary source branches and working trees clean while using Git's
+  object storage and transfer protocol for Gremlin state.
 - Preserve the author and causal history of every mutation.
 - Make database loss, corruption, and staleness recoverable by replay.
 - Use ordinary OpenSSH Ed25519 keys as identities.
@@ -53,7 +55,8 @@ and locking boundaries portable to Windows.
 - Gremlin does not provide a globally witnessed transparency log. A new clone
   cannot independently detect a repository-wide rollback without an external
   anchor.
-- Gremlin does not automatically create Git commits, push, pull, or resolve
+- Gremlin creates internal Git objects and refs for its own protocol, but does
+  not create source-branch commits, automatically contact remotes, or resolve
   source-code conflicts.
 - Version 1 does not implement per-secret recipient groups, a FUSE mount, a
   graphical interface, or a hosted synchronization service.
@@ -67,6 +70,9 @@ and locking boundaries portable to Windows.
 - **Agent ID**: a caller-supplied name identifying one agent instance operating
   under a trusted identity. It is provenance and coordination metadata, not a
   cryptographic credential.
+- **Replica ID**: a random identifier for one local Gremlin ref writer. It
+  prevents independent clones or devices using the same identity from sharing
+  an append target. It is neither a person nor an authorization credential.
 - **Repository ID**: a random 128-bit identifier created by `gremlin init` and
   stored in the repository. It remains stable when the repository moves or its
   remotes change.
@@ -76,6 +82,8 @@ and locking boundaries portable to Windows.
 - **Trust event**: a public, signed change to recipients, roles, or encryption
   epochs. Wrapped secrets inside it remain encrypted.
 - **Data event**: an immutable, signed mutation to repository content.
+- **Lease**: signed, expiring coordination state stored under a replaceable Git
+  ref; unlike a data event, routine renewal is not permanent history.
 - **Data frontier**: the set of maximal data-event IDs known at a point in time.
 - **Materialized database**: the SQLite/SQLCipher projection built by replaying
   canonical data.
@@ -99,9 +107,12 @@ At process startup Gremlin ensures the following local layout exists:
     <repository-id>/
       anchor.json
       preferences.json
+      write.lock
+      replicas/
+        <replica-id>.json
       worktrees/
         <worktree-id>/
-          write.lock
+          db.lock
 ```
 
 If `id_default` does not exist, Gremlin creates an Ed25519 key in OpenSSH
@@ -139,53 +150,54 @@ Gremlin asks Git for the enclosing worktree root, equivalent to
 directories because worktrees and submodules may use `.git` files.
 
 - A submodule is an independent repository when Gremlin runs inside it.
-- Each worktree has its own `.gremlin/db.sqlite3`, but tracked configuration
-  gives worktrees of the same repository the same repository ID.
+- Each worktree has its own `.gremlin/db.sqlite3`, while signed bootstrapping
+  state in Gremlin's trust refs gives every worktree the same repository ID.
 - Local runtime state derives a worktree ID from Git's resolved worktree Git
-  directory. This scopes writer locking without creating tracked files.
+  directory. Database locking is worktree-scoped; canonical ref mutation uses a
+  repository-wide lock shared by all worktrees through the common Git directory.
 - A directory outside a Git worktree produces a structured error.
 
-Global initialization is automatic. Repository initialization is not:
-`gremlin init` is the only version-1 command that creates `REPO/.gremlin`.
-Other repository commands explain that initialization is required.
+Global initialization is automatic. `gremlin init` creates a new Gremlin
+repository. `gremlin sync pull` may bootstrap an existing Gremlin repository
+from a remote without first creating a competing local trust root. Other
+repository commands explain which of those operations is required.
 
 ### 5.4 Repository layout
 
 ```text
 REPO/.gremlin/
-  format.json
-  trust/
-    root.json
-    events/
-      <trust-event-id>.json
-  events/
-    loose/
-      <first-two-id-characters>/
-        <data-event-id>.json
-    packs/
-      <pack-id>.json
-  snapshots/
-    <snapshot-id>.json
   db.sqlite3
+
+COMMON-GIT-DIR/gremlin/
+  config.json
+  replicas/
+    <replica-id>.json
+
+refs/gremlin/
+  data/<replica-id>
+  trust/<replica-id>
+  leases/<resource-id>/<claimant-id>
+  snapshots/<snapshot-id>
+
+refs/gremlin-remotes/<remote>/
+  data/...
+  trust/...
+  leases/...
+  snapshots/...
 ```
 
-`db.sqlite3`, `db.sqlite3-wal`, `db.sqlite3-shm`, and transient journal files
-are locally excluded through `.git/info/exclude`. Lock files live under
-`~/.gremlin`, not in the repository. Gremlin does not add the database to the
-repository's `.gitignore`, and it never excludes canonical records.
-There is deliberately no plaintext password file: `trust/root.json` and the
-signed files under `trust/events` are the versioned password-envelope record.
+The entire worktree `.gremlin/` runtime directory is locally excluded through
+the common Git `info/exclude`; Gremlin does not edit `.gitignore`. Nothing under
+`REPO/.gremlin` is canonical or transferred. Lock and preference files live
+under `~/.gremlin` or the common Git directory and are likewise not committed.
 
-`format.json` contains only public bootstrapping information:
-
-- format and minimum-reader versions;
-- repository ID;
-- `private` or `public` visibility;
-- initial trust-root ID;
-- feature flags.
-
-Security-sensitive changes are trust events, not unsigned edits to
-`format.json`.
+There is deliberately no plaintext password file. The self-signed trust-root
+event and later trust events are Git objects reachable from `refs/gremlin/trust`
+and together form the versioned password-envelope record. The root event
+contains the public bootstrapping information: format and minimum-reader
+versions, repository ID, visibility, initial feature flags, and initializing
+identity. Security-sensitive configuration changes are later signed trust
+events.
 
 ## 6. Cryptographic design
 
@@ -269,10 +281,11 @@ suite, nonce, and ciphertext.
 
 1. a repository ID;
 2. epoch zero and its random epoch secret;
-3. a self-signed `trust/root.json` naming the initializing identity;
+3. a self-signed trust-root event naming the initializing identity;
 4. an encrypted key bundle for that identity;
 5. the initial empty data frontier;
-6. the database and schema.
+6. an initial trust commit and per-replica trust ref;
+7. the database and schema.
 
 Possession of a repository checkout does not imply trust. Data mutations are
 accepted only when signed by an identity authorized by the referenced trust
@@ -376,12 +389,12 @@ explicit trusted import.
 ### 7.6 Concurrent trust changes
 
 Trust events form their own parent-linked DAG. Local locking prevents concurrent
-governance transitions in one checkout, but two Git branches can still create
-siblings. Gremlin does not silently choose between competing trust heads. With
-more than one trust head it permits safe inspection but refuses new mutations
-until `gremlin admin reconcile` creates a signed join transition. Reconciliation
-shows the effective recipients and roles from each branch and normally creates
-a fresh epoch.
+governance transitions in one shared repository, but independent replicas can
+still create siblings. Gremlin does not silently choose between competing trust
+heads. With more than one trust head it permits safe inspection but refuses new
+mutations until `gremlin admin reconcile` creates a signed join transition.
+Reconciliation shows the effective recipients and roles from each head and
+normally creates a fresh epoch.
 
 ### 7.7 Rollback detection
 
@@ -419,19 +432,29 @@ This mechanism has intentional limits:
   replayed.
 - Deleting or modifying both the checkout and `~/.gremlin` defeats the local
   check.
-- Checking out an intentionally old Git commit triggers rollback protection;
-  use explicit historical mode.
+- Replacing local Gremlin refs with intentionally old refs triggers rollback
+  protection; use explicit historical mode.
 - A transparency service or a separately synchronized signed anchor would be
   required for stronger cross-machine guarantees.
 
 ## 8. Canonical event model
 
-### 8.1 One operation, one file
+### 8.1 One operation, one Git commit
 
-Every successful mutation produces a new file under `events/loose`. No process
-appends to a shared JSONL file. A random encryption nonce makes otherwise
-identical operations distinct, and content-addressed filenames prevent silent
-replacement.
+Every successful durable mutation produces a Git commit whose tree contains a
+single canonical event envelope blob. The commit is reachable from the current
+replica's `refs/gremlin/data/<replica-id>` or
+`refs/gremlin/trust/<replica-id>` append ref. A random encryption nonce makes
+otherwise identical operations distinct. The protocol event ID remains the
+SHA-256 digest of the signed envelope and is independent of whether the
+repository uses SHA-1 or SHA-256 Git object IDs.
+
+The commit parents are the Git commits containing the causal parent events. A
+normal event therefore advances its replica ref with a compare-and-swap update
+while joining every event head it observed. Concurrent replicas append to
+different refs and do not contend on a shared branch. Git author, committer, and
+message fields use non-sensitive protocol-neutral values; the signed envelope,
+not Git commit metadata, is authoritative for actor and time.
 
 A data event contains:
 
@@ -443,8 +466,9 @@ A data event contains:
 
 The payload contains the operation type, entity/stream ID, entity parents,
 timestamp, schema version, optional agent ID, and operation-specific data.
-Claims require the agent ID; other mutations record it whenever the caller
-provides one.
+Durable claim acquisition and release audit events require the agent ID; other
+mutations record it whenever the caller provides one. Lease renewal itself is
+kept in the separate lease ref plane described below.
 
 ### 8.2 Replay and conflicts
 
@@ -466,18 +490,16 @@ the materialized view and reported; they are never silently ignored.
 
 `gremlin admin gc` initially means compaction, not erasure:
 
-- verify all loose events and the current database;
-- pack older immutable event envelopes into a content-addressed JSON pack with
-  an index;
-- write a signed, encrypted snapshot containing materialized state, entity
-  heads, data frontier, and the covered event IDs;
-- delete loose copies only after pack and snapshot verification;
+- verify all reachable event objects and the current database;
+- write a signed, encrypted snapshot object containing materialized state,
+  entity heads, data frontier, and the covered event IDs;
+- advance a `refs/gremlin/snapshots/<snapshot-id>` ref only after verification;
+- optionally repack Git objects using Git's own packing machinery;
 - retain trust events independently.
 
-Packed events retain their original IDs and signatures. If a Git merge
-resurrects a loose copy, replay recognizes it as a duplicate. Git history still
-contains pre-GC files, so GC reduces current-tree size but is not secure
-deletion.
+Snapshots retain covered event IDs and signatures. Git object pruning is never
+treated as secure deletion, and Gremlin does not make an event unreachable
+until the configured retention policy and every retained snapshot permit it.
 
 Future GC may drop old payloads and epoch secrets only under an explicit
 history-retention policy. That is outside version 1.
@@ -486,11 +508,11 @@ history-retention policy. That is outside version 1.
 
 ### 9.1 Local writer serialization
 
-All mutations use an OS advisory lock at
-`~/.gremlin/repos/<repository-id>/worktrees/<worktree-id>/write.lock`. Processes
-in one checkout therefore serialize, while independent worktrees retain
-independent databases and locks. POSIX uses `flock`-equivalent semantics;
-Windows uses `LockFileEx`-equivalent semantics. The OS releases the lock when a
+Canonical mutations use an OS advisory lock at
+`~/.gremlin/repos/<repository-id>/write.lock`, shared by every worktree attached
+to the same common Git directory. Each materialized database additionally uses
+its worktree-specific `db.lock`. POSIX uses `flock`-equivalent semantics;
+Windows uses `LockFileEx`-equivalent semantics. The OS releases the locks when a
 process exits. Lock acquisition uses bounded exponential backoff with jitter
 and a default 30-second deadline. The deadline is configurable for agent
 workloads.
@@ -498,25 +520,55 @@ workloads.
 The critical section is intentionally short:
 
 1. acquire the lock;
-2. rescan and replay newly visible events;
+2. rescan Gremlin refs and replay newly visible events;
 3. validate the command against current entity and trust heads;
 4. construct, encrypt, and sign the event;
-5. write it to a temporary file in the destination directory;
-6. `fsync` the file, atomically rename it, and `fsync` the directory;
+5. write the event blob, tree, and commit through Git's object plumbing;
+6. advance the local replica ref with compare-and-swap `git update-ref`;
 7. apply the event in one database transaction;
 8. commit and release the lock.
 
-Canonical event durability happens before the database transaction. A crash
+Canonical ref durability happens before the database transaction. A crash
 between steps 6 and 7 leaves a valid unapplied event, which the next invocation
-replays. The reverse inconsistency—a committed database transaction with no
-event—cannot occur through Gremlin.
+replays. Unreferenced objects left by a crash before step 6 are harmless and may
+later be pruned by Git. The reverse inconsistency—a committed database
+transaction with no referenced event—cannot occur through Gremlin.
 
-Eight agents may queue briefly on the lock, but they neither corrupt a shared
-append file nor lose updates. Independent Git worktrees do not share the
-worktree database or mutation lock; their events merge later and may expose
-real semantic conflicts.
+Eight agents may queue briefly on the repository lock, but they neither corrupt
+a shared append target nor lose updates. Independent worktrees have separate
+database projections while seeing canonical ref updates immediately through
+the common Git directory. Independent clones converge only after explicit
+synchronization and may expose real semantic conflicts.
 
-### 9.2 SQLite policy
+### 9.2 Signed lease plane
+
+Claims are operational leases rather than ordinary durable entity state. Each
+claimant owns a ref under
+`refs/gremlin/leases/<issue-id>/<claimant-id>`. The referenced object is signed
+by a trusted identity and binds the repository, issue, identity fingerprint,
+agent ID, issued time, expiry, and a monotonic renewal counter. Renewal updates
+that claimant's ref instead of appending a permanent data event. Claim
+acquisition and release may emit compact durable audit events, but routine
+heartbeats do not grow issue history.
+
+Processes sharing a common Git directory see lease ref changes immediately and
+claim atomically under the repository lock. Independent clones cannot have a
+globally atomic offline claim. After synchronization, concurrent live leases
+make the claim `contested`; every reader chooses the same provisional winner by
+lexicographically smallest signed lease-event ID while retaining and reporting
+all contenders. A losing agent must stop or explicitly reclaim after the other
+lease expires. CLI output distinguishes `local`, `synchronized`, and
+`contested` claim state rather than promising stronger coordination than the
+transport provides.
+
+Lease time is advisory, not an authorization decision. Version 1 caps requested
+durations, rejects implausibly future issue times within a bounded clock-skew
+policy, and shows the signing identity whenever clock validity is uncertain.
+Release writes a signed terminal lease before eventual garbage collection so a
+stale fetched live lease cannot immediately resurrect. Sync fetches lease refs
+with pruning only after their terminal state has been observed.
+
+### 9.3 SQLite policy
 
 Because the database is a local cache rather than a Git artifact, version 1 uses
 WAL mode for better read/write overlap. SQLCipher encrypts database page data in
@@ -535,7 +587,7 @@ SQLCipher key/rekey C API with byte buffers, and the first operation after open
 sets the key. Private mode verifies that the connection is using SQLCipher and
 performs a schema read before proceeding.
 
-### 9.3 Database recovery
+### 9.4 Database recovery
 
 The database stores its schema version, repository ID, active epoch, applied
 event IDs, and data frontier. At startup Gremlin compares these with canonical
@@ -598,19 +650,28 @@ Gremlin does not provide an untyped "AI memory" table. Agent-created knowledge
 uses issues, documents, tags, comments, relations, claims, and references. Every
 mutation carries actor/event provenance.
 
-An issue claim is the synchronization primitive for concurrent agents. It names
+An issue claim is the coordination primitive for concurrent agents. It names
 the claiming identity and agent ID and has an expiry time; `issue release` ends
-it early. The default duration is two hours, `--for` overrides it, and issue
-activity carrying the same identity and agent ID renews it. Claims are advisory
-rather than security locks, and an expired claim may be replaced. Comments and
-issue relations carry handoff context. There is no first-class session entity
-or telemetry stream in version 1.
+it early. The default duration is two hours, `--for` overrides it within a
+configured cap, and issue activity carrying the same identity and agent ID
+renews its lease ref. Claims are advisory rather than security locks, and an
+expired claim may be replaced. They are atomic only among processes sharing a
+common Git directory; synchronized independent clones may discover a contested
+claim as described in section 9.2. Comments and issue relations carry handoff
+context. There is no first-class session entity or telemetry stream in version
+1.
 
 `issue claim` requires an agent ID resolved from `--agent-id` or
 `GREMLIN_AGENT_ID`. The ID is included in the signed, encrypted payload and is
 scoped to the signing identity: two trusted identities may use the same local
 agent name without becoming the same claimant. Release and automatic renewal
 must match both fields. An agent ID is not accepted as authorization by itself.
+
+`issue ready` returns open issues whose blocking dependencies are complete and
+which have no uncontested live claim by another claimant. `issue claim` without
+an explicit issue atomically chooses from the same ready query in the shared
+local repository. Filters and ordering are explicit and deterministic so racing
+local agents receive different work when enough ready issues exist.
 
 Agent runtimes must not assume that exporting an environment variable in one
 short-lived shell affects later commands. They should retain a stable ID in
@@ -746,14 +807,21 @@ misread, and arbitrary Markdown does not provide a reliable issue boundary.
 
 `gremlin issue add` creates exactly one issue. A body file or stdin supplies the
 content of that one issue; it is never interpreted as a batch. Structured JSON
-input must contain exactly one issue object. Arrays and multi-document streams
-are rejected. An agent that has found twenty issues issues twenty explicit
-`issue add` commands, so each mutation has a clear result and diagnostic.
+input to `issue add` must contain exactly one issue object. Arrays and
+multi-document streams are rejected.
 
-Some compound issues can be detected structurally—for example, a machine input
-containing several issue objects—but deciding whether prose describes one
-problem or several is semantic. Gremlin therefore defines an optional issue
-analyzer interface:
+`gremlin issue batch PATH` is a separate, deliberately plural interface. It
+accepts a versioned JSON object containing an explicit array of issue objects
+and optional relations between their caller-supplied local names. The entire
+graph is schema-validated, path-normalized, checked for dependency cycles, and
+written atomically as one event pack or not at all. It never accepts arbitrary
+Markdown and never asks a model to invent record boundaries. Thus an agent can
+create twenty known findings efficiently without accidentally treating one
+twenty-section document as twenty issues.
+
+Deciding whether prose describes one problem or several is semantic. Gremlin
+therefore defines an optional issue analyzer interface for the singular
+`issue add` path:
 
 - built-in deterministic checks report strong structural signals such as
   several title-like findings or unrelated source-anchor clusters;
@@ -797,13 +865,17 @@ gremlin init [--public] [--roles]
 gremlin status
 gremlin doctor
 gremlin cache rebuild
+gremlin sync [--remote REMOTE]
+gremlin sync pull|push [--remote REMOTE]
 gremlin grep QUERY... [--type TYPE] [--tag TAG] [--limit N]
 gremlin serve [--port PORT] [--no-open] [--write]
 
 gremlin issue add [TITLE]
+gremlin issue batch PATH
 gremlin issue list
+gremlin issue ready
 gremlin issue show|edit|comment <issue>
-gremlin issue claim <issue> [--for DURATION]
+gremlin issue claim [<issue>] [--for DURATION]
 gremlin issue release <issue>
 gremlin issue tag|untag <issue> <tag>...
 gremlin issue link|unlink <issue> <relation> <target>
@@ -868,8 +940,20 @@ output goes to stdout, diagnostics to stderr, and scripting exit statuses
 distinguish usage, repository discovery, initialization, trust, decryption,
 conflict, validation, and busy-timeout failures.
 
-Every repository command rescans and replays newly visible canonical files, so
-there is no `sync` command with misleading network implications.
+Every repository command rescans and replays locally visible Gremlin refs.
+`gremlin sync` is the only ordinary command that contacts a remote: with no
+subcommand it performs pull then push, while `sync pull` and `sync push` expose
+the halves for automation. The default remote is `origin`; no background or
+implicit network synchronization occurs.
+
+`sync pull` fetches `refs/gremlin/*` into a remote-tracking namespace, validates
+all new objects before advancing local views, and preserves concurrent replica
+heads. `sync push` publishes local replica refs with compare-and-swap behavior
+and never force-pushes trust or data refs. `gremlin init` offers to configure an
+appropriate fetch refspec, while `doctor` reports missing, overly broad, or
+force-updating refspecs. A fresh ordinary clone can run `gremlin sync pull` to
+discover and bootstrap an existing Gremlin repository without creating a new
+trust root.
 
 ### 13.1 Local web interface
 
@@ -901,23 +985,63 @@ to the browser.
 
 ## 14. Git behavior
 
-Gremlin writes canonical repository data but never stages or commits it. The
-materialized database is local runtime state and must not be committed.
+Gremlin writes its own blobs, trees, commits, and refs through Git plumbing. It
+never stages files, changes the checked-out source branch, invokes a source-tree
+merge, or automatically contacts a remote. The materialized database is local
+runtime state and must not be committed.
 
-- Loose event filenames are unique and normally merge without conflicts.
-- Concurrent semantic edits may merge at the file level and then appear as
-  explicit Gremlin conflicts during replay.
-- A fresh clone builds `db.sqlite3` from snapshots, packs, and loose events on
-  first use.
-- `gremlin doctor` detects an accidentally tracked or staged database, missing
-  causal parents, stale projections, unexpected plaintext in a private
-  database, and transient files at risk of being committed.
+- Per-replica refs make concurrent ordinary writes independent. The signed
+  event DAG, rather than a working-tree merge, exposes semantic siblings during
+  replay.
+- All attached worktrees share Gremlin refs through the common Git directory
+  and therefore see local claims and durable events without source commits.
+- Custom refs are not assumed to be fetched by ordinary `git clone`; explicit
+  `gremlin sync pull` fetches and validates them.
+- A fresh synchronized clone builds `db.sqlite3` from snapshots and reachable
+  events on first use.
+- `gremlin doctor` detects missing causal objects, stale projections, unsafe
+  refspecs, non-fast-forward remote state, unexpected plaintext in a private
+  database, and a runtime `.gremlin` directory at risk of being committed.
 - Optional hooks may run `gremlin doctor --pre-commit`, but correctness must not
   depend on hooks because Git does not clone hook configuration.
 
-Snapshots and packs limit clone-time replay cost. Deleting the local database
-or running `git clean -x` loses only the cache; the next Gremlin command rebuilds
-it.
+Snapshots and Git object packs limit replay and transfer cost. Deleting the
+worktree `.gremlin` directory or running `git clean -x` loses only that
+worktree's cache; the next Gremlin command rebuilds it from refs.
+
+### 14.1 Prior-art decision record
+
+Gremlin deliberately follows several established patterns rather than treating
+its storage design as novel:
+
+- Grite validates a Git-ref event log with a disposable per-actor materialized
+  view and distributed lease refs.
+- git-bug and Radicle validate immutable operation DAGs represented directly by
+  Git objects and refs, including deterministic causal reduction.
+- Fossil validates the boundary between synchronized immutable ticket artifacts
+  and reconstructible SQL query tables.
+- Beads and clu validate dependency-aware ready work, atomic local claims, and
+  compact agent-facing structured output.
+- Entire validates keeping full agent-session telemetry separate from durable
+  repository conclusions.
+
+Gremlin remains separate because those systems do not combine mandatory
+cryptographic authorship, encrypted canonical content safe to place beside a
+public code repository, signed recipient governance and revocation frontiers,
+documents and secrets, and source-anchor predicates that can block resolution.
+The protocol therefore uses Git for content storage and transfer but retains
+its own algorithm-versioned hashes, signatures, authorization, encryption, and
+conflict semantics.
+
+References:
+
+- [Grite](https://github.com/neul-labs/grite)
+- [git-bug data model](https://github.com/git-bug/git-bug/blob/trunk/doc/design/data-model.md)
+- [Radicle protocol](https://radicle.dev/guides/protocol)
+- [Fossil ticket system](https://www2.fossil-scm.org/home/doc/trunk/www/tickets.wiki)
+- [Beads](https://github.com/gastownhall/beads)
+- [clu](https://github.com/arjia-labs/clu)
+- [Entire](https://github.com/entireio/cli)
 
 ## 15. Haskell implementation architecture
 
@@ -938,7 +1062,11 @@ Gremlin.Crypto
 Gremlin.Trust
 Gremlin.Event.Format
 Gremlin.Event.Replay
+Gremlin.Git.Object
+Gremlin.Git.Ref
+Gremlin.Git.Sync
 Gremlin.Lock
+Gremlin.Lease
 Gremlin.Database.SQLCipher
 Gremlin.Database.Schema
 Gremlin.Database.Rebuild
@@ -947,7 +1075,6 @@ Gremlin.Domain.Document
 Gremlin.Domain.Secret
 Gremlin.Web.Server
 Gremlin.Web.Assets
-Gremlin.Git
 Gremlin.Diagnostics
 ```
 
@@ -1033,14 +1160,15 @@ Before version 1 is considered usable, tests must cover:
 - Deterministic and idempotent event replay under randomized event order.
 - Trust-chain, flat-mode, role-mode, rotation, revocation-frontier, fork, and
   rollback state-machine properties.
-- Eight or more writer processes contending in one checkout without lost or
-  partially applied operations.
+- Eight or more writer processes contending across one checkout and attached
+  worktrees without lost or partially applied operations.
 - Fault injection after every filesystem and database step in the mutation and
   rotation protocols.
 - SQLCipher verification, rekey, wrong-key behavior, integrity checks, and
   rebuild after corruption.
-- Git branch merges producing disjoint events, entity conflicts, trust forks,
-  resurrected packed events, and a stale or absent database cache.
+- Git-ref synchronization producing disjoint events, entity conflicts, trust
+  forks, contested leases, non-fast-forward refs, missing objects, and a stale
+  or absent database cache.
 - Absolute POSIX, drive-letter, UNC, symlink, `..`, worktree, and submodule path
   cases.
 - Resolution predicates after line movement, exact snippet changes, deletion,
@@ -1063,13 +1191,15 @@ Before version 1 is considered usable, tests must cover:
 - Repository discovery and safe global/repository initialization.
 - OpenSSH identity handling and libsodium conversion.
 - Signed trust root, flat trust, encrypted epoch bundles.
+- Git object/ref storage, per-replica append refs, and explicit sync.
 - SQLCipher connection verification and initial schema.
 
 ### Stage 2: canonical records
 
 - Event format, locking, atomic writes, replay, and rebuild.
-- Issues, tags, claims, relations, relative-path rewriting, source anchors, and
-  snippet validation.
+- Issues, tags, dependency-aware ready work, signed claim leases, relations,
+  relative-path rewriting, source anchors, and snippet validation.
+- Explicit structured issue batches with atomic graph validation.
 - Documents, document tags, virtual nodes, and typed references.
 - Compound-issue structural checks and the optional analyzer interface.
 - Indexed unified/issue grep and machine-readable output.
@@ -1085,7 +1215,7 @@ Before version 1 is considered usable, tests must cover:
 
 ### Stage 4: scale and portability
 
-- Signed snapshots, event packs, and `admin gc`.
+- Signed snapshots, Git object packing, and `admin gc`.
 - macOS/Linux release packaging and concurrency/fault test matrix.
 - Windows build, ACL, path, locking, and atomic-replacement verification.
 - Virtual filesystem export/import boundary; native mounts remain a later
