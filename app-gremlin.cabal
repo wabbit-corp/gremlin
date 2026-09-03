@@ -10,6 +10,10 @@ category:           Development
 build-type:         Simple
 extra-doc-files:    DESIGN.md README.md
 extra-source-files: test/fixtures/issue-batch.json
+                    assets/fonts/GUST-FONT-LICENSE.txt
+                    assets/fonts/texgyrepagella-bold.woff2
+                    assets/fonts/texgyrepagella-italic.woff2
+                    assets/fonts/texgyrepagella-regular.woff2
 
 common warnings
   ghc-options:      -Wall -Wcompat -Widentities -Wincomplete-uni-patterns
@@ -39,6 +43,7 @@ library
       Gremlin.Trust
       Gremlin.Types
       Gremlin.Web
+      Gremlin.WebAssets
   build-depends:
       aeson >= 2.2 && < 2.3,
       base >= 4.20 && < 5,
@@ -47,6 +52,7 @@ library
       bytestring >= 0.12 && < 0.13,
       containers >= 0.7 && < 0.9,
       directory >= 1.3 && < 1.4,
+      file-embed >= 0.0.16 && < 0.1,
       filelock >= 0.1 && < 0.2,
       filepath >= 1.5 && < 1.6,
       http-types >= 0.12 && < 0.13,

@@ -933,6 +933,11 @@ output goes to stdout, diagnostics to stderr, and scripting exit statuses
 distinguish usage, repository discovery, initialization, trust, decryption,
 conflict, validation, and busy-timeout failures.
 
+Structured query results use named JSON objects rather than positional arrays.
+`json` emits an array for multi-row queries and a single object for an entity
+detail view; `json-lines` emits one named object per row. Field names are stable
+within a command version so agents and scripts never need to infer column order.
+
 Every repository command rescans and replays locally visible Gremlin refs.
 `gremlin sync` is the only ordinary command that contacts a remote: with no
 subcommand it performs pull then push, while `sync pull` and `sync push` expose
@@ -956,22 +961,32 @@ loopback port, and `--no-open` prints the URL without launching a browser.
 Version 1 refuses non-loopback bind addresses.
 
 Open pages update automatically after another local Gremlin process commits a
-projection change. The projection transaction records a stable revision derived
-from its canonical data-event set. Each rendered page includes that revision and
-opens an authenticated, same-origin Server-Sent Events stream. The server checks
-the committed revision at short intervals and emits an invalidation only after
-the other process's projection transaction completes; the browser then reloads
-the page. Rebuilding an unchanged projection does not cause a refresh. This
-deliberately watches local state only. It does not fetch, poll, or otherwise
-contact a Git remote.
+projection change or advances a claim lease ref. The projection transaction
+records a stable revision derived from its canonical data-event set; the browser
+revision combines that value with the current local lease-ref tips. Each rendered
+page includes the combined revision and opens an authenticated, same-origin
+Server-Sent Events stream. The server checks it at short intervals and emits an
+invalidation only after the other process's projection transaction or lease-ref
+update completes; the browser then reloads the page. Rebuilding an unchanged
+projection does not cause a refresh. This deliberately watches local state only.
+It does not fetch, poll, or otherwise contact a Git remote.
 
 The default UI is read-only and provides:
 
-- repository status, health, and current trust summary;
-- issue lists, filters, claims, relations, source anchors, and resolution checks;
-- the virtual document tree and rendered Markdown;
+- an open-work-first repository workspace with live issue and claim counts;
+- clickable open-issue tag facets and an all-issues view;
+- issue detail pages with claims, comments, relations, source anchors, and
+  resolution context;
+- a persistent virtual document tree with a rendered page for every Markdown
+  document;
 - unified and issue-only grep;
 - secret names and descriptions, never secret values.
+
+The reading surface follows the repository-local `dtt-book` typography: bundled
+TeX Gyre Pagella for prose and headings, system sans-serif for controls, and a
+native monospace stack only for code, paths, and identifiers. Markdown is parsed
+server-side into an escaped, deliberately bounded HTML subset; user content is
+never inserted as raw HTML and no third-party browser assets are loaded.
 
 `--write` enables ordinary issue and document mutations through the same
 application service and event protocol as the CLI. It does not expose secret

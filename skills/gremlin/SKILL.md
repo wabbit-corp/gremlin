@@ -49,7 +49,9 @@ Use this sequence for coordinated work:
    states: `gremlin --agent-id ID issue edit ISSUE --status in_progress`.
 4. Record useful progress with comments or edits. Mutations made with the same
    agent ID renew that agent's existing claim.
-5. Resolve with `gremlin --agent-id ID issue resolve ISSUE`; successful
+5. For an issue with source anchors, preview resolution checks with
+   `gremlin issue lint ISSUE`.
+6. Resolve with `gremlin --agent-id ID issue resolve ISSUE`; successful
    resolution releases the matching claim. Use `issue release` when abandoning
    work and `issue reopen` if completed work becomes active again.
 
@@ -74,7 +76,8 @@ they have no hidden semantics. Valid workflow states are `backlog`, `ready`,
   compound analyzer misclassified. Do not use it to bypass issue separation.
 - Express dependencies with `issue link ISSUE blocks|depends-on TARGET`; use
   `duplicate-of`, `related-to`, or `references` when those meanings fit.
-- Run `gremlin issue lint ISSUE` after materially restructuring an issue body.
+- Run `gremlin issue lint ISSUE` after materially restructuring an issue body or
+  before resolving an issue with source anchors.
 
 Before adding or editing issue text, scan it for absolute paths. Convert paths
 inside the current repository to repository-relative paths. Do not preserve a

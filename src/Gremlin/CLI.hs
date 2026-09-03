@@ -80,17 +80,17 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
         <*> optionalText "reason" "Reason for a compound override."
         <*> optionalPositionalTitle)
   , leaf "batch" "Create an explicitly structured JSON issue graph." (IssueBatch <$> positionalPath "path" "Batch JSON file.")
-  , leaf "list" "List issues." (IssueList <$> optionalText "status" "Filter by workflow state." <*> optionalText "tag" "Filter by tag.")
-  , leaf "ready" "List unblocked, unclaimed work." (IssueReady <$> optionalText "status" "Filter by workflow state." <*> optionalText "tag" "Filter by tag.")
-  , leaf "show" "Show one issue." (IssueShow <$> issueId)
-  , leaf "edit" "Edit issue fields."
+  , leaf "list" "List issues." (IssueList <$> optionalStatus "Filter by workflow state." <*> optionalText "tag" "Filter by tag.")
+  , leaf "ready" "List unblocked, unclaimed work." (IssueReady <$> optionalStatus "Filter by workflow state." <*> optionalText "tag" "Filter by tag.")
+  , leaf "show" "Show an issue with tags, comments, relations, source anchors, and active claims." (IssueShow <$> issueId)
+  , leaf "edit" "Edit issue fields; matching agent activity renews its claim."
       (IssueEdit <$> issueId <*> optionalText "title" "New title."
         <*> optionalText "body" "New body." <*> optionalPath "body-file" "Read body from a file."
-        <*> optionalText "status" "New workflow state.")
-  , leaf "comment" "Add an issue comment."
-      (IssueComment <$> issueId <*> optionalText "message" "Comment text."
-        <*> optionalPath "file" "Read comment text from a file.")
-  , leaf "claim" "Claim an issue or atomically choose ready work."
+        <*> optionalStatus "New workflow state.")
+  , leaf "comment" "Add an issue comment; matching agent activity renews its claim."
+      (IssueComment <$> issueId <*> optionalText "message" "Comment text; mutually exclusive with --file."
+        <*> optionalPath "file" "Read comment text from a file; mutually exclusive with --message.")
+  , leaf "claim" "Claim or renew an issue, or atomically choose ready work; each signed renewal has a new ID and incremented counter."
       (IssueClaim <$> optionalPositional "issue" "Issue ID or unambiguous prefix."
         <*> defaultInt "for" "Lease duration in seconds." 7200)
   , leaf "release" "Release this agent's issue claim." (IssueRelease <$> issueId)
@@ -98,14 +98,14 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
   , leaf "untag" "Remove tags from an issue." (IssueTag False <$> issueId <*> nonEmptyArguments "tag" "Tag to remove.")
   , leaf "link" "Add an issue relation." (IssueLink True <$> issueId <*> relation <*> issueTarget)
   , leaf "unlink" "Remove an issue relation." (IssueLink False <$> issueId <*> relation <*> issueTarget)
-  , leaf "resolve" "Resolve an issue after checking required source anchors."
+  , leaf "resolve" "Resolve after source-anchor checks; preview them with `gremlin issue lint`."
       (IssueResolve <$> issueId <*> switch "force" "Override failed source predicates."
         <*> optionalText "reason" "Required reason for a forced resolution.")
   , leaf "reopen" "Reopen a resolved issue." (IssueReopen <$> issueId)
-  , leaf "lint" "Check issue structure, paths, and source anchors." (IssueLint <$> issueId)
+  , leaf "lint" "Preview issue structure, portable paths, and source-anchor resolution checks." (IssueLint <$> issueId)
   , leafAliases "grep" "Search issues."
       (IssueGrep <$> nonEmptyArguments "query" "Search words or quoted phrases."
-        <*> optionalText "tag" "Filter by tag." <*> optionalText "status" "Filter by status."
+        <*> optionalText "tag" "Filter by tag." <*> optionalStatus "Filter by status."
         <*> defaultInt "limit" "Maximum result count." 50)
       [commandAlias "search" False Nothing]
   ])
@@ -117,6 +117,12 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
      ("related-to", RelatedTo), ("references", References)]
   -- Retains the optional positional form while preferring --title in scripts.
   optionalPositionalTitle = orNone (argument nonEmptyStringArgument (Just "title") (Just "Optional title.") Normal)
+
+optionalStatus :: Text -> Opts IO (Maybe Text)
+optionalStatus description = orNone (namedChoice "status"
+  (description <> " Accepted values: backlog, ready, in_progress, blocked, done, cancelled.")
+  [("backlog", "backlog"), ("ready", "ready"), ("in_progress", "in_progress"),
+   ("blocked", "blocked"), ("done", "done"), ("cancelled", "cancelled")])
 
 docCommand :: Command IO GremlinCommand
 docCommand = leafAliases "doc" "Manage the virtual document tree." (Doc <$> subcommands

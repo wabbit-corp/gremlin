@@ -12,6 +12,7 @@ import Gremlin.Projection
 import Gremlin.Repository
 import Gremlin.Trust
 import Gremlin.Types (VisibilityMode (Private))
+import Gremlin.Web (renderMarkdown)
 import System.Directory
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
@@ -23,6 +24,7 @@ main = do
     [ ("authenticated encryption", testAead)
     , ("OpenSSH identity conversion", testIdentity)
     , ("private repository replay and trust", testRepository)
+    , ("safe Markdown rendering", testMarkdown)
     ]
   unless (and results) exitFailure
 
@@ -58,6 +60,28 @@ testIdentity = withScratch "identity" $ \directory -> do
   envelope <- sealTo curvePublic "repository secret"
   opened <- openSeal curvePublic curveSecret envelope
   assertEqual "sealed-box round trip" (Just "repository secret") opened
+
+testMarkdown :: IO ()
+testMarkdown = do
+  let rendered = renderMarkdown (Text.unlines
+        [ "# Project brief"
+        , ""
+        , "Use **care** with `<script>alert(1)</script>` and [docs](https://example.test)."
+        , ""
+        , "- first"
+        , "- [source](src/Main.hs)"
+        , ""
+        , "```haskell"
+        , "main = putStrLn \"hello\""
+        , "```"
+        ])
+  assert "Markdown heading" ("<h1>Project brief</h1>" `Text.isInfixOf` rendered)
+  assert "Markdown code escapes HTML"
+    ("&lt;script&gt;alert(1)&lt;/script&gt;" `Text.isInfixOf` rendered)
+  assert "Markdown never emits user HTML" (not ("<script>alert(1)</script>" `Text.isInfixOf` rendered))
+  assert "Markdown external link" ("href='https://example.test'" `Text.isInfixOf` rendered)
+  assert "Markdown source link is inert" ("<code>src/Main.hs</code>" `Text.isInfixOf` rendered)
+  assert "Markdown fenced code" ("data-language='haskell'" `Text.isInfixOf` rendered)
 
 testRepository :: IO ()
 testRepository = withScratch "repository" $ \directory -> do

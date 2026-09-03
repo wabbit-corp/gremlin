@@ -94,6 +94,7 @@ dispatch (GremlinRequest options command) = case command of
       , "epoch" .= trustStateEpoch (trustContextState context)
       , "events" .= events
       , "active_claims" .= length leases
+      , "claims" .= map leaseJson leases
       ])
   Doctor _ -> withContext options $ \repo _ context database -> do
     count <- rebuildProjection repo context database
@@ -105,10 +106,10 @@ dispatch (GremlinRequest options command) = case command of
   Grep terms entityType tag limit -> withContext options $ \_ _ context database -> do
     void (rebuildProjectionFor context database)
     results <- search database terms entityType tag Nothing limit
-    emitRows options results
+    emitRows options ["type", "id", "title", "snippet"] results
   Serve port noOpen writeEnabled -> withContext options $ \repo _ context database -> do
     void (rebuildProjectionFor context database)
-    serveGremlin repo database port noOpen writeEnabled
+    serveGremlin repo context database port noOpen writeEnabled
   Issue issueCommand -> runIssue options issueCommand
   Doc docCommand -> runDoc options docCommand
   Secret secretCommand -> runSecret options secretCommand
@@ -222,16 +223,25 @@ runIssue options command = case command of
   IssueList status tag -> withContext options $ \repo _ context database -> do
     refresh repo context database
     rows <- listIssues database status tag False
-    emitRows options rows
+    emitRows options issueListFields rows
   IssueReady status tag -> withContext options $ \repo _ context database -> do
     refresh repo context database
     rows <- readyIssues repo context database status tag
-    emitRows options rows
+    emitRows options issueListFields rows
   IssueShow reference -> withContext options $ \repo _ context database -> do
     refresh repo context database
     identifier <- resolveIssue database reference
     rows <- query database "SELECT id,title,body,status,created_at,updated_at FROM issues WHERE id=?" [SqlText identifier]
-    emitRows options rows
+    tags <- query database "SELECT tag FROM issue_tags WHERE issue_id=? ORDER BY tag" [SqlText identifier]
+    comments <- query database "SELECT id,body,actor,created_at FROM issue_comments WHERE issue_id=? ORDER BY created_at,id" [SqlText identifier]
+    outgoing <- query database "SELECT kind,target_id FROM issue_relations WHERE source_id=? ORDER BY kind,target_id" [SqlText identifier]
+    incoming <- query database "SELECT kind,source_id FROM issue_relations WHERE target_id=? ORDER BY kind,source_id" [SqlText identifier]
+    anchors <- query database "SELECT path,snippet,predicate FROM issue_anchors WHERE issue_id=? ORDER BY path,snippet" [SqlText identifier]
+    claims <- filter ((== identifier) . leaseIssue) <$> activeLeases repo context
+    case globalMessageFormat options of
+      Json -> emit options (issueDetailsJson rows tags comments outgoing incoming anchors claims)
+      JsonLines -> emit options (issueDetailsJson rows tags comments outgoing incoming anchors claims)
+      _ -> emitRows options issueFields rows
   IssueEdit reference title body bodyFile status -> withMutationIdentity options $ \repo identity context database -> do
     forM_ status validateStatus
     identifier <- resolveIssue database reference
@@ -244,9 +254,19 @@ runIssue options command = case command of
       ["operation" .= ("issue.edit" :: Text), "id" .= identifier, "title" .= title,
        "body" .= changedBody, "anchors" .= fmap issueAnchors changedBody,
        "status" .= status, "updated_at" .= now])
-    renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim options repo context identity identifier
     refresh repo context database
-    emit options (object ["id" .= identifier, "updated" .= True])
+    currentStatus <- query database "SELECT status FROM issues WHERE id=?" [SqlText identifier]
+    statusValue <- case currentStatus of
+      [[SqlText value]] -> pure value
+      _ -> ioError (userError "invalid issue projection")
+    emit options (object
+      [ "id" .= identifier
+      , "updated" .= True
+      , "status" .= statusValue
+      , "claim_renewed" .= isJust renewed
+      , "claim" .= fmap leaseJson renewed
+      ])
   IssueComment reference message file -> withMutationIdentity options $ \repo identity context database -> do
     identifier <- resolveIssue database reference
     body <- readRequiredContent message file
@@ -255,9 +275,14 @@ runIssue options command = case command of
     _ <- appendPayload repo identity context (object
       ["operation" .= ("issue.comment" :: Text), "id" .= identifier,
        "comment_id" .= comment, "body" .= body, "created_at" .= now])
-    renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim options repo context identity identifier
     refresh repo context database
-    emit options (object ["comment_id" .= comment, "issue_id" .= identifier])
+    emit options (object
+      [ "comment_id" .= comment
+      , "issue_id" .= identifier
+      , "claim_renewed" .= isJust renewed
+      , "claim" .= fmap leaseJson renewed
+      ])
   IssueClaim requested duration -> withLockedContext options $ \repo identity context database -> do
     refresh repo context database
     agent <- requireAgentId options
@@ -291,9 +316,15 @@ runIssue options command = case command of
     _ <- appendPayload repo identity context (object
       ["operation" .= ("issue.link" :: Text), "id" .= identifier, "add" .= add,
        "kind" .= Text.pack (show kind), "target" .= targetId, "updated_at" .= now])
-    renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim options repo context identity identifier
     refresh repo context database
-    emit options (object ["id" .= identifier, "target" .= targetId, "updated" .= True])
+    emit options (object
+      [ "id" .= identifier
+      , "target" .= targetId
+      , "updated" .= True
+      , "claim_renewed" .= isJust renewed
+      , "claim" .= fmap leaseJson renewed
+      ])
   IssueResolve reference force reason -> do
     when (force && maybe True Text.null reason) (ioError (userError "--reason is required with --force"))
     withMutationIdentity options $ \repo identity context database -> do
@@ -307,9 +338,15 @@ runIssue options command = case command of
         ["operation" .= ("issue.resolve" :: Text), "id" .= identifier,
          "updated_at" .= now, "force" .= force, "reason" .= reason,
          "failed_anchors" .= failures])
-      releaseOwnClaim options repo context identity identifier
+      released <- releaseOwnClaim options repo context identity identifier
       refresh repo context database
-      emit options (object ["id" .= identifier, "status" .= ("done" :: Text), "forced" .= force])
+      emit options (object
+        [ "id" .= identifier
+        , "status" .= ("done" :: Text)
+        , "forced" .= force
+        , "claim_released" .= isJust released
+        , "claim" .= fmap leaseJson released
+        ])
   IssueReopen reference -> issueSimple options reference "issue.reopen" []
   IssueLint reference -> withContext options $ \repo _ context database -> do
     refresh repo context database
@@ -318,21 +355,34 @@ runIssue options command = case command of
     case rows of
       [[SqlText body]] -> do
         _ <- normalizeIssueBody repo body
-        emit options (object ["id" .= identifier, "ok" .= not (looksCompound body), "compound" .= looksCompound body])
+        failures <- failingAnchors repo database identifier
+        let compound = looksCompound body
+        emit options (object
+          [ "id" .= identifier
+          , "ok" .= (not compound && null failures)
+          , "compound" .= compound
+          , "resolution_ready" .= null failures
+          , "source_anchor_failures" .= failures
+          ])
       _ -> ioError (userError "invalid issue projection")
   IssueGrep terms tag status limit -> withContext options $ \repo _ context database -> do
     refresh repo context database
     rows <- search database terms (Just "issue") tag status limit
-    emitRows options rows
+    emitRows options ["type", "id", "title", "snippet"] rows
 issueSimple :: GlobalOptions -> Text -> Text -> [Pair] -> IO ()
 issueSimple options reference operation fields = withMutationIdentity options $ \repo identity context database -> do
   identifier <- resolveIssue database reference
   now <- timestamp
   _ <- appendPayload repo identity context (object
     (["operation" .= operation, "id" .= identifier, "updated_at" .= now] <> fields))
-  renewOwnClaim options repo context identity identifier
+  renewed <- renewOwnClaim options repo context identity identifier
   refresh repo context database
-  emit options (object ["id" .= identifier, "updated" .= True])
+  emit options (object
+    [ "id" .= identifier
+    , "updated" .= True
+    , "claim_renewed" .= isJust renewed
+    , "claim" .= fmap leaseJson renewed
+    ])
 
 runDoc :: GlobalOptions -> DocCommand -> IO ()
 runDoc options command = case command of
@@ -351,11 +401,12 @@ runDoc options command = case command of
     rows <- case tag of
       Nothing -> query database "SELECT id,path,COALESCE(title,''),updated_at FROM documents ORDER BY path" []
       Just value -> query database "SELECT d.id,d.path,COALESCE(d.title,''),d.updated_at FROM documents d JOIN document_tags t ON t.document_id=d.id WHERE t.tag=? ORDER BY d.path" [SqlText value]
-    emitRows options rows
+    emitRows options ["id", "path", "title", "updated_at"] rows
   DocShow reference -> withContext options $ \repo _ context database -> do
     refresh repo context database
     identifier <- resolveDocument database reference
-    query database "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE id=?" [SqlText identifier] >>= emitRows options
+    query database "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE id=?" [SqlText identifier] >>=
+      emitRows options ["id", "path", "title", "content", "updated_at"]
   DocEdit reference content file -> withMutationIdentity options $ \repo identity context database -> do
     identifier <- resolveDocument database reference
     newContent <- readRequiredContent content file
@@ -416,7 +467,8 @@ runSecret options command = case command of
       _ -> ioError (userError ("unknown secret: " <> Text.unpack name))
   SecretList -> withContext options $ \repo _ context database -> do
     refresh repo context database
-    query database "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" [] >>= emitRows options
+    query database "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" [] >>=
+      emitRows options ["name", "description", "epoch"]
   SecretRemove name -> withMutationIdentity options $ \repo identity context database -> do
     _ <- appendPayload repo identity context (object ["operation" .= ("secret.remove" :: Text), "name" .= name])
     refresh repo context database
@@ -483,7 +535,10 @@ runExport options format output = withContext options $ \repo _ context database
   secrets <- query database "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" []
   let rendered = case format of
         OutputJson -> Text.decodeUtf8 (LBS.toStrict (Aeson.encode (object
-          ["issues" .= rowsJson issues, "documents" .= rowsJson docs, "secret_metadata" .= rowsJson secrets]))) <> "\n"
+          [ "issues" .= rowsJson issueFields issues
+          , "documents" .= rowsJson ["id", "path", "title", "content", "updated_at"] docs
+          , "secret_metadata" .= rowsJson ["name", "description", "epoch"] secrets
+          ]))) <> "\n"
         OutputMarkdown -> renderMarkdown issues docs secrets
   maybe (TextIO.putStr rendered) (`TextIO.writeFile` rendered) output
 
@@ -835,38 +890,44 @@ requireAgentId options = case globalAgentId options of
   Nothing -> lookupEnv "GREMLIN_AGENT_ID" >>= maybe
     (ioError (userError "claims require --agent-id or GREMLIN_AGENT_ID")) (pure . Text.pack)
 
-renewOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO ()
+renewOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
 renewOwnClaim options repo context identity identifier = do
   environmentAgent <- lookupEnv "GREMLIN_AGENT_ID"
   case globalAgentId options <|> (Text.pack <$> environmentAgent) of
-    Nothing -> pure ()
+    Nothing -> pure Nothing
     Just agent -> do
       leases <- activeLeases repo context
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
           held = any (\lease -> leaseIssue lease == identifier &&
             leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
-      when held (void (claimIssue repo context identity agent identifier 7200))
+      if held then Just <$> claimIssue repo context identity agent identifier 7200 else pure Nothing
 
-releaseOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO ()
+releaseOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
 releaseOwnClaim options repo context identity identifier = do
   environmentAgent <- lookupEnv "GREMLIN_AGENT_ID"
   case globalAgentId options <|> (Text.pack <$> environmentAgent) of
-    Nothing -> pure ()
+    Nothing -> pure Nothing
     Just agent -> do
       leases <- activeLeases repo context
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
           held = any (\lease -> leaseIssue lease == identifier &&
             leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
-      when held (void (releaseIssue repo context identity agent identifier))
+      if held then Just <$> releaseIssue repo context identity agent identifier else pure Nothing
 
 timestamp :: IO Text
 timestamp = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
 
 leaseJson :: Lease -> Value
 leaseJson lease = object
-  ["issue" .= leaseIssue lease, "agent_id" .= leaseAgentId lease,
-   "fingerprint" .= leaseFingerprint lease, "expires_at" .= show (leaseExpiresAt lease),
-   "released" .= leaseReleased lease]
+  [ "id" .= leaseId lease
+  , "issue" .= leaseIssue lease
+  , "agent_id" .= leaseAgentId lease
+  , "fingerprint" .= leaseFingerprint lease
+  , "issued_at" .= show (leaseIssuedAt lease)
+  , "expires_at" .= show (leaseExpiresAt lease)
+  , "counter" .= leaseCounter lease
+  , "released" .= leaseReleased lease
+  ]
 
 memberJson :: TrustMember -> Value
 memberJson member = object
@@ -882,10 +943,10 @@ emit options value = case globalMessageFormat options of
  where
   json = BS.putStr (LBS.toStrict (Aeson.encode value)) >> TextIO.putStrLn ""
 
-emitRows :: GlobalOptions -> [[SqlValue]] -> IO ()
-emitRows options rows = case globalMessageFormat options of
-  Json -> emit options (Aeson.toJSON (rowsJson rows))
-  JsonLines -> forM_ rows (emit options . Aeson.toJSON . map sqlJson)
+emitRows :: GlobalOptions -> [Text] -> [[SqlValue]] -> IO ()
+emitRows options fields rows = case globalMessageFormat options of
+  Json -> emit options (Aeson.toJSON (rowsJson fields rows))
+  JsonLines -> forM_ (rowsJson fields rows) (emit options)
   _ -> if null rows then TextIO.putStrLn "No results." else forM_ rows (TextIO.putStrLn . Text.intercalate "\t" . map sqlText)
 
 emitError :: GlobalOptions -> Text -> IO ()
@@ -896,8 +957,47 @@ emitError options message = case globalMessageFormat options of
  where
   json = BS.hPutStr stderr (LBS.toStrict (Aeson.encode (object ["error" .= message]))) >> TextIO.hPutStrLn stderr ""
 
-rowsJson :: [[SqlValue]] -> [[Value]]
-rowsJson = map (map sqlJson)
+rowsJson :: [Text] -> [[SqlValue]] -> [Value]
+rowsJson fields = map (rowJson fields)
+
+rowJson :: [Text] -> [SqlValue] -> Value
+rowJson fields values = object
+  [AesonKey.fromText field .= sqlJson value | (field, value) <- zip fields values]
+
+issueFields :: [Text]
+issueFields = ["id", "title", "body", "status", "created_at", "updated_at"]
+
+issueListFields :: [Text]
+issueListFields = ["id", "title", "status", "updated_at"]
+
+issueDetailsJson
+  :: [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]]
+  -> [[SqlValue]] -> [Lease] -> Value
+issueDetailsJson rows tags comments outgoing incoming anchors claims = case rows of
+  [[SqlText identifier, SqlText title, SqlText body, SqlText status,
+    SqlText createdAt, SqlText updatedAt]] -> object
+      [ "id" .= identifier
+      , "title" .= title
+      , "body" .= body
+      , "status" .= status
+      , "created_at" .= createdAt
+      , "updated_at" .= updatedAt
+      , "tags" .= [tag | [SqlText tag] <- tags]
+      , "comments" .= rowsJson ["id", "body", "actor", "created_at"] comments
+      , "relations" .=
+          (map (relationJson "outgoing" "target_id") outgoing <>
+           map (relationJson "incoming" "source_id") incoming)
+      , "source_anchors" .= rowsJson ["path", "snippet", "predicate"] anchors
+      , "claims" .= map leaseJson claims
+      ]
+  _ -> object ["error" .= ("invalid issue projection" :: Text)]
+ where
+  relationJson :: Text -> Text -> [SqlValue] -> Value
+  relationJson direction endpoint [SqlText kind, SqlText identifier] = object
+    ["direction" .= direction, "kind" .= kind, AesonKey.fromText endpoint .= identifier]
+  relationJson direction _ values = object
+    ["direction" .= direction, "error" .= ("invalid relation projection" :: Text),
+     "values" .= map sqlJson values]
 
 sqlJson :: SqlValue -> Value
 sqlJson SqlNull = Aeson.Null
