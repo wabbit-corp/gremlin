@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "issues": [
+    {
+      "name": "parser",
+      "title": "Fix parser recovery",
+      "body": "The parser loses the original failure location.",
+      "tags": ["bug"]
+    },
+    {
+      "name": "tests",
+      "title": "Add parser recovery coverage",
+      "body": "Cover malformed nested input.",
+      "tags": ["test"]
+    }
+  ],
+  "relations": [
+    {"source": "tests", "kind": "depends-on", "target": "parser"}
+  ]
+}

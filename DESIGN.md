@@ -106,22 +106,16 @@ At process startup Gremlin ensures the following local layout exists:
   repos/
     <repository-id>/
       anchor.json
-      preferences.json
-      write.lock
-      replicas/
-        <replica-id>.json
-      worktrees/
-        <worktree-id>/
-          db.lock
 ```
 
 If `id_default` does not exist, Gremlin creates an Ed25519 key in OpenSSH
 private-key format with no passphrase and writes its OpenSSH public key to
 `id_default.pub`. On POSIX systems, `~/.gremlin` and `keys` use mode `0700` and
 the private key uses `0600`. On Windows, Gremlin applies an ACL limited to the
-current user. Creation uses an exclusive temporary file, `fsync`, and atomic
-rename; Gremlin refuses to replace an existing file, follow a key-file symlink,
-or accept a non-regular key file.
+current user. Creation is serialized by a local identity lock, writes to a
+unique temporary path, and atomically renames completed key files into place.
+Gremlin refuses to replace an existing file, follow a key-file symlink, or
+accept a non-regular key file.
 
 An unencrypted default key is intentional. The primary operating mode is local
 automation by coding agents. Passphrase-protected explicitly selected identities
@@ -134,8 +128,10 @@ Gremlin selects the current identity in this order:
 
 1. `--identity PATH`
 2. `GREMLIN_IDENTITY`
-3. The repository preference in `~/.gremlin/repos/<repository-id>/preferences.json`
-4. `~/.gremlin/keys/id_default`
+3. `~/.gremlin/keys/id_default`
+
+Repository-specific identity preferences are a possible later convenience; the
+initial implementation does not add an implicit selection layer.
 
 Only Ed25519 identities are accepted in version 1. An identity available only
 through `ssh-agent`, including a hardware-backed key whose private seed cannot
@@ -152,9 +148,9 @@ directories because worktrees and submodules may use `.git` files.
 - A submodule is an independent repository when Gremlin runs inside it.
 - Each worktree has its own `.gremlin/db.sqlite3`, while signed bootstrapping
   state in Gremlin's trust refs gives every worktree the same repository ID.
-- Local runtime state derives a worktree ID from Git's resolved worktree Git
-  directory. Database locking is worktree-scoped; canonical ref mutation uses a
-  repository-wide lock shared by all worktrees through the common Git directory.
+- Canonical ref mutation uses a repository-wide lock shared by all worktrees
+  through the common Git directory. SQLite transactions and a busy timeout
+  serialize projection rebuilds in each worktree.
 - A directory outside a Git worktree produces a structured error.
 
 Global initialization is automatic. `gremlin init` creates a new Gremlin
@@ -169,9 +165,8 @@ REPO/.gremlin/
   db.sqlite3
 
 COMMON-GIT-DIR/gremlin/
-  config.json
-  replicas/
-    <replica-id>.json
+  replica-id
+  writer.lock
 
 refs/gremlin/
   data/<replica-id>
@@ -509,13 +504,11 @@ history-retention policy. That is outside version 1.
 ### 9.1 Local writer serialization
 
 Canonical mutations use an OS advisory lock at
-`~/.gremlin/repos/<repository-id>/write.lock`, shared by every worktree attached
-to the same common Git directory. Each materialized database additionally uses
-its worktree-specific `db.lock`. POSIX uses `flock`-equivalent semantics;
-Windows uses `LockFileEx`-equivalent semantics. The OS releases the locks when a
-process exits. Lock acquisition uses bounded exponential backoff with jitter
-and a default 30-second deadline. The deadline is configurable for agent
-workloads.
+`COMMON-GIT-DIR/gremlin/writer.lock`, shared by every worktree attached to the
+same common Git directory. POSIX uses `flock`-equivalent semantics; Windows uses
+`LockFileEx`-equivalent semantics. The OS releases the lock when a process
+exits. Lock acquisition uses bounded retries and a default 30-second deadline.
+The deadline is configurable for agent workloads.
 
 The critical section is intentionally short:
 
@@ -596,8 +589,8 @@ storage. A clone with no database creates and populates it automatically.
 - Missing events are applied incrementally.
 - An impossible frontier, wrong repository ID, failed integrity check, or
   incompatible projection triggers a rebuild recommendation.
-- `gremlin cache rebuild` creates a new database beside the old one, replays and
-  verifies it, then replaces the old database atomically.
+- `gremlin cache rebuild` verifies the complete event graph, then replaces the
+  materialized contents in one SQLite transaction.
 - The rebuilt file remains locally excluded from Git.
 
 The database may be deleted without losing canonical data, except when a user
@@ -667,7 +660,7 @@ scoped to the signing identity: two trusted identities may use the same local
 agent name without becoming the same claimant. Release and automatic renewal
 must match both fields. An agent ID is not accepted as authorization by itself.
 
-`issue ready` returns open issues whose blocking dependencies are complete and
+`issue ready` returns `ready` issues whose blocking dependencies are complete and
 which have no uncontested live claim by another claimant. `issue claim` without
 an explicit issue atomically chooses from the same ready query in the shared
 local repository. Filters and ordering are explicit and deterministic so racing
@@ -1088,9 +1081,8 @@ The expected native boundary is:
 - libsodium for Ed25519/X25519 conversion, signatures, sealed boxes, random
   bytes, and XChaCha20-Poly1305;
 - SQLCipher Community Edition for encrypted SQLite;
-- `sqlite-simple`/`direct-sqlite` built against the system or bundled SQLCipher,
-  plus a small internal C shim for `sqlite3_key_v2`, `sqlite3_rekey_v2`, and
-  encryption-status checks;
+- a narrow direct FFI for the SQLite operations Gremlin needs, linked against
+  SQLCipher and calling `sqlite3_key_v2` with a byte buffer;
 - a portable Haskell file-lock package backed by OS locks.
 
 SQLCipher and libsodium versions are pinned in release builds. Release artifacts
