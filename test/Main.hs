@@ -123,6 +123,10 @@ assertProjection repo context issueId = do
     assert "event replay count" (count >= 1)
     rows <- query database "SELECT title FROM issues WHERE id=?" [SqlText issueId]
     assertEqual "issue projection" [[SqlText "Test issue"]] rows
+    revision <- query database "SELECT value FROM metadata WHERE key='projection_revision'" []
+    case revision of
+      [[SqlText value]] -> assert "projection revision marker" (not (Text.null value))
+      _ -> ioError (userError ("unexpected projection revision: " <> show revision))
 
 withScratch :: String -> (FilePath -> IO a) -> IO a
 withScratch label = bracket create removePathForcibly

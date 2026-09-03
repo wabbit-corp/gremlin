@@ -955,6 +955,16 @@ port and opens the system's default browser. `--port` requests a particular
 loopback port, and `--no-open` prints the URL without launching a browser.
 Version 1 refuses non-loopback bind addresses.
 
+Open pages update automatically after another local Gremlin process commits a
+projection change. The projection transaction records a stable revision derived
+from its canonical data-event set. Each rendered page includes that revision and
+opens an authenticated, same-origin Server-Sent Events stream. The server checks
+the committed revision at short intervals and emits an invalidation only after
+the other process's projection transaction completes; the browser then reloads
+the page. Rebuilding an unchanged projection does not cause a refresh. This
+deliberately watches local state only. It does not fetch, poll, or otherwise
+contact a Git remote.
+
 The default UI is read-only and provides:
 
 - repository status, health, and current trust summary;

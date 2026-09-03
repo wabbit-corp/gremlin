@@ -16,10 +16,11 @@ import qualified Data.Set as Set
 import Data.List (sortOn)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Gremlin.Crypto (randomBytes)
+import qualified Data.Text.Encoding as TextEncoding
+import Gremlin.Crypto (randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
-import Gremlin.Identity (Identity, loadPublicIdentity)
+import Gremlin.Identity (Identity, encodeBase64Url, loadPublicIdentity)
 import Gremlin.Repository
 import Gremlin.Trust
 import Gremlin.Types (VisibilityMode (..))
@@ -55,8 +56,12 @@ rebuildProjection repo context database = do
   events <- traverse (openOne eventKeys) stored
   validateEventGraph context events
   orderedEvents <- topologicalEvents events
+  revision <- encodeBase64Url <$> sha256
+    (TextEncoding.encodeUtf8 (Text.intercalate "\NUL" (map dataEventId orderedEvents)))
   execute database "BEGIN IMMEDIATE" []
-  (clearProjection database >> forM_ orderedEvents (applyEvent database) >> execute database "COMMIT" [])
+  (clearProjection database >> forM_ orderedEvents (applyEvent database) >>
+    execute database "INSERT INTO metadata(key,value) VALUES ('projection_revision',?)" [SqlText revision] >>
+    execute database "COMMIT" [])
     `catchProjection` execute database "ROLLBACK" []
   pure (length events)
  where

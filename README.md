@@ -31,6 +31,10 @@ gremlin grep recovery
 gremlin serve
 ```
 
+The browser updates automatically when another local Gremlin process commits a
+change. It uses an authenticated, same-origin event stream and does not poll or
+synchronize Git remotes.
+
 `issue add` always creates one issue. For deliberate bulk creation, use a
 versioned graph:
 
