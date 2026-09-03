@@ -987,6 +987,10 @@ TeX Gyre Pagella for prose and headings, system sans-serif for controls, and a
 native monospace stack only for code, paths, and identifiers. Markdown is parsed
 server-side into an escaped, deliberately bounded HTML subset; user content is
 never inserted as raw HTML and no third-party browser assets are loaded.
+The first visit follows the operating-system color preference; a persisted
+in-app control can then select light or dark explicitly. The dark palette is
+Roman and heroic without using pure black: charcoal surfaces, oxblood accents,
+antique gold focus and warning details, and emerald/teal live and ready states.
 
 `--write` enables ordinary issue and document mutations through the same
 application service and event protocol as the CLI. It does not expose secret
