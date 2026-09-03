@@ -1,13 +1,17 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 module Gremlin.WebAssets
-  ( pagellaBold
+  ( gremlinIcon
+  , pagellaBold
   , pagellaItalic
   , pagellaRegular
   ) where
 
 import qualified Data.ByteString as BS
 import Data.FileEmbed (embedFile)
+
+gremlinIcon :: BS.ByteString
+gremlinIcon = $(embedFile "assets/gremlin-icon.png")
 
 pagellaRegular :: BS.ByteString
 pagellaRegular = $(embedFile "assets/fonts/texgyrepagella-regular.woff2")

@@ -4,7 +4,7 @@ module Gremlin.Web
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (when)
+import Control.Monad (filterM, when)
 import Data.Bits ((.|.), xor)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as Builder
@@ -23,13 +23,17 @@ import Gremlin.Identity (encodeBase64Url)
 import Gremlin.Lease (Lease (..), activeLeases)
 import Gremlin.Repository (Repository (..), listRefTips)
 import Gremlin.Trust (TrustContext)
-import Gremlin.WebAssets (pagellaBold, pagellaItalic, pagellaRegular)
+import Gremlin.WebAssets (gremlinIcon, pagellaBold, pagellaItalic, pagellaRegular)
 import Network.HTTP.Types
 import Network.Wai
 import Network.Wai.Handler.Warp
-import System.FilePath (takeFileName)
+import System.Directory (doesFileExist, pathIsSymbolicLink)
+import System.Exit (ExitCode (..))
+import System.FilePath ((</>), isAbsolute, takeExtension, takeFileName)
 import System.Info (os)
-import System.Process (callProcess)
+import System.IO (IOMode (ReadMode), hFileSize, withBinaryFile)
+import System.IO.Error (tryIOError)
+import System.Process (callProcess, readProcessWithExitCode)
 
 serveGremlin :: Repository -> TrustContext -> Database -> Int -> Bool -> Bool -> IO ()
 serveGremlin repo context database requestedPort noOpen writeEnabled = do
@@ -69,9 +73,12 @@ application repo context database token exchanged request respond
   | requestMethod request /= methodGet = respond (plain status405 "Read-only server.")
   | rawPathInfo request == "/events" = liveEvents repo database request >>= respond
   | rawPathInfo request == "/live.js" = respond liveScript
+  | rawPathInfo request == "/assets/gremlin-icon.png" = respond (png gremlinIcon)
   | rawPathInfo request == "/assets/pagella-regular.woff2" = respond (font pagellaRegular)
   | rawPathInfo request == "/assets/pagella-bold.woff2" = respond (font pagellaBold)
   | rawPathInfo request == "/assets/pagella-italic.woff2" = respond (font pagellaItalic)
+  | rawPathInfo request == "/file" =
+      repositoryDocumentPage repo context database (queryText "path" request) >>= respond
   | rawPathInfo request == "/" = dashboard repo context database request >>= respond
   | "/issue/" `BS.isPrefixOf` rawPathInfo request =
       issuePage repo context database (decodeRoutePath 7 request) >>= respond
@@ -158,8 +165,26 @@ documentPage repo context database identifier = do
           "</article><p class='record-meta'>Updated " <> escape updated <> "</p>")
     _ -> plain status404 "Unknown document."
 
+repositoryDocumentPage :: Repository -> TrustContext -> Database -> Maybe Text -> IO Response
+repositoryDocumentPage repo context database requestedPath = do
+  revision <- browserRevision repo database
+  workspace <- loadWorkspace repo context database
+  case requestedPath of
+    Just path | path `elem` workspaceRepositoryMarkdown workspace -> do
+      result <- readRepositoryMarkdown repo path
+      pure $ case result of
+        Right content -> html status200 (page revision (lastPathPart path) repo workspace Nothing $
+          breadcrumb "/" "Repository Markdown" <>
+          "<header class='record-header'><div class='record-title'><p class='eyebrow'>Repository file</p><h1>" <>
+          escape (lastPathPart path) <> "</h1><p class='document-path'>" <> escape path <>
+          "</p></div></header><article class='markdown paper'>" <> renderMarkdown content <>
+          "</article>")
+        Left message -> plain status422 (Text.encodeUtf8 message)
+    _ -> pure (plain status404 "Unknown repository Markdown file.")
+
 data Workspace = Workspace
   { workspaceDocuments :: ![[SqlValue]]
+  , workspaceRepositoryMarkdown :: ![Text]
   , workspaceTagCounts :: ![[SqlValue]]
   , workspaceClaims :: ![Lease]
   , workspaceOpenIssues :: !Int
@@ -170,6 +195,7 @@ loadWorkspace :: Repository -> TrustContext -> Database -> IO Workspace
 loadWorkspace repo context database = do
   documents <- query database
     "SELECT id,path,COALESCE(title,'') FROM documents ORDER BY path" []
+  repositoryMarkdown <- repositoryMarkdownFiles repo
   tagCounts <- query database
     "SELECT t.tag,COUNT(*) FROM issue_tags t JOIN issues i ON i.id=t.issue_id WHERE i.status NOT IN ('done','cancelled') GROUP BY t.tag ORDER BY COUNT(*) DESC,t.tag" []
   claims <- activeLeases repo context
@@ -182,17 +208,56 @@ loadWorkspace repo context database = do
         _ -> (0, 0)
   pure Workspace
     { workspaceDocuments = documents
+    , workspaceRepositoryMarkdown = repositoryMarkdown
     , workspaceTagCounts = tagCounts
     , workspaceClaims = claims
     , workspaceOpenIssues = openCount
     , workspaceTotalIssues = totalCount
     }
 
+repositoryMarkdownFiles :: Repository -> IO [Text]
+repositoryMarkdownFiles repo = do
+  (exitCode, output, _) <- readProcessWithExitCode "git"
+    ["-C", repositoryRoot repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z"] ""
+  case exitCode of
+    ExitFailure _ -> pure []
+    ExitSuccess -> filterM available
+      (filter validRepositoryMarkdown (Text.splitOn "\0" (Text.pack output)))
+ where
+  available path = do
+    let fullPath = repositoryRoot repo </> Text.unpack path
+    exists <- doesFileExist fullPath
+    if not exists then pure False else not <$> pathIsSymbolicLink fullPath
+
+validRepositoryMarkdown :: Text -> Bool
+validRepositoryMarkdown path =
+  let parts = Text.splitOn "/" path
+      extension = Text.toLower (Text.pack (takeExtension (Text.unpack path)))
+  in not (Text.null path) && not (isAbsolute (Text.unpack path)) &&
+    all (\part -> not (Text.null part) && part /= "." && part /= "..") parts &&
+    ".git" `notElem` parts && ".gremlin" `notElem` parts &&
+    extension `elem` [".md", ".markdown", ".mdown", ".mkd"]
+
+readRepositoryMarkdown :: Repository -> Text -> IO (Either Text Text)
+readRepositoryMarkdown repo path = do
+  let fullPath = repositoryRoot repo </> Text.unpack path
+  result <- tryIOError $ withBinaryFile fullPath ReadMode $ \handle -> do
+    size <- hFileSize handle
+    when (size > maxMarkdownBytes) $ ioError
+      (userError "Repository Markdown files larger than 2 MiB are not rendered.")
+    bytes <- BS.hGet handle (fromIntegral size)
+    either (const (ioError (userError "Repository Markdown must be UTF-8."))) pure
+      (Text.decodeUtf8' bytes)
+  pure (either (Left . Text.pack . show) Right result)
+ where
+  maxMarkdownBytes = 2 * 1024 * 1024
+
 page :: Text -> Text -> Repository -> Workspace -> Maybe Text -> Text -> Text
 page revision title repo workspace selectedTag content =
   "<!doctype html><html lang='en'><head><meta charset='utf-8'>" <>
   "<meta name='viewport' content='width=device-width,initial-scale=1'><title>" <>
-  escape title <> " · Gremlin</title><style>" <> styles <>
+  escape title <> " · Gremlin</title><link rel='icon' href='/assets/gremlin-icon.png'>" <>
+  "<style>" <> styles <>
   "</style><script src='/live.js' data-revision='" <> escape revision <>
   "' defer></script></head><body><a class='skip-link' href='#main'>Skip to workspace</a>" <>
   topbar repo <> "<div class='app-layout'>" <>
@@ -201,7 +266,8 @@ page revision title repo workspace selectedTag content =
 
 topbar :: Repository -> Text
 topbar repo =
-  "<header class='topbar'><a class='brand' href='/'><span class='brand-mark'>g</span>" <>
+  "<header class='topbar'><a class='brand' href='/'><span class='brand-mark'>" <>
+  "<img src='/assets/gremlin-icon.png' alt=''></span>" <>
   "<span><strong>Gremlin</strong><small>" <> escape repoName <> "</small></span></a>" <>
   "<p class='repo-path'>" <> escape (Text.pack (repositoryRoot repo)) <> "</p>" <>
   "<div class='topbar-actions'><button class='theme-toggle' type='button' " <>
@@ -222,7 +288,11 @@ sidebar workspace selectedTag =
   tagCloud (workspaceTagCounts workspace) selectedTag <> "</section>" <>
   "<section class='side-section documents'><div class='side-heading'><h2>Project memory</h2><span>" <>
   tshow (length (workspaceDocuments workspace)) <> "</span></div>" <>
-  documentTree (workspaceDocuments workspace) <> "</section>" <>
+  documentTree "/doc/" (workspaceDocuments workspace) <> "</section>" <>
+  "<section class='side-section documents'><div class='side-heading'><h2>Repository Markdown</h2><span>" <>
+  tshow (length (workspaceRepositoryMarkdown workspace)) <> "</span></div>" <>
+  documentTree "/file?path=" (repositoryMarkdownRows (workspaceRepositoryMarkdown workspace)) <>
+  "</section>" <>
   "<section class='side-section claims'><div class='side-heading'><h2>Active claims</h2><span>" <>
   tshow (length (workspaceClaims workspace)) <> "</span></div>" <>
   compactClaims (workspaceClaims workspace) <> "</section></aside>"
@@ -232,7 +302,8 @@ summaryStrip workspace =
   "<section class='summary-strip' aria-label='Repository summary'>" <>
   metric (workspaceOpenIssues workspace) "open issues" <>
   metric (length (workspaceClaims workspace)) "active claims" <>
-  metric (length (workspaceDocuments workspace)) "documents" <> "</section>"
+  metric (length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace))
+    "documents" <> "</section>"
  where
   metric value label = "<div><strong>" <> tshow value <> "</strong><span>" <> label <> "</span></div>"
 
@@ -351,10 +422,14 @@ emptyState message = "<section class='empty-state'><span>✓</span><h2>Clear for
 data DocumentLeaf = DocumentLeaf !Text !Text
 data DocumentTree = DocumentTree !(Maybe DocumentLeaf) !(Map.Map Text DocumentTree)
 
-documentTree :: [[SqlValue]] -> Text
-documentTree [] = "<p class='empty compact'>No documents yet.</p>"
-documentTree rows = "<nav class='document-tree' aria-label='Project memory'>" <>
-  renderTree (foldl insertRow emptyTree rows) <> "</nav>"
+repositoryMarkdownRows :: [Text] -> [[SqlValue]]
+repositoryMarkdownRows = map $ \path ->
+  [SqlText path, SqlText path, SqlText (Text.pack (takeFileName (Text.unpack path)))]
+
+documentTree :: Text -> [[SqlValue]] -> Text
+documentTree _ [] = "<p class='empty compact'>No documents yet.</p>"
+documentTree route rows = "<nav class='document-tree' aria-label='Document tree'>" <>
+  renderTree route (foldl insertRow emptyTree rows) <> "</nav>"
  where
   emptyTree = DocumentTree Nothing Map.empty
   insertRow tree [SqlText identifier, SqlText path, SqlText title] =
@@ -367,15 +442,16 @@ insertDocument (part : rest) leaf (DocumentTree current children) =
   let child = Map.findWithDefault (DocumentTree Nothing Map.empty) part children
   in DocumentTree current (Map.insert part (insertDocument rest leaf child) children)
 
-renderTree :: DocumentTree -> Text
-renderTree (DocumentTree _ children) = "<ul>" <> foldMap (uncurry renderNode) (Map.toAscList children) <> "</ul>"
+renderTree :: Text -> DocumentTree -> Text
+renderTree route (DocumentTree _ children) =
+  "<ul>" <> foldMap (uncurry renderNode) (Map.toAscList children) <> "</ul>"
  where
   renderNode name (DocumentTree leaf nested)
     | Map.null nested = "<li class='file'>" <> maybe (escape name) (leafLink name) leaf <> "</li>"
     | otherwise = "<li class='folder'><details open><summary>" <> escape name <> "</summary>" <>
         maybe "" (\value -> "<div class='folder-index'>" <> leafLink name value <> "</div>") leaf <>
-        renderTree (DocumentTree Nothing nested) <> "</details></li>"
-  leafLink name (DocumentLeaf identifier title) = "<a href='/doc/" <> escape identifier <> "' title='" <>
+        renderTree route (DocumentTree Nothing nested) <> "</details></li>"
+  leafLink name (DocumentLeaf identifier title) = "<a href='" <> route <> urlComponent identifier <> "' title='" <>
     escape title <> "'>" <> escape name <> "</a>"
 
 pathParts :: Text -> [Text]
@@ -545,7 +621,7 @@ styles = Text.unlines
   , "@font-face{font-family:'Pagella';src:url('/assets/pagella-italic.woff2') format('woff2');font-style:italic;font-weight:400;font-display:swap}"
   , ":root,:root[data-theme='light']{color-scheme:light;--paper:#f6f1e7;--paper-deep:#eee6d7;--surface:#fffdf8;--ink:#231f20;--muted:#6d655f;--faint:#948b82;--rule:#d7cdbc;--accent:#8f2d24;--accent-soft:#ead7d0;--focus:#126b83;--green:#2e6a4f;--amber:#8b5b12;--blue:#315d83;--topbar-fill:color-mix(in srgb,var(--paper) 92%,transparent);--mark-fill:var(--accent);--mark-ink:#fff;--mark-shadow:none;--live-halo:#45a06f22;--nav-hover:var(--surface);--tag-active-border:var(--accent);--tag-active-bg:var(--accent-soft);--tag-active-ink:var(--accent);--selected-shadow:0 1px 2px #30180d18;--card-shadow:0 2px 10px #49311a08;--card-hover-border:#b9aa93;--card-hover-shadow:0 7px 24px #49311a10;--tag-hover-bg:var(--accent-soft);--tag-hover-ink:var(--accent);--status-progress-bg:#dce8f2;--status-progress-ink:var(--blue);--status-ready-bg:#dfece3;--status-ready-ink:var(--green);--status-blocked-bg:#f3e4c9;--status-blocked-ink:var(--amber);--status-backlog-bg:#e8e3dc;--status-backlog-ink:var(--muted);--status-done-bg:#e1e7df;--status-done-ink:#4f6553;--status-cancelled-bg:#eee1df;--status-cancelled-ink:#80544d;--empty-bg:#dfece3;--empty-ink:var(--green);--quote-rule:var(--accent);--sans:Inter,'Helvetica Neue',Arial,sans-serif;--serif:'Pagella',Palatino,'Book Antiqua',Georgia,serif;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}"
   , "*{box-sizing:border-box}html{background:var(--paper);scroll-behavior:smooth}body{margin:0;color:var(--ink);font:16px/1.5 var(--sans);text-rendering:optimizeLegibility}a{color:inherit}.skip-link{position:fixed;z-index:100;left:1rem;top:.5rem;transform:translateY(-160%);background:var(--ink);color:var(--paper);padding:.6rem 1rem}.skip-link:focus{transform:none}:focus-visible{outline:3px solid var(--focus);outline-offset:3px}"
-  , ".topbar{position:sticky;top:0;z-index:20;height:68px;display:grid;grid-template-columns:280px minmax(0,1fr) auto;align-items:center;gap:1.5rem;padding:0 1.5rem;border-bottom:1px solid var(--rule);background:var(--topbar-fill);backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:.7rem;text-decoration:none}.brand-mark{display:grid;place-items:center;width:34px;height:34px;border-radius:9px;background:var(--mark-fill);color:var(--mark-ink);box-shadow:var(--mark-shadow);font:700 1.25rem var(--serif)}.brand strong,.brand small{display:block}.brand strong{font:700 1rem var(--serif);letter-spacing:.01em}.brand small{max-width:190px;color:var(--muted);font-size:.72rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.repo-path{margin:0;color:var(--muted);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.topbar-actions{display:flex;align-items:center;gap:.8rem}.theme-toggle{display:grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--rule);border-radius:50%;background:var(--surface);color:var(--muted);font:1rem/1 var(--sans);cursor:pointer}.theme-toggle:hover{border-color:var(--amber);color:var(--amber)}.live-indicator{display:flex;align-items:center;gap:.45rem;margin:0;color:var(--muted);font-size:.78rem}.live-indicator span{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px var(--live-halo)}"
+  , ".topbar{position:sticky;top:0;z-index:20;height:68px;display:grid;grid-template-columns:280px minmax(0,1fr) auto;align-items:center;gap:1.5rem;padding:0 1.5rem;border-bottom:1px solid var(--rule);background:var(--topbar-fill);backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:.7rem;text-decoration:none}.brand-mark{display:grid;place-items:center;width:42px;height:42px;overflow:hidden;border-radius:10px;background:var(--mark-fill);color:var(--mark-ink);box-shadow:var(--mark-shadow)}.brand-mark img{display:block;width:40px;height:40px;object-fit:contain}.brand strong,.brand small{display:block}.brand strong{font:700 1rem var(--serif);letter-spacing:.01em}.brand small{max-width:190px;color:var(--muted);font-size:.72rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.repo-path{margin:0;color:var(--muted);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.topbar-actions{display:flex;align-items:center;gap:.8rem}.theme-toggle{display:grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--rule);border-radius:50%;background:var(--surface);color:var(--muted);font:1rem/1 var(--sans);cursor:pointer}.theme-toggle:hover{border-color:var(--amber);color:var(--amber)}.live-indicator{display:flex;align-items:center;gap:.45rem;margin:0;color:var(--muted);font-size:.78rem}.live-indicator span{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px var(--live-halo)}"
   , ".app-layout{display:grid;grid-template-columns:280px minmax(0,1fr);min-height:calc(100vh - 68px)}.sidebar{position:sticky;top:68px;align-self:start;height:calc(100vh - 68px);overflow:auto;padding:1.35rem 1rem 3rem 1.5rem;border-right:1px solid var(--rule);background:var(--paper-deep)}.workspace{min-width:0;width:min(1100px,100%);margin:0 auto;padding:clamp(1.5rem,4vw,4rem)}"
   , ".primary-nav{display:grid;gap:.25rem}.nav-link{display:flex;justify-content:space-between;align-items:center;padding:.6rem .7rem;border-radius:7px;text-decoration:none;font-weight:650}.nav-link:hover{background:var(--nav-hover)}.nav-link b,.side-heading span{min-width:1.65rem;padding:.1rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.7rem}.side-section{margin-top:1.75rem}.side-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.65rem}.side-heading h2{margin:0;color:var(--muted);font-size:.7rem;letter-spacing:.11em;text-transform:uppercase}.side-heading a{color:var(--accent);font-size:.72rem}.tag-cloud{display:flex;flex-wrap:wrap;gap:.38rem}.tag-filter{display:inline-flex;gap:.4rem;align-items:center;padding:.28rem .48rem;border:1px solid var(--rule);border-radius:5px;background:color-mix(in srgb,var(--surface) 55%,transparent);text-decoration:none;font-size:.75rem}.tag-filter b{color:var(--muted);font-size:.65rem}.tag-filter:hover,.tag-filter.selected{border-color:var(--tag-active-border);background:var(--tag-active-bg);color:var(--tag-active-ink)}"
   , ".document-tree ul{list-style:none;margin:0;padding:0 0 0 .65rem}.document-tree>ul{padding:0}.document-tree li{margin:.18rem 0}.document-tree summary{cursor:pointer;color:var(--muted);font-size:.78rem;font-weight:650}.document-tree summary::marker{color:var(--faint)}.document-tree a{display:block;padding:.22rem .35rem;color:var(--ink);text-decoration:none;font-size:.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.document-tree a:hover{color:var(--accent);background:var(--nav-hover)}.folder-index{padding-left:.55rem}.file{padding-left:.3rem}.claim-list,.detail-list{list-style:none;margin:0;padding:0}.claim-list li{display:flex;gap:.5rem;align-items:flex-start;margin:.65rem 0}.claim-list a{text-decoration:none;min-width:0}.claim-list strong,.claim-list small{display:block}.claim-list strong{font-size:.76rem}.claim-list small{color:var(--muted);font:10px var(--mono);white-space:nowrap}.claim-dot{flex:0 0 auto;width:7px;height:7px;margin-top:.35rem;border-radius:50%;background:var(--green)}"
@@ -554,8 +630,8 @@ styles = Text.unlines
   , ".breadcrumb{margin-bottom:2rem}.breadcrumb a{color:var(--muted);text-decoration:none;font-size:.8rem}.breadcrumb a:hover{color:var(--accent)}.record-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:.75rem 1rem;margin-bottom:1.5rem}.record-title{min-width:0}.record-header h1{font-size:clamp(2rem,4vw,3rem)}.record-header>.status{margin-top:.3rem}.record-id,.document-path{grid-column:1/-1;margin:.1rem 0 0;color:var(--muted);font:12px var(--mono)}.record-tags{grid-column:1/-1}.paper{padding:clamp(1.4rem,3.5vw,3rem);border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 12px 40px #49311a0b}.record-grid{display:grid;grid-template-columns:1fr 1fr;gap:1rem}.detail-section{margin-top:1rem;padding:1.1rem 1.2rem;border:1px solid var(--rule);border-radius:9px;background:color-mix(in srgb,var(--surface) 72%,transparent)}.detail-section>h2{margin:0 0 .85rem;color:var(--muted);font-size:.72rem;letter-spacing:.1em;text-transform:uppercase}.detail-list li{display:flex;justify-content:space-between;gap:1rem;margin:.45rem 0;font-size:.78rem}.detail-list span{color:var(--muted)}.record-meta{margin:1.2rem 0;color:var(--muted);font-size:.72rem}"
   , ".markdown{font:1.08rem/1.72 var(--serif)}.markdown>*:first-child{margin-top:0}.markdown>*:last-child{margin-bottom:0}.markdown h1,.markdown h2,.markdown h3,.markdown h4{font-family:var(--sans);line-height:1.16;letter-spacing:-.025em}.markdown h1{font-size:2rem}.markdown h2{margin:2.2rem 0 .8rem;padding-top:.4rem;border-top:1px solid var(--rule);font-size:1.48rem}.markdown h3{margin:1.7rem 0 .6rem;font-size:1.16rem}.markdown p{margin:.85rem 0}.markdown ul,.markdown ol{padding-left:1.35rem}.markdown li{margin:.3rem 0}.markdown blockquote{margin:1.3rem 0;padding:.1rem 0 .1rem 1.1rem;border-left:3px solid var(--quote-rule);color:var(--muted)}.markdown pre{overflow:auto;margin:1.15rem 0;padding:1rem 1.1rem;border:1px solid var(--rule);border-radius:7px;background:var(--paper-deep);font:13px/1.55 var(--mono);tab-size:2}.markdown code{font:.82em var(--mono)}.markdown p code,.markdown li code{padding:.08em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep)}.markdown a{color:var(--accent);text-underline-offset:.14em}.markdown hr{margin:2rem 0;border:0;border-top:1px solid var(--rule)}.source-link{border-bottom:1px dotted var(--rule)}.source-link code{color:var(--muted)}.comment-list{display:grid;gap:.65rem}.comment{padding:.85rem 1rem;border-left:3px solid var(--rule);background:var(--surface)}.comment .markdown{font-size:.95rem}.comment footer{display:flex;justify-content:space-between;gap:1rem;margin-top:.65rem;color:var(--faint);font-size:.68rem}.comment footer code{font-family:var(--mono)}.anchor-list{display:grid;gap:.7rem}.anchor-list article{padding:.8rem;border:1px solid var(--rule);background:var(--surface)}.anchor-list header{display:flex;justify-content:space-between;gap:1rem;color:var(--muted);font-size:.7rem}.anchor-list pre{overflow:auto;white-space:pre-wrap;font:12px/1.45 var(--mono)}"
   , ".empty{margin:.5rem 0;color:var(--muted);font:italic .95rem var(--serif)}.empty.compact{font-size:.8rem}.empty-state{display:grid;place-items:center;padding:4rem 1rem;border:1px dashed var(--rule);border-radius:10px;text-align:center}.empty-state span{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;background:var(--empty-bg);color:var(--empty-ink);font-size:1.2rem}.empty-state h2{margin:.8rem 0 .2rem;font:700 1.4rem var(--serif)}.empty-state p{margin:0;color:var(--muted)}"
-  , ":root[data-theme='dark']{color-scheme:dark;--paper:#171515;--paper-deep:#201c1b;--surface:#292321;--ink:#f1eadb;--muted:#c1b5a2;--faint:#958878;--rule:#50443a;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#55aaa3;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#80664f;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#213b3b;--status-progress-ink:#83d5cd;--status-ready-bg:#203b32;--status-ready-ink:#7ed0b3;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#38312d;--status-backlog-ink:#c7b9a7;--status-done-bg:#273a32;--status-done-ink:#7dc5a9;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#203b32;--empty-ink:#7ed0b3;--quote-rule:var(--amber)}"
-  , "@media(prefers-color-scheme:dark){:root:not([data-theme='light']){color-scheme:dark;--paper:#171515;--paper-deep:#201c1b;--surface:#292321;--ink:#f1eadb;--muted:#c1b5a2;--faint:#958878;--rule:#50443a;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#55aaa3;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#80664f;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#213b3b;--status-progress-ink:#83d5cd;--status-ready-bg:#203b32;--status-ready-ink:#7ed0b3;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#38312d;--status-backlog-ink:#c7b9a7;--status-done-bg:#273a32;--status-done-ink:#7dc5a9;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#203b32;--empty-ink:#7ed0b3;--quote-rule:var(--amber)}}"
+  , ":root[data-theme='dark']{color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#8e8b84;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#55aaa3;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#213b3b;--status-progress-ink:#83d5cd;--status-ready-bg:#203b32;--status-ready-ink:#7ed0b3;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#273a32;--status-done-ink:#7dc5a9;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#203b32;--empty-ink:#7ed0b3;--quote-rule:var(--amber)}"
+  , "@media(prefers-color-scheme:dark){:root:not([data-theme='light']){color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#8e8b84;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#55aaa3;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#213b3b;--status-progress-ink:#83d5cd;--status-ready-bg:#203b32;--status-ready-ink:#7ed0b3;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#273a32;--status-done-ink:#7dc5a9;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#203b32;--empty-ink:#7ed0b3;--quote-rule:var(--amber)}}"
   , "@media(max-width:800px){.topbar{grid-template-columns:1fr auto;padding:0 1rem}.repo-path{display:none}.app-layout{display:block}.sidebar{position:relative;top:auto;width:auto;height:auto;padding:1rem;border-right:0;border-bottom:1px solid var(--rule)}.documents,.claims{display:none}.workspace{padding:1.25rem 1rem 3rem}.workspace-heading{align-items:start;flex-direction:column}.summary-strip div{padding:.65rem .45rem;flex-direction:column;gap:0}.issue-card{grid-template-columns:1fr}.issue-card-meta{flex-direction:row}.record-grid{grid-template-columns:1fr}.record-header{grid-template-columns:1fr}.record-header>.status{grid-row:2}.live-indicator{font-size:0}.live-indicator span{margin-right:.2rem}}"
   ]
 
@@ -609,7 +685,7 @@ cookie token = "gremlin_token=" <> Text.encodeUtf8 token <> "; HttpOnly; SameSit
 
 securityHeaders :: ResponseHeaders
 securityHeaders =
-  [ ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+  [ ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
   , ("X-Content-Type-Options", "nosniff")
   , ("Referrer-Policy", "no-referrer")
   , ("Cache-Control", "no-store")
@@ -638,6 +714,12 @@ javascript status body = responseBuilder status ((hContentType, "text/javascript
 font :: BS.ByteString -> Response
 font body = responseBuilder status200
   [(hContentType, "font/woff2"), (hCacheControl, "public, max-age=31536000, immutable"),
+   ("X-Content-Type-Options", "nosniff")]
+  (Builder.byteString body)
+
+png :: BS.ByteString -> Response
+png body = responseBuilder status200
+  [(hContentType, "image/png"), (hCacheControl, "public, max-age=31536000, immutable"),
    ("X-Content-Type-Options", "nosniff")]
   (Builder.byteString body)
 

@@ -979,6 +979,9 @@ The default UI is read-only and provides:
   resolution context;
 - a persistent virtual document tree with a rendered page for every Markdown
   document;
+- a separate repository tree for tracked and unignored Markdown files, rendered
+  read-only without exposing `.gremlin`, symlinks, non-UTF-8 data, or oversized
+  files;
 - unified and issue-only grep;
 - secret names and descriptions, never secret values.
 

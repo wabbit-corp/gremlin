@@ -10,6 +10,7 @@ category:           Development
 build-type:         Simple
 extra-doc-files:    DESIGN.md README.md
 extra-source-files: test/fixtures/issue-batch.json
+                    assets/gremlin-icon.png
                     assets/fonts/GUST-FONT-LICENSE.txt
                     assets/fonts/texgyrepagella-bold.woff2
                     assets/fonts/texgyrepagella-italic.woff2
