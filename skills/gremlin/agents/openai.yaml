@@ -1,0 +1,4 @@
+interface:
+  display_name: "Gremlin"
+  short_description: "Operate Gremlin repository knowledge safely"
+  default_prompt: "Use $gremlin to triage and update this repository through the Gremlin CLI."

@@ -1,14 +1,13 @@
 ---
-name: goblin
-description: Operate the Gremlin repository-local issue tracker and working-memory CLI. Use when asked to use Goblin or Gremlin, triage or claim repository work, record issues or Markdown documents, search project memory, handle Gremlin secrets, coordinate agents through claims, inspect Gremlin health, or administer Gremlin trust and synchronization.
+name: gremlin
+description: Operate the Gremlin repository-local issue tracker and working-memory CLI. Use when asked to use Gremlin, triage or claim repository work, record issues or Markdown documents, search project memory, handle Gremlin secrets, coordinate agents through claims, inspect Gremlin health, or administer Gremlin trust and synchronization.
 ---
 
-# Goblin workflow
+# Gremlin workflow
 
-This skill is named `goblin`; it operates the `gremlin` executable. Treat
-Gremlin's signed Git refs as canonical and its SQLCipher database as a disposable
-query cache. Use the CLI only—never edit `.gremlin/`, `refs/gremlin/*`, or the
-database directly.
+Treat Gremlin's signed Git refs as canonical and its SQLCipher database as a
+disposable query cache. Use the `gremlin` CLI only—never edit `.gremlin/`,
+`refs/gremlin/*`, or the database directly.
 
 ## Establish context
 
