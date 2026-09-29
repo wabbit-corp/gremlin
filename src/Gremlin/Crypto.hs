@@ -3,6 +3,7 @@
 module Gremlin.Crypto
   ( randomBytes
   , sha256
+  , hmacSha256
   , hkdfSha256
   , signDetached
   , verifyDetached
@@ -18,6 +19,7 @@ import Control.Exception (evaluate)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
+import Data.Bits (xor)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Word (Word8)
 import Foreign.C.Types (CInt (..), CSize (..), CULLong (..))
@@ -34,9 +36,6 @@ foreign import ccall unsafe "randombytes_buf"
 
 foreign import ccall unsafe "crypto_hash_sha256"
   c_sha256 :: Ptr Word8 -> Ptr Word8 -> CULLong -> IO CInt
-
-foreign import ccall unsafe "crypto_auth_hmacsha256"
-  c_hmacSha256 :: Ptr Word8 -> Ptr Word8 -> CULLong -> Ptr Word8 -> IO CInt
 
 foreign import ccall unsafe "crypto_sign_ed25519_detached"
   c_signDetached :: Ptr Word8 -> Ptr CULLong -> Ptr Word8 -> CULLong -> Ptr Word8 -> IO CInt
@@ -91,17 +90,22 @@ sha256 input = do
 
 hkdfSha256 :: BS.ByteString -> BS.ByteString -> BS.ByteString -> IO BS.ByteString
 hkdfSha256 salt info inputKeyMaterial = do
-  normalizedSalt <- if BS.length salt == 32 then pure salt else sha256 salt
-  pseudoRandomKey <- hmacSha256 normalizedSalt inputKeyMaterial
+  -- RFC 5869 uses the salt directly as an HMAC key.  libsodium's
+  -- crypto_auth_hmacsha256 convenience function accepts only 32-byte keys,
+  -- so use the ordinary HMAC construction here rather than changing the salt.
+  pseudoRandomKey <- hmacSha256 salt inputKeyMaterial
   hmacSha256 pseudoRandomKey (info <> BS.singleton 1)
 
 hmacSha256 :: BS.ByteString -> BS.ByteString -> IO BS.ByteString
 hmacSha256 key message = do
-  ensureLength "HMAC-SHA-256 key" 32 key
-  withBytes key $ \keyPtr _ ->
-    withBytes message $ \messagePtr messageLength ->
-      checkedCreate 32 $ \output ->
-        c_hmacSha256 output messagePtr (fromIntegral messageLength) keyPtr
+  shortened <- if BS.length key > blockSize then sha256 key else pure key
+  let padded = shortened <> BS.replicate (blockSize - BS.length shortened) 0
+      innerPad = BS.map (`xor` 0x36) padded
+      outerPad = BS.map (`xor` 0x5c) padded
+  inner <- sha256 (innerPad <> message)
+  sha256 (outerPad <> inner)
+ where
+  blockSize = 64
 
 signDetached :: BS.ByteString -> BS.ByteString -> IO BS.ByteString
 signDetached secretKey message = do

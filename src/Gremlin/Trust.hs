@@ -1,5 +1,6 @@
 module Gremlin.Trust
   ( TrustMember (..)
+  , RepositoryProtocol (..)
   , TrustState (..)
   , TrustContext (..)
   , initializeTrust
@@ -9,6 +10,8 @@ module Gremlin.Trust
   , rotateTrust
   , enableRoles
   , setMemberRole
+  , authorizeAdmin
+  , ensureWriterCompatible
   , deriveDatabaseKey
   , deriveEventKey
   , deriveSecretKey
@@ -20,6 +23,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
+import Data.Char (isAlphaNum)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe)
@@ -38,7 +42,9 @@ import Gremlin.Crypto
 import Gremlin.Event
   ( SignedDocument (..)
   , decodeSignedDocument
+  , decodeJsonStrict
   , encodeSignedDocument
+  , rejectUnknownFields
   , signDocument
   , signedDocumentId
   , verifyDocument
@@ -74,10 +80,34 @@ instance ToJSON TrustMember where
     ]
 
 instance FromJSON TrustMember where
-  parseJSON = withObject "trust member" $ \value -> TrustMember
-    <$> value .: "fingerprint"
-    <*> value .: "public_key"
-    <*> (value .: "role" >>= parseRole)
+  parseJSON = withObject "trust member" $ \value -> do
+    rejectUnknownFields "trust member" ["fingerprint", "public_key", "role"] value
+    TrustMember <$> value .: "fingerprint"
+      <*> value .: "public_key"
+      <*> (value .: "role" >>= parseRole)
+
+data RepositoryProtocol = RepositoryProtocol
+  { protocolGeneration :: !Int
+  , protocolMinimumReader :: !Int
+  , protocolMinimumWriter :: !Int
+  , protocolRequiredFeatures :: ![Text]
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON RepositoryProtocol where
+  toJSON RepositoryProtocol {..} = object
+    [ "generation" .= protocolGeneration
+    , "minimum_reader" .= protocolMinimumReader
+    , "minimum_writer" .= protocolMinimumWriter
+    , "required_features" .= protocolRequiredFeatures
+    ]
+
+instance FromJSON RepositoryProtocol where
+  parseJSON = withObject "repository protocol" $ \value -> do
+    rejectUnknownFields "repository protocol"
+      ["generation", "minimum_reader", "minimum_writer", "required_features"] value
+    RepositoryProtocol <$> value .: "generation" <*> value .: "minimum_reader"
+      <*> value .: "minimum_writer" <*> value .: "required_features"
 
 data TrustState = TrustState
   { trustStateId :: !Text
@@ -89,6 +119,7 @@ data TrustState = TrustState
   , trustStateMembers :: !(Map Text TrustMember)
   , trustStateEnvelopes :: !(Map Text Text)
   , trustStateDataFrontier :: ![Text]
+  , trustStateProtocol :: !RepositoryProtocol
   , trustStateSigner :: !Text
   }
   deriving stock (Eq, Show)
@@ -109,13 +140,14 @@ data TrustWire = TrustWire
   , wireMembers :: ![TrustMember]
   , wireEnvelopes :: !(Map Text Text)
   , wireDataFrontier :: ![Text]
+  , wireProtocol :: !RepositoryProtocol
   , wireSigner :: !Text
   }
   deriving stock (Eq, Show)
 
 instance ToJSON TrustWire where
   toJSON TrustWire {..} = object
-    [ "format" .= (1 :: Int)
+    [ "format" .= (2 :: Int)
     , "repository" .= wireRepository
     , "parents" .= wireParents
     , "epoch" .= wireEpoch
@@ -124,13 +156,26 @@ instance ToJSON TrustWire where
     , "members" .= wireMembers
     , "envelopes" .= wireEnvelopes
     , "data_frontier" .= wireDataFrontier
+    , "protocol" .= wireProtocol
     , "signer" .= wireSigner
+    , "crypto_suite" .= ("gremlin-crypto-v1" :: Text)
+    , "key_envelope_suite" .= ("curve25519-sealedbox-v1" :: Text)
     ]
 
 instance FromJSON TrustWire where
   parseJSON = withObject "trust event" $ \value -> do
+    rejectUnknownFields "trust event"
+      [ "format", "repository", "parents", "epoch", "visibility", "roles_enabled"
+      , "members", "envelopes", "data_frontier", "protocol", "signer"
+      , "crypto_suite", "key_envelope_suite"
+      ] value
     format <- value .: "format"
-    unless (format == (1 :: Int)) (fail "unsupported trust-event format")
+    unless (format == (2 :: Int)) (fail "unsupported trust-event format")
+    cryptoSuite <- value .: "crypto_suite"
+    unless (cryptoSuite == ("gremlin-crypto-v1" :: Text)) (fail "unsupported trust crypto suite")
+    envelopeSuite <- value .: "key_envelope_suite"
+    unless (envelopeSuite == ("curve25519-sealedbox-v1" :: Text))
+      (fail "unsupported key-envelope suite")
     TrustWire
       <$> value .: "repository"
       <*> value .: "parents"
@@ -140,6 +185,7 @@ instance FromJSON TrustWire where
       <*> value .: "members"
       <*> value .: "envelopes"
       <*> value .: "data_frontier"
+      <*> value .: "protocol"
       <*> value .: "signer"
 
 initializeTrust :: Repository -> Identity -> VisibilityMode -> Bool -> IO TrustContext
@@ -165,6 +211,7 @@ initializeTrust repo identity visibility rolesEnabled = do
     , wireMembers = Map.elems members
     , wireEnvelopes = envelopes
     , wireDataFrontier = []
+    , wireProtocol = currentProtocol
     , wireSigner = publicIdentityFingerprint public
     }
   pure TrustContext
@@ -182,8 +229,9 @@ loadTrust repo identity = do
   headId <- case Set.toList heads of
     [value] -> pure value
     [] -> ioError (userError "trust history has no head")
-    values -> ioError (userError ("trust history is forked; run `gremlin admin reconcile`: " <> show values))
+    values -> ioError (userError ("trust history is forked and requires an explicit trusted merge: " <> show values))
   state <- maybe (ioError (userError "missing trust head")) pure (Map.lookup headId states)
+  ensureReaderCompatible state
   secrets <- unwrapBundle identity state
   pure TrustContext
     { trustContextState = state
@@ -203,26 +251,37 @@ loadTrust repo identity = do
       memberPublic <- loadPublicIdentity (Text.unpack (trustMemberPublicKey member))
       unless (publicIdentityFingerprint memberPublic == trustMemberFingerprint member) $
         ioError (userError "trust member fingerprint does not match its public key")
-    signerMember <- maybe (ioError (userError "trust signer is not present in resulting state")) pure
-      (Map.lookup (wireSigner wire) members)
+    parentStates <- traverse
+      (\parent -> maybe (ioError (userError ("missing trust parent: " <> Text.unpack parent))) pure
+        (Map.lookup parent known))
+      (wireParents wire)
+    signerMember <- case parentStates of
+      [] -> maybe (ioError (userError "trust root signer is not present in its state")) pure
+        (Map.lookup (wireSigner wire) members)
+      firstParent : otherParents -> do
+        signer <- maybe (ioError (userError "trust transition signer is absent from its parent")) pure
+          (Map.lookup (wireSigner wire) (trustStateMembers firstParent))
+        let sameSigner parent = Map.lookup (wireSigner wire) (trustStateMembers parent) == Just signer
+        unless (all sameSigner otherParents) $
+          ioError (userError "trust transition parents disagree about the signer identity")
+        pure signer
     signerPublic <- loadPublicIdentity (Text.unpack (trustMemberPublicKey signerMember))
-    signatureValid <- verifyDocument signerPublic "gremlin/trust-event/v1\NUL" document
+    signatureValid <- verifyDocument signerPublic "gremlin/trust-event/v2\NUL" document
     unless signatureValid (ioError (userError "invalid trust-event signature"))
     case wireParents wire of
       [] -> do
         unless (Map.size members == 1 && wireSigner wire == trustMemberFingerprint signerMember &&
           wireEpoch wire == 0) $
           ioError (userError "invalid self-signed trust root")
-      parents -> do
-        parentStates <- traverse
-          (\parent -> maybe (ioError (userError ("missing trust parent: " <> Text.unpack parent))) pure (Map.lookup parent known))
-          parents
+      _parents -> do
         unless (all ((== wireRepository wire) . trustStateRepository) parentStates) $
           ioError (userError "trust event changes repository identity")
         unless (all ((== wireVisibility wire) . trustStateVisibility) parentStates) $
           ioError (userError "trust event changes repository visibility")
         when (any trustStateRolesEnabled parentStates && not (wireRolesEnabled wire)) $
           ioError (userError "trust event attempts to disable role mode")
+        forM_ parentStates $ \parent -> validateProtocolTransition
+          (trustStateProtocol parent) (wireProtocol wire)
         let previousEpoch = maximum (map trustStateEpoch parentStates)
         unless (wireEpoch wire == previousEpoch || wireEpoch wire == previousEpoch + 1) $
           ioError (userError "trust epoch must stay constant or advance by exactly one")
@@ -324,6 +383,7 @@ writeTransition repo signer context members envelopes epoch rolesEnabled secrets
     , wireMembers = Map.elems members
     , wireEnvelopes = envelopes
     , wireDataFrontier = frontier
+    , wireProtocol = trustStateProtocol old
     , wireSigner = publicIdentityFingerprint (identityPublic signer)
     }
   pure TrustContext
@@ -334,7 +394,7 @@ writeTransition repo signer context members envelopes epoch rolesEnabled secrets
 
 writeTrust :: Repository -> Identity -> TrustWire -> IO TrustState
 writeTrust repo identity wire = do
-  document <- signDocument identity "gremlin/trust-event/v1\NUL" (toJSON wire)
+  document <- signDocument identity "gremlin/trust-event/v2\NUL" (toJSON wire)
   eventId <- signedDocumentId document
   _ <- writeEventCommit repo TrustEvents (encodeSignedDocument document)
   pure (stateFromWire eventId wire (Map.fromList
@@ -351,6 +411,7 @@ stateFromWire eventId TrustWire {..} members = TrustState
   , trustStateMembers = members
   , trustStateEnvelopes = wireEnvelopes
   , trustStateDataFrontier = wireDataFrontier
+  , trustStateProtocol = wireProtocol
   , trustStateSigner = wireSigner
   }
 
@@ -363,14 +424,21 @@ currentDataFrontier repo = do
 
 validateState :: TrustState -> IO ()
 validateState state = do
+  let repositoryId = trustStateRepository state
+  unless (Text.length repositoryId == 22 && Text.all validRepositoryCharacter repositoryId) $
+    ioError (userError "repository identity must be a 22-character base64url value")
   when (Map.null (trustStateMembers state)) (ioError (userError "trust state has no members"))
   unless (Map.keysSet (trustStateMembers state) == Map.keysSet (trustStateEnvelopes state)) $
     ioError (userError "trust member and envelope sets differ")
   when (trustStateRolesEnabled state && not (any ((== RoleAdmin) . trustMemberRole) (Map.elems (trustStateMembers state)))) $
     ioError (userError "role-mode trust state has no administrator")
+  validateProtocolShape (trustStateProtocol state)
+ where
+  validRepositoryCharacter character = isAlphaNum character || character == '-' || character == '_'
 
 authorizeAdmin :: TrustContext -> Identity -> IO ()
 authorizeAdmin context identity = do
+  ensureWriterCompatible context
   let state = trustContextState context
       fingerprint = publicIdentityFingerprint (identityPublic identity)
   member <- maybe (ioError (userError "current identity is not trusted")) pure
@@ -381,8 +449,12 @@ authorizeAdmin context identity = do
 wrapBundle :: Map Text TrustMember -> Map Int BS.ByteString -> IO (Map Text Text)
 wrapBundle members secrets = Map.fromList <$> traverse wrap (Map.elems members)
  where
-  encoded = LBS.toStrict (Aeson.encode
-    [object ["epoch" .= epoch, "secret" .= encodeBase64Url secret] | (epoch, secret) <- Map.toAscList secrets])
+  encoded = LBS.toStrict (Aeson.encode (object
+    [ "format" .= (1 :: Int)
+    , "suite" .= ("gremlin-epoch-keys-v1" :: Text)
+    , "keys" .= [object ["epoch" .= epoch, "secret" .= encodeBase64Url secret]
+        | (epoch, secret) <- Map.toAscList secrets]
+    ]))
   wrap member = do
     public <- loadPublicIdentity (Text.unpack (trustMemberPublicKey member))
     curvePublic <- ed25519PublicToX25519 (publicIdentityKey public)
@@ -399,17 +471,79 @@ unwrapBundle identity state = do
   curveSecret <- ed25519SecretToX25519 (identitySecretKey identity)
   plaintext <- openSeal curvePublic curveSecret envelope >>= maybe
     (ioError (userError "unable to decrypt repository key bundle")) pure
-  entries <- either (ioError . userError) pure (Aeson.eitherDecodeStrict' plaintext)
-  Map.fromList <$> traverse decodeEntry entries
+  bundle <- either (ioError . userError) pure (decodeJsonStrict plaintext :: Either String Aeson.Value)
+  entries <- either (ioError . userError) pure (AesonTypes.parseEither parseBundle bundle)
+  decoded <- traverse decodeEntry entries
+  let secrets = Map.fromList decoded
+  unless (Map.size secrets == length decoded) (ioError (userError "epoch-key bundle contains duplicate epochs"))
+  pure secrets
  where
+  parseBundle = withObject "epoch-key bundle" $ \value -> do
+    rejectUnknownFields "epoch-key bundle" ["format", "suite", "keys"] value
+    format <- value .: "format"
+    unless (format == (1 :: Int)) (fail "unsupported epoch-key bundle format")
+    suite <- value .: "suite"
+    unless (suite == ("gremlin-epoch-keys-v1" :: Text)) (fail "unsupported epoch-key bundle suite")
+    value .: "keys"
   decodeEntry value = case AesonTypes.parseEither (withObject "epoch key" $ \entry -> (,)
-      <$> entry .: "epoch"
+      <$ rejectUnknownFields "epoch key" ["epoch", "secret"] entry
+      <*> entry .: "epoch"
       <*> entry .: "secret") value of
     Left message -> ioError (userError message)
     Right (epoch, encoded) -> do
       secret <- either (ioError . userError) pure (decodeBase64Url encoded)
       unless (BS.length secret == 32) (ioError (userError "invalid epoch-secret length"))
       pure (epoch, secret)
+
+currentProtocol :: RepositoryProtocol
+currentProtocol = RepositoryProtocol
+  { protocolGeneration = 1
+  , protocolMinimumReader = 1
+  , protocolMinimumWriter = 1
+  , protocolRequiredFeatures = []
+  }
+
+currentReaderLevel, currentWriterLevel :: Int
+currentReaderLevel = 1
+currentWriterLevel = 1
+
+supportedFeatures :: Set.Set Text
+supportedFeatures = Set.empty
+
+ensureReaderCompatible :: TrustState -> IO ()
+ensureReaderCompatible state = do
+  let protocol = trustStateProtocol state
+      unknown = Set.fromList (protocolRequiredFeatures protocol) `Set.difference` supportedFeatures
+  when (protocolMinimumReader protocol > currentReaderLevel) $
+    ioError (userError "repository requires a newer Gremlin reader")
+  unless (Set.null unknown) $
+    ioError (userError ("repository requires unsupported features: " <> show (Set.toList unknown)))
+
+ensureWriterCompatible :: TrustContext -> IO ()
+ensureWriterCompatible context = do
+  ensureReaderCompatible (trustContextState context)
+  when (protocolMinimumWriter (trustStateProtocol (trustContextState context)) > currentWriterLevel) $
+    ioError (userError "repository requires a newer Gremlin writer")
+
+validateProtocolShape :: RepositoryProtocol -> IO ()
+validateProtocolShape protocol = do
+  unless (protocolGeneration protocol == 1) $
+    ioError (userError "unsupported repository protocol generation")
+  unless (protocolMinimumReader protocol > 0 && protocolMinimumWriter protocol > 0) $
+    ioError (userError "repository protocol levels must be positive")
+  let features = protocolRequiredFeatures protocol
+  unless (length features == Set.size (Set.fromList features) && features == Set.toAscList (Set.fromList features)) $
+    ioError (userError "required protocol features must be unique and sorted")
+
+validateProtocolTransition :: RepositoryProtocol -> RepositoryProtocol -> IO ()
+validateProtocolTransition old new = do
+  unless (protocolGeneration new >= protocolGeneration old &&
+      protocolMinimumReader new >= protocolMinimumReader old &&
+      protocolMinimumWriter new >= protocolMinimumWriter old) $
+    ioError (userError "trust transition attempts to lower repository protocol requirements")
+  unless (Set.fromList (protocolRequiredFeatures old) `Set.isSubsetOf`
+      Set.fromList (protocolRequiredFeatures new)) $
+    ioError (userError "trust transition attempts to remove a required protocol feature")
 
 deriveDatabaseKey :: TrustContext -> IO BS.ByteString
 deriveDatabaseKey = derivePurpose "gremlin/sqlcipher/v1"

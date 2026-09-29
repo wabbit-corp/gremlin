@@ -1,38 +1,178 @@
 module Main (main) where
 
-import Control.Exception (SomeException, bracket, catch, displayException, try)
-import Control.Monad (unless)
-import Data.Aeson (object, (.=))
+import Control.Concurrent (threadDelay)
+import Control.Exception (SomeException, bracket, bracket_, catch, displayException, evaluate, try)
+import Control.Monad (forM_, unless, void)
+import Data.Aeson (Value, object, (.=))
+import qualified Data.Aeson as Aeson
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as LBS
+import Data.Char (digitToInt)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Gremlin.Crypto
+import Gremlin.App (runGremlin)
+import Gremlin.CLI (gremlinCommand)
 import Gremlin.Database
+import Gremlin.Event
 import Gremlin.Identity
+import Gremlin.Lease
 import Gremlin.Projection
 import Gremlin.Repository
+import Gremlin.TagExpression (matchesTagExpression, parseTagExpression)
 import Gremlin.Trust
-import Gremlin.Types (VisibilityMode (Private))
+import Gremlin.Types
 import Gremlin.Web (renderMarkdown)
+import Gremlin.Watch
 import System.Directory
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (exitFailure)
-import System.FilePath ((</>))
-import System.Process (callProcess)
+import System.FilePath ((</>), takeDirectory)
+import qualified System.FSNotify as FS
+import System.Process (callProcess, readProcess)
+import System.Timeout (timeout)
+import Wabbit.CLI (Validation (..), defaultParseConfig, parseCommand)
 
 main :: IO ()
 main = do
   results <- traverse runTest
     [ ("authenticated encryption", testAead)
+    , ("CLI Boolean tag filters", testCliTagFilters)
+    , ("RFC 5869 HKDF", testHkdf)
+    , ("RFC 8785 JSON and duplicate-key rejection", testCanonicalJson)
+    , ("empty SQLite values remain non-null", testEmptySqlValues)
+    , ("batched Git reads stream without pipe deadlock", testBatchedGitRead)
     , ("OpenSSH identity conversion", testIdentity)
     , ("private repository replay and trust", testRepository)
+    , ("protocol evolution guards", testProtocolEvolution)
+    , ("projection incrementally follows safe appends", testIncrementalProjection)
+    , ("self-revocation leaves a loadable trust chain", testSelfRevocation)
+    , ("signed trust frontiers detect missing data", testMissingFrontier)
+    , ("document lifecycle and empty issue projection", testProjectionRegressions)
+    , ("concurrent document removal wins deterministically", testDocumentRemovalConcurrency)
+    , ("sibling edits materialize a conflict", testSiblingConflict)
+    , ("dependency normalization and cycle rejection", testDependencies)
+    , ("web user comments and rejection", testWebUserActions)
+    , ("claim validation and renewal", testClaims)
+    , ("lease cache invalidation and expiry", testLeaseCache)
+    , ("filesystem notifications and inventory cache", testRepositoryWatch)
+    , ("cache authentication, repair, and action failures", testCacheCompatibility)
+    , ("interrupted local state is repairable", testDoctorRepair)
+    , ("clone-local anchors and serialized governance", testCloneGovernance)
+    , ("partial backup restore is resumable", testPartialRestore)
+    , ("command safety and pre-commit diagnostics", testCommandSafety)
+    , ("issue archive, tombstones, and tag maintenance", testIssueLifecycle)
+    , ("concurrent issue removal wins deterministically", testIssueRemovalConcurrency)
+    , ("repository deinitialization and interrupted cleanup", testDeinitialization)
+    , ("historical mode rejects mutations before side effects", testHistoricalMutations)
+    , ("sync validates staged state before atomic installation", testSyncIsolation)
+    , ("version has no initialization side effects", testVersionIsReadOnly)
+    , ("outside-repository diagnostics", testOutsideRepository)
     , ("safe Markdown rendering", testMarkdown)
     ]
   unless (and results) exitFailure
+
+testCliTagFilters :: IO ()
+testCliTagFilters = do
+  issueResult <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "grep", "printed exercise codes", "--tag", "finding", "--tag", "ch02"]
+  case issueResult of
+    Success (GremlinRequest _ (Issue (IssueGrep terms (TagFilter tags Nothing) Nothing ExcludeArchived 50))) [] -> do
+      assertEqual "issue grep terms" ["printed exercise codes"] terms
+      assertEqual "issue grep tags" ["finding", "ch02"] tags
+    other -> ioError (userError ("unexpected issue grep parse result: " <> show other))
+  globalResult <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["grep", "parser", "--type", "issue", "--tag", "bug", "--tag", "urgent"]
+  case globalResult of
+    Success (GremlinRequest _ (Grep ["parser"] (Just "issue") (TagFilter tags Nothing) ExcludeArchived 50)) [] ->
+      assertEqual "global grep tags" ["bug", "urgent"] tags
+    other -> ioError (userError ("unexpected global grep parse result: " <> show other))
+  deinitDryRun <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["admin", "deinit", "--dry-run"]
+  case deinitDryRun of
+    Success (GremlinRequest _ (Admin (AdminDeinit True Nothing))) [] -> pure ()
+    other -> ioError (userError ("unexpected deinit dry-run parse result: " <> show other))
+  deinitConfirmed <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["admin", "deinit", "--confirm", "repository-id"]
+  case deinitConfirmed of
+    Success (GremlinRequest _ (Admin (AdminDeinit False (Just "repository-id")))) [] -> pure ()
+    other -> ioError (userError ("unexpected confirmed deinit parse result: " <> show other))
+  expression <- either (ioError . userError . Text.unpack) pure
+    (parseTagExpression "bug OR urgent AND documentation")
+  assertEqual "AND binds more tightly than OR"
+    (TagOr (TagName "bug") (TagAnd (TagName "urgent") (TagName "documentation"))) expression
+  assert "Boolean expression matches its OR branch"
+    (matchesTagExpression (Set.fromList ["BUG"]) expression)
+  assert "Boolean expression enforces its AND branch"
+    (not (matchesTagExpression (Set.fromList ["urgent"]) expression))
+  tagOnly <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "grep", "--tags", "bug AND (urgent OR documentation)", "--status", "ready"]
+  case tagOnly of
+    Success (GremlinRequest _ (Issue (IssueGrep [] (TagFilter [] (Just parsed)) (Just "ready") ExcludeArchived 50))) [] ->
+      assertEqual "parenthesized CLI tag expression"
+        (TagAnd (TagName "bug") (TagOr (TagName "urgent") (TagName "documentation"))) parsed
+    other -> ioError (userError ("unexpected tag-only grep parse result: " <> show other))
+  limited <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "list", "--tag", "bug", "--limit", "25"]
+  case limited of
+    Success (GremlinRequest _ (Issue (IssueList Nothing (TagFilter ["bug"] Nothing) ExcludeArchived (Just 25)))) [] -> pure ()
+    other -> ioError (userError ("unexpected limited issue-list parse result: " <> show other))
+  archived <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "list", "--archived-only"]
+  case archived of
+    Success (GremlinRequest _ (Issue (IssueList Nothing (TagFilter [] Nothing) OnlyArchived Nothing))) [] -> pure ()
+    other -> ioError (userError ("unexpected archived issue-list parse result: " <> show other))
+  archive <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "archive", "--status", "done", "--before", "90d", "--dry-run"]
+  case archive of
+    Success (GremlinRequest _ (Issue (IssueArchive True [] (Just "done") (Just "90d") True))) [] -> pure ()
+    other -> ioError (userError ("unexpected issue-archive parse result: " <> show other))
+  tagRename <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["tag", "rename", "needs-review", "review", "--include-archived"]
+  case tagRename of
+    Success (GremlinRequest _ (Tag (TagRename "needs-review" "review" True))) [] -> pure ()
+    other -> ioError (userError ("unexpected tag-rename parse result: " <> show other))
+  commented <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "comment", "issue-id", "--message", "reviewed"]
+  case commented of
+    Success (GremlinRequest _ (Issue (IssueComment "issue-id" (Just "reviewed") Nothing))) [] -> pure ()
+    other -> ioError (userError ("unexpected issue-comment parse result: " <> show other))
+  linked <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["issue", "link", "child", "blocked-by", "parent"]
+  case linked of
+    Success (GremlinRequest _ (Issue (IssueLink True "child" DependsOn "parent"))) [] -> pure ()
+    other -> ioError (userError ("unexpected blocked-by parse result: " <> show other))
+  fromEnvironment <- parseCommand
+    (defaultParseConfig (Map.singleton "GREMLIN_REPO" "/tmp/gremlin-repository"))
+    gremlinCommand ["status"]
+  case fromEnvironment of
+    Success (GremlinRequest options Status) [] ->
+      assertEqual "GREMLIN_REPO fallback" (Just "/tmp/gremlin-repository") (globalRepo options)
+    other -> ioError (userError ("unexpected environment repository parse result: " <> show other))
 
 runTest :: (String, IO ()) -> IO Bool
 runTest (name, action) =
   (action >> putStrLn ("PASS  " <> name) >> pure True) `catch` \(failure :: SomeException) -> do
     putStrLn ("FAIL  " <> name <> ": " <> displayException failure)
     pure False
+
+testBatchedGitRead :: IO ()
+testBatchedGitRead = withScratch "git-batch-stream" $ \directory -> do
+  callProcess "git" ["-C", directory, "init", "-q"]
+  repo <- discoverRepository (Just directory)
+  let body = BS.replicate 8192 120
+      objectCount = 2048
+  objectId <- writeRefDocument repo "refs/test/batch-stream" body
+  result <- timeout 5000000
+    (readRefDocumentsAt repo (replicate objectCount ("refs/test/batch-stream", objectId)))
+  case result of
+    Nothing -> ioError (userError "batched Git object read deadlocked")
+    Just rows -> do
+      assertEqual "batched Git object count" objectCount (length rows)
+      assert "batched Git object bodies are intact"
+        (all (\(_, _, stored) -> stored == body) rows)
 
 testAead :: IO ()
 testAead = do
@@ -46,6 +186,55 @@ testAead = do
   emptyCiphertext <- aeadEncrypt key nonce "empty" ""
   empty <- aeadDecrypt key nonce "empty" emptyCiphertext
   assertEqual "empty AEAD plaintext" (Just "") empty
+
+testHkdf :: IO ()
+testHkdf = do
+  output <- hkdfSha256
+    (hex "000102030405060708090a0b0c")
+    (hex "f0f1f2f3f4f5f6f7f8f9")
+    (BS.replicate 22 0x0b)
+  assertEqual "RFC 5869 test case 1, first output block"
+    (hex "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf") output
+
+testCanonicalJson :: IO ()
+testCanonicalJson = do
+  let duplicate = decodeJsonStrict "{\"field\":1,\"field\":2}" :: Either String Value
+  assert "duplicate object keys are rejected" (case duplicate of Left _ -> True; Right _ -> False)
+  let enormous = decodeJsonStrict "{\"number\":1e9999}" :: Either String Value
+  assert "numbers outside the JCS IEEE-754 range are rejected"
+    (case enormous of Left _ -> True; Right _ -> False)
+  source <- either (ioError . userError) pure
+    (decodeJsonStrict "{\"numbers\":[333333333.33333329,1E30,4.50,2e-3,1e-27]}" :: Either String Value)
+  assertEqual "JCS IEEE-754 number serialization"
+    "{\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27]}"
+    (canonicalJson source)
+  firstAlias <- either (ioError . userError) pure
+    (decodeJsonStrict "{\"epoch\":9007199254740992}" :: Either String Value)
+  secondAlias <- either (ioError . userError) pure
+    (decodeJsonStrict "{\"epoch\":9007199254740993}" :: Either String Value)
+  assertEqual "JCS aliases have one application meaning" firstAlias secondAlias
+  boundary <- either (ioError . userError) pure
+    (decodeJsonStrict "{\"number\":1e23}" :: Either String Value)
+  assertEqual "JCS uses ECMAScript shortest positive exponent"
+    "{\"number\":1e+23}" (canonicalJson boundary)
+  notationBoundaries <- either (ioError . userError) pure
+    (decodeJsonStrict "[-0,1e20,1e21,1e-6,1e-7]" :: Either String Value)
+  assertEqual "JCS follows ECMAScript fixed/scientific notation boundaries"
+    "[0,100000000000000000000,1e+21,0.000001,1e-7]"
+    (canonicalJson notationBoundaries)
+  let unknownEnvelope = decodeSignedDocument
+        "{\"format\":1,\"signed\":{},\"signature\":\"\",\"canonicalization\":\"rfc8785\",\"signature_suite\":\"ed25519-v1\",\"future\":true}"
+  assert "signed envelopes reject unknown fields"
+    (case unknownEnvelope of Left _ -> True; Right _ -> False)
+
+testEmptySqlValues :: IO ()
+testEmptySqlValues = withScratch "empty-sql" $ \directory ->
+  withDatabase (directory </> "values.sqlite3") Nothing $ \database -> do
+    execute database "CREATE TABLE values_test(text_value TEXT NOT NULL, blob_value BLOB NOT NULL)" []
+    execute database "INSERT INTO values_test(text_value,blob_value) VALUES (?,?)"
+      [SqlText "", SqlBlob ""]
+    rows <- query database "SELECT text_value,blob_value FROM values_test" []
+    assertEqual "empty SQL values" [[SqlText "", SqlBlob ""]] rows
 
 testIdentity :: IO ()
 testIdentity = withScratch "identity" $ \directory -> do
@@ -75,13 +264,95 @@ testMarkdown = do
         , "main = putStrLn \"hello\""
         , "```"
         ])
-  assert "Markdown heading" ("<h1>Project brief</h1>" `Text.isInfixOf` rendered)
+  assert "Markdown heading has a stable fragment"
+    ("<h1 id='project-brief'>Project brief</h1>" `Text.isInfixOf` rendered)
   assert "Markdown code escapes HTML"
     ("&lt;script&gt;alert(1)&lt;/script&gt;" `Text.isInfixOf` rendered)
   assert "Markdown never emits user HTML" (not ("<script>alert(1)</script>" `Text.isInfixOf` rendered))
   assert "Markdown external link" ("href='https://example.test'" `Text.isInfixOf` rendered)
   assert "Markdown source link is inert" ("<code>src/Main.hs</code>" `Text.isInfixOf` rendered)
   assert "Markdown fenced code" ("data-language='haskell'" `Text.isInfixOf` rendered)
+  let lineBreaks = renderMarkdown "first line\nsecond line\n\nthird line"
+  assert "Markdown preserves authored line breaks"
+    ("<p>first line<br>\nsecond line</p><p>third line</p>" `Text.isInfixOf` lineBreaks)
+  assert "Markdown strips a hard-break marker"
+    ("<p>first<br>\nsecond</p>" == renderMarkdown "first  \nsecond")
+  let localLinks = renderMarkdown
+        "[readme](README.md) [section](docs/guide.md#install) [here](#project-brief)"
+  assert "Markdown repository links use the safe file route"
+    ("href='/file?path=README.md'" `Text.isInfixOf` localLinks)
+  assert "Markdown repository links retain fragments"
+    ("href='/file?path=docs%2Fguide.md#install'" `Text.isInfixOf` localLinks)
+  assert "Markdown same-document fragments remain links"
+    ("href='#project-brief'" `Text.isInfixOf` localLinks)
+  let parenthesized = renderMarkdown
+        "[one](HTTPS://example.test/a_(b)) and [two](https://example.test/c)"
+  assert "Markdown schemes are case-insensitive"
+    ("href='HTTPS://example.test/a_(b)'" `Text.isInfixOf` parenthesized)
+  assert "Markdown balanced link targets do not leak a closing parenthesis"
+    (not ("</a>)" `Text.isInfixOf` parenthesized))
+  let list = renderMarkdown "- first\n  continuation\n  - nested\n- second"
+  assert "Markdown list continuations remain in their item"
+    ("first<br>\ncontinuation" `Text.isInfixOf` list)
+  assert "Markdown nested lists remain nested"
+    ("<ul><li><p>first<br>\ncontinuation</p><ul><li>nested</li></ul></li><li>second</li></ul>" == list)
+  assert "Markdown ordered lists preserve their start"
+    ("<ol start='3'><li>third</li><li>fourth</li></ol>" ==
+      renderMarkdown "3. third\n4. fourth")
+  assert "Markdown nested inline constructs render recursively"
+    ("<p><strong>bold and <code>code</code></strong></p>" ==
+      renderMarkdown "**bold and `code`**")
+  assert "Markdown inline formatting may span authored line breaks"
+    ("<p><strong>bold<br>\ncontinuation</strong></p>" ==
+      renderMarkdown "**bold\ncontinuation**")
+  assert "Markdown escapes suppress formatting"
+    ("<p>*literal*</p>" == renderMarkdown "\\*literal*")
+  assert "Markdown fence length controls its closing fence"
+    ("<pre><code data-language='haskell'>``` inside</code></pre>" ==
+      renderMarkdown "````haskell\n``` inside\n````")
+  assert "Markdown supports setext headings"
+    ("<h2 id='project-notes'>Project notes</h2>" == renderMarkdown "Project notes\n---")
+  let table = renderMarkdown (Text.unlines
+        [ "| Construct | State | Notes |"
+        , "| :--- | :---: | ---: |"
+        , "| `a | b` | **ready** | escaped \\| pipe |"
+        , "| short | pending |"
+        ])
+  assert "Markdown renders pipe tables structurally"
+    ("<div class='table-scroll'><table><thead><tr>" `Text.isPrefixOf` table &&
+      "<tbody><tr>" `Text.isInfixOf` table && "</tbody></table></div>" `Text.isSuffixOf` table)
+  assert "Markdown table alignment is retained"
+    ("<th class='align-left'>Construct</th>" `Text.isInfixOf` table &&
+      "<th class='align-center'>State</th>" `Text.isInfixOf` table &&
+      "<th class='align-right'>Notes</th>" `Text.isInfixOf` table)
+  assert "Markdown table pipes in code and escapes stay in their cells"
+    ("<td class='align-left'><code>a | b</code></td>" `Text.isInfixOf` table &&
+      "<td class='align-right'>escaped | pipe</td>" `Text.isInfixOf` table)
+  assert "Markdown pads short table rows"
+    ("<td class='align-right'></td>" `Text.isInfixOf` table)
+  let embeddedImage = renderMarkdown "![diagram](data:image/png;base64,AAAA)"
+  assert "Markdown renders supported embedded images without exposing their payload as text"
+    ("<p><img src='data:image/png;base64,AAAA' alt='diagram' loading='lazy' decoding='async'></p>" ==
+      embeddedImage)
+  let hostile = Text.replicate (2 * 1024 * 1024) "["
+      hostileRendered = renderMarkdown hostile
+  assertEqual "Markdown unmatched delimiters render without data loss"
+    (Text.length hostile + Text.length ("<p></p>" :: Text.Text)) (Text.length hostileRendered)
+  assert "Markdown autolinks still render with surrounding angle text"
+    ("&lt;&lt;<a href='HTTPS://example.test'" `Text.isInfixOf`
+      renderMarkdown "<<<HTTPS://example.test> end < tail")
+  assertEqual "Markdown non-URL angles remain literal"
+    "<p>&lt;tag&gt; and &lt;word&gt;</p>" (renderMarkdown "<tag> and <word>")
+  let angles = Text.replicate 64000 "<"
+      fragments = Text.replicate 8000 "<http://"
+      badAngles = renderMarkdown angles
+      badFragments = renderMarkdown fragments
+  fastAngles <- timeout 2000000 (evaluate (Text.length badAngles))
+  fastFragments <- timeout 2000000 (evaluate (Text.length badFragments))
+  assertEqual "Markdown unmatched angles have bounded rendering time"
+    (Just (4 * Text.length angles + 7)) fastAngles
+  assertEqual "Markdown malformed autolinks do not repeatedly scan the suffix"
+    (Just (Text.length fragments + 3 * 8000 + 7)) fastFragments
 
 testRepository :: IO ()
 testRepository = withScratch "repository" $ \directory -> do
@@ -108,6 +379,12 @@ testRepository = withScratch "repository" $ \directory -> do
     , "created_at" .= ("2026-01-01T00:00:00Z" :: Text.Text)
     ])
   assertProjection repo context0 issueId
+  eventObjects <- readEvents repo DataEvents
+  assert "private event object excludes plaintext canary"
+    (all (not . BS.isInfixOf "purple-marmot" . snd) eventObjects)
+  databaseBytes <- BS.readFile (repositoryRuntimeDir repo </> "test-0.sqlite3")
+  assert "private SQLCipher file excludes plaintext canary"
+    (not ("purple-marmot" `BS.isInfixOf` databaseBytes))
   context1 <- trustIdentity repo first context0 (identityPublic second) Nothing
   loadedBySecond <- loadTrust repo second
   assertEqual "new member sees current trust head"
@@ -136,6 +413,1163 @@ testRepository = withScratch "repository" $ \directory -> do
   exclude <- readFile (repositoryCommonGitDir repo </> "info" </> "exclude")
   assert "runtime directory is locally excluded" (".gremlin/" `elem` lines exclude)
 
+testProtocolEvolution :: IO ()
+testProtocolEvolution = do
+  withScratch "protocol-writer" $ \directory -> do
+    (repo, identity, context) <- initializedRepository directory "identity"
+    let state = trustContextState context
+        protocol = trustStateProtocol state
+        future = context
+          { trustContextState = state
+              { trustStateProtocol = protocol {protocolMinimumWriter = 2} }
+          }
+    before <- listRefTips repo "refs/gremlin/data/"
+    assertThrows "newer writer floor" (appendPayload repo identity future
+      (issueAdd "blocked" "Blocked old writer" ""))
+    assertEqual "writer fence does not move refs" before =<< listRefTips repo "refs/gremlin/data/"
+    staleEvent <- appendPayload repo identity context (issueAdd "stale" "Stale writer" "")
+    let activatedState = state
+          { trustStateId = "synthetic-protocol-activation"
+          , trustStateProtocol = protocol {protocolMinimumWriter = 2}
+          , trustStateDataFrontier = []
+          }
+        activated = context
+          { trustContextState = activatedState
+          , trustContextStates = Map.insert (trustStateId activatedState) activatedState
+              (trustContextStates context)
+          }
+        observedState = activatedState {trustStateDataFrontier = [staleEvent]}
+        observed = activated
+          { trustContextState = observedState
+          , trustContextStates = Map.insert (trustStateId observedState) observedState
+              (trustContextStates context)
+          }
+    key <- deriveDatabaseKey context
+    withDatabase (directory </> "activation.sqlite3") (Just key) $ \database -> do
+      initializeSchema database
+      assertThrows "stale writer outside activation frontier"
+        (rebuildProjection repo activated database)
+      _ <- rebuildProjection repo observed database
+      rows <- query database "SELECT id FROM issues WHERE id='stale'" []
+      assertEqual "observed pre-activation event remains valid" [[SqlText "stale"]] rows
+  withScratch "protocol-operation" $ \directory -> do
+    (repo, identity, context) <- initializedRepository directory "identity"
+    _ <- appendPayload repo identity context (object
+      [ "operation" .= ("issue.add" :: Text.Text)
+      , "id" .= ("future-field" :: Text.Text)
+      , "title" .= ("Unknown semantics" :: Text.Text)
+      , "body" .= ("" :: Text.Text)
+      , "tags" .= ([] :: [Text.Text])
+      , "anchors" .= ([] :: [Text.Text])
+      , "created_at" .= ("2026-01-01T00:00:00Z" :: Text.Text)
+      , "future_meaning" .= True
+      ])
+    key <- deriveDatabaseKey context
+    withDatabase (directory </> "strict.sqlite3") (Just key) $ \database -> do
+      initializeSchema database
+      assertThrows "unknown operation field" (rebuildProjection repo context database)
+  withScratch "projection-schema" $ \directory -> do
+    (repo, identity, context) <- initializedRepository directory "identity"
+    _ <- appendPayload repo identity context (issueAdd "cache" "Cache schema" "")
+    key <- deriveDatabaseKey context
+    withDatabase (directory </> "projection.sqlite3") (Just key) $ \database -> do
+      initializeSchema database
+      _ <- rebuildProjection repo context database
+      execute database "UPDATE metadata SET value='future-projection' WHERE key='projection_schema'" []
+      assertThrows "projection schema mismatch" (ensureProjection repo context database)
+  withScratch "required-revision" $ \directory -> do
+    (repo, identity, context) <- initializedRepository directory "identity"
+    _ <- appendPayload repo identity context (issueAdd "revisioned" "Revisioned" "")
+    _ <- appendPayload repo identity context (object
+      [ "operation" .= ("issue.edit" :: Text.Text)
+      , "id" .= ("revisioned" :: Text.Text)
+      , "title" .= ("Missing revision" :: Text.Text)
+      , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+      ])
+    key <- deriveDatabaseKey context
+    withDatabase (directory </> "required-revision.sqlite3") (Just key) $ \database -> do
+      initializeSchema database
+      assertThrows "state changes require base_revision"
+        (rebuildProjection repo context database)
+
+testIncrementalProjection :: IO ()
+testIncrementalProjection = withScratch "incremental-projection" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  _ <- appendPayload repo identity context (issueAdd "first" "First" "")
+  key <- deriveDatabaseKey context
+  withDatabase (directory </> "incremental.sqlite3") (Just key) $ \database -> do
+    initializeSchema database
+    assertEqual "initial projection size" 1 =<< rebuildProjection repo context database
+    execute database "INSERT INTO metadata(key,value) VALUES ('incremental_probe','retained')" []
+    _ <- appendPayload repo identity context (issueAdd "second" "Second" "")
+    assertEqual "incremental projection size" 2 =<< ensureProjection repo context database
+    assertEqual "incremental projection retains unrelated cache metadata"
+      [[SqlText "retained"]] =<<
+        query database "SELECT value FROM metadata WHERE key='incremental_probe'" []
+    assertEqual "incremental projection applies only the appended event"
+      [[SqlText "first"], [SqlText "second"]] =<<
+        query database "SELECT id FROM issues ORDER BY id" []
+    tips <- listRefTips repo "refs/gremlin/data/"
+    case tips of
+      [(refName, objectId)] -> do
+        _ <- gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack objectId]
+        assertEqual "rewritten history rebuild size" 0 =<< ensureProjection repo context database
+        assertEqual "rewritten history takes full rebuild path" [] =<<
+          query database "SELECT value FROM metadata WHERE key='incremental_probe'" []
+      other -> ioError (userError ("unexpected data refs: " <> show other))
+
+testSelfRevocation :: IO ()
+testSelfRevocation = withScratch "self-revocation" $ \directory -> do
+  (repo, first, context0) <- initializedRepository directory "first"
+  let secondKey = directory </> "second"
+  generateIdentity secondKey
+  second <- loadIdentity secondKey
+  context1 <- trustIdentity repo first context0 (identityPublic second) Nothing
+  updated <- revokeIdentity repo first context1
+    (publicIdentityFingerprint (identityPublic first))
+  loaded <- loadTrust repo second
+  assertEqual "remaining member loads self-revocation"
+    (trustStateId (trustContextState updated))
+    (trustStateId (trustContextState loaded))
+  assertThrows "revoked signer cannot unwrap the new epoch" (loadTrust repo first)
+
+testMissingFrontier :: IO ()
+testMissingFrontier = withScratch "missing-frontier" $ \directory -> do
+  (repo, identity, context0) <- initializedRepository directory "identity"
+  _ <- appendPayload repo identity context0 (issueAdd "frontier-issue" "Frontier" "")
+  context1 <- rotateTrust repo identity context0
+  dataRefs <- listRefTips repo "refs/gremlin/data/"
+  mapM_ (\(refName, objectId) ->
+    gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack objectId] >> pure ()) dataRefs
+  key <- deriveDatabaseKey context1
+  withDatabase (directory </> "missing.sqlite3") (Just key) $ \database -> do
+    initializeSchema database
+    assertThrows "missing signed data frontier" (rebuildProjection repo context1 database)
+
+testProjectionRegressions :: IO ()
+testProjectionRegressions = withScratch "projection-regressions" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  _ <- appendPayload repo identity context (issueAdd "empty-issue" "Empty body" "")
+  documentRevision <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.add" :: Text.Text)
+    , "id" .= ("doc-one" :: Text.Text)
+    , "path" .= ("notes/test.md" :: Text.Text)
+    , "title" .= (Nothing :: Maybe Text.Text)
+    , "content" .= ("Document" :: Text.Text)
+    , "tags" .= (["review"] :: [Text.Text])
+    , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.add" :: Text.Text)
+    , "id" .= ("doc-duplicate" :: Text.Text)
+    , "path" .= ("notes/test.md" :: Text.Text)
+    , "title" .= (Nothing :: Maybe Text.Text)
+    , "content" .= ("Duplicate" :: Text.Text)
+    , "tags" .= ([] :: [Text.Text])
+    , "updated_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.remove" :: Text.Text)
+    , "id" .= ("doc-one" :: Text.Text)
+    , "base_revision" .= documentRevision
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.tag" :: Text.Text)
+    , "id" .= ("doc-one" :: Text.Text)
+    , "add" .= True
+    , "tags" .= (["stale"] :: [Text.Text])
+    , "base_revision" .= documentRevision
+    , "updated_at" .= ("2026-01-01T00:00:04Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.link" :: Text.Text)
+    , "id" .= ("doc-one" :: Text.Text)
+    , "add" .= True
+    , "kind" .= ("references" :: Text.Text)
+    , "target" .= ("README.md" :: Text.Text)
+    , "base_revision" .= documentRevision
+    , "updated_at" .= ("2026-01-01T00:00:05Z" :: Text.Text)
+    ])
+  withProjection directory repo context "lifecycle" $ \database -> do
+    rows <- query database "SELECT body FROM issues WHERE id='empty-issue'" []
+    assertEqual "empty issue body" [[SqlText ""]] rows
+    documents <- query database "SELECT id FROM documents" []
+    tags <- query database "SELECT document_id FROM document_tags" []
+    references <- query database "SELECT source_id FROM references_index WHERE source_type='doc'" []
+    conflicts <- query database "SELECT entity_id,operation FROM conflicts ORDER BY operation" []
+    assertEqual "tagged document removal" [] documents
+    assertEqual "tagged document children removed" [] tags
+    assertEqual "removed document has no dangling references" [] references
+    assertEqual "duplicate and stale document mutations become explicit conflicts"
+      [ [SqlText "doc-duplicate", SqlText "doc.add"]
+      , [SqlText "doc-one", SqlText "doc.link"]
+      , [SqlText "doc-one", SqlText "doc.tag"]
+      ] conflicts
+    _ <- rebuildProjection repo context database
+    pure ()
+
+testSiblingConflict :: IO ()
+testSiblingConflict = withScratch "sibling-conflict" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  baseRevision <- appendPayload repo identity context (issueAdd "shared" "Original" "body")
+  let repoA = repo {repositoryReplicaId = Just "replica-a"}
+      repoB = repo {repositoryReplicaId = Just "replica-b"}
+      edit title = object
+        [ "operation" .= ("issue.edit" :: Text.Text)
+        , "id" .= ("shared" :: Text.Text)
+        , "title" .= (title :: Text.Text)
+        , "base_revision" .= baseRevision
+        , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+        ]
+  _ <- appendPayload repoA identity context (edit "Edit A")
+  [(refA, oidA)] <- filter ((== "refs/gremlin/data/replica-a") . fst) <$>
+    listRefTips repo "refs/gremlin/data/replica-a"
+  _ <- gitText repo ["update-ref", "-d", Text.unpack refA, Text.unpack oidA]
+  _ <- appendPayload repoB identity context (edit "Edit B")
+  _ <- gitText repo ["update-ref", Text.unpack refA, Text.unpack oidA]
+  withProjection directory repo context "conflict" $ \database -> do
+    conflicts <- query database
+      "SELECT entity_id,operation,expected_revision FROM conflicts" []
+    assertEqual "one sibling edit conflict"
+      [[SqlText "shared", SqlText "issue.edit", SqlText baseRevision]] conflicts
+    titles <- query database "SELECT title FROM issues WHERE id='shared'" []
+    assert "one sibling edit remains visible"
+      (titles == [[SqlText "Edit A"]] || titles == [[SqlText "Edit B"]])
+
+testDocumentRemovalConcurrency :: IO ()
+testDocumentRemovalConcurrency = withScratch "document-remove-conflict" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  baseRevision <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.add" :: Text.Text)
+    , "id" .= ("shared-doc" :: Text.Text)
+    , "path" .= ("notes/shared.md" :: Text.Text)
+    , "content" .= ("shared" :: Text.Text)
+    , "updated_at" .= ("2026-01-01T00:00:00Z" :: Text.Text)
+    ])
+  let repoA = repo {repositoryReplicaId = Just "replica-a"}
+      repoB = repo {repositoryReplicaId = Just "replica-b"}
+  _ <- appendPayload repoA identity context (object
+    [ "operation" .= ("doc.tag" :: Text.Text)
+    , "id" .= ("shared-doc" :: Text.Text)
+    , "add" .= True
+    , "tags" .= (["concurrent"] :: [Text.Text])
+    , "base_revision" .= baseRevision
+    , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+    ])
+  [(refA, oidA)] <- listRefTips repo "refs/gremlin/data/replica-a"
+  void (gitText repo ["update-ref", "-d", Text.unpack refA, Text.unpack oidA])
+  _ <- appendPayload repoB identity context (object
+    [ "operation" .= ("doc.remove" :: Text.Text)
+    , "id" .= ("shared-doc" :: Text.Text)
+    , "base_revision" .= baseRevision
+    , "updated_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
+    ])
+  void (gitText repo ["update-ref", Text.unpack refA, Text.unpack oidA])
+  withProjection directory repo context "document-remove" $ \database -> do
+    assertEqual "concurrent remove tombstones document" [] =<<
+      query database "SELECT id FROM documents WHERE id='shared-doc'" []
+    assertEqual "concurrent tag has no surviving child row" [] =<<
+      query database "SELECT tag FROM document_tags WHERE document_id='shared-doc'" []
+    assertEqual "concurrent additive is explicitly conflicted"
+      [[SqlText "doc.tag", SqlText "concurrent document removal supersedes this mutation"]] =<<
+      query database "SELECT operation,detail FROM conflicts WHERE entity_id='shared-doc'" []
+
+testDependencies :: IO ()
+testDependencies = withScratch "dependencies" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  revisionA <- appendPayload repo identity context (issueAdd "issue-a" "A" "")
+  revisionB <- appendPayload repo identity context (issueAdd "issue-b" "B" "")
+  _ <- appendPayload repo identity context (issueEdit "issue-a" revisionA "ready")
+  _ <- appendPayload repo identity context (issueEdit "issue-b" revisionB "ready")
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.link" :: Text.Text)
+    , "id" .= ("issue-a" :: Text.Text)
+    , "add" .= True
+    , "kind" .= ("blocks" :: Text.Text)
+    , "target" .= ("issue-b" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.link" :: Text.Text)
+    , "id" .= ("issue-a" :: Text.Text)
+    , "add" .= True
+    , "kind" .= ("depends-on" :: Text.Text)
+    , "target" .= ("issue-b" :: Text.Text)
+    ])
+  withProjection directory repo context "dependencies" $ \database -> do
+    relations <- query database
+      "SELECT source_id,kind,target_id FROM issue_relations ORDER BY source_id" []
+    assertEqual "blocks normalizes to inverse depends-on"
+      [[SqlText "issue-b", SqlText "depends-on", SqlText "issue-a"]] relations
+    ready <- query database
+      "SELECT id FROM issues i WHERE status='ready' AND NOT EXISTS (SELECT 1 FROM issue_relations r JOIN issues blocker ON blocker.id=r.target_id WHERE r.source_id=i.id AND r.kind='depends-on' AND blocker.status NOT IN ('done','cancelled')) ORDER BY id" []
+    assertEqual "blocked target is absent from ready work" [[SqlText "issue-a"]] ready
+    conflicts <- query database "SELECT operation,detail FROM conflicts" []
+    assertEqual "reciprocal dependency becomes a conflict"
+      [[SqlText "issue.link", SqlText "dependency relation would create a cycle"]] conflicts
+
+testWebUserActions :: IO ()
+testWebUserActions = withScratch "web-user-actions" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  revision <- appendPayload repo identity context (issueAdd "web-issue" "Review me" "body")
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.comment" :: Text.Text)
+    , "id" .= ("web-issue" :: Text.Text)
+    , "comment_id" .= ("web-comment" :: Text.Text)
+    , "body" .= ("A user comment" :: Text.Text)
+    , "origin" .= ("user" :: Text.Text)
+    , "created_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.comment" :: Text.Text)
+    , "id" .= ("web-issue" :: Text.Text)
+    , "comment_id" .= ("web-comment" :: Text.Text)
+    , "body" .= ("A user comment" :: Text.Text)
+    , "origin" .= ("user" :: Text.Text)
+    , "created_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.comment" :: Text.Text)
+    , "id" .= ("web-issue" :: Text.Text)
+    , "comment_id" .= ("agent-comment" :: Text.Text)
+    , "body" .= ("An attributed agent comment" :: Text.Text)
+    , "agent_id" .= ("review-agent" :: Text.Text)
+    , "created_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+    ])
+  rejectionRevision <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.reject" :: Text.Text)
+    , "id" .= ("web-issue" :: Text.Text)
+    , "comment_id" .= ("web-rejection" :: Text.Text)
+    , "body" .= ("Not a direction we should pursue" :: Text.Text)
+    , "origin" .= ("user" :: Text.Text)
+    , "base_revision" .= revision
+    , "updated_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.reject" :: Text.Text)
+    , "id" .= ("web-issue" :: Text.Text)
+    , "comment_id" .= ("web-rejection" :: Text.Text)
+    , "body" .= ("Not a direction we should pursue" :: Text.Text)
+    , "origin" .= ("user" :: Text.Text)
+    , "base_revision" .= revision
+    , "updated_at" .= ("2026-01-01T00:00:03Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.reject" :: Text.Text)
+    , "id" .= ("web-issue" :: Text.Text)
+    , "comment_id" .= ("duplicate-rejection" :: Text.Text)
+    , "body" .= ("Reject it twice" :: Text.Text)
+    , "origin" .= ("user" :: Text.Text)
+    , "base_revision" .= rejectionRevision
+    , "updated_at" .= ("2026-01-01T00:00:04Z" :: Text.Text)
+    ])
+  withProjection directory repo context "web-actions" $ \database -> do
+    issue <- query database "SELECT status FROM issues WHERE id='web-issue'" []
+    comments <- query database
+      "SELECT body,actor,agent_id FROM issue_comments WHERE issue_id='web-issue' ORDER BY created_at,id" []
+    conflicts <- query database "SELECT detail FROM conflicts WHERE operation='issue.reject'" []
+    assertEqual "user rejection cancels issue" [[SqlText "cancelled"]] issue
+    assertEqual "web actions carry user provenance"
+      [ [SqlText "An attributed agent comment", SqlText (publicIdentityFingerprint (identityPublic identity)), SqlText "review-agent"]
+      , [SqlText "A user comment", SqlText "user", SqlNull]
+      , [SqlText "Not a direction we should pursue", SqlText "user", SqlNull]
+      ] comments
+    assertEqual "terminal issue rejection is explicit conflict"
+      [[SqlText "terminal issue cannot be rejected"]] conflicts
+
+testClaims :: IO ()
+testClaims = withScratch "claims" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  assertThrows "empty claim agent" (claimIssue repo context identity "" "issue" 60)
+  first <- claimIssue repo context identity "agent-one" "issue" 60
+  second <- claimIssue repo context identity "agent-one" "issue" 60
+  assertEqual "claim renewal increments counter" (leaseCounter first + 1) (leaseCounter second)
+  leases <- activeLeases repo context
+  assertEqual "one active renewed claim" [leaseId second] (map leaseId leases)
+  [(firstRef, firstOid)] <- listRefTips repo "refs/gremlin/leases/"
+  void (gitText repo ["update-ref", "-d", Text.unpack firstRef, Text.unpack firstOid])
+  _ <- claimIssue repo context identity "agent-two" "issue" 60
+  void (gitText repo ["update-ref", Text.unpack firstRef, Text.unpack firstOid])
+  contested <- activeLeases repo context
+  assertEqual "one deterministic contested winner" 1
+    (length (filter ((== "contested-winner") . claimState contested) contested))
+  _ <- claimIssue repo context identity "agent-one" "issue" 60
+  assertThrows "contested loser cannot renew"
+    (claimIssue repo context identity "agent-two" "issue" 60)
+  _ <- releaseIssue repo context identity "agent-one" "issue"
+  _ <- releaseIssue repo context identity "agent-two" "issue"
+  assertEqual "release clears active claim" [] =<< activeLeases repo context
+
+testLeaseCache :: IO ()
+testLeaseCache = withScratch "lease-cache" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  cache <- newLeaseCache
+  first <- claimIssue repo context identity "cached-agent" "cached-issue" 60
+  assertEqual "cold lease cache" [leaseId first] . map leaseId =<< activeLeasesCached cache repo context
+  uncached <- activeLeases repo context
+  assertEqual "warm lease cache agrees" uncached =<< activeLeasesCached cache repo context
+  renewed <- claimIssue repo context identity "cached-agent" "cached-issue" 60
+  assertEqual "changed lease object invalidates cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo context
+  [(refName, oid)] <- listRefTips repo "refs/gremlin/leases/"
+  _ <- writeRefDocument repo refName "malformed lease"
+  assertThrows "cached lease changes are validated" (activeLeasesCached cache repo context)
+  void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
+  assertEqual "failed validation does not poison cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo context
+  void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack oid])
+  assertEqual "removed ref is not cached as active" [] =<< activeLeasesCached cache repo context
+  void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
+  _ <- releaseIssue repo context identity "cached-agent" "cached-issue"
+  assertEqual "release is reflected immediately" [] =<< activeLeasesCached cache repo context
+  short <- claimIssue repo context identity "expiry-agent" "expiry-issue" 1
+  assert "short claim initially active" . any ((== leaseId short) . leaseId) =<< activeLeasesCached cache repo context
+  threadDelay 1100000
+  assertEqual "unchanged cached claim expires" [] =<< activeLeasesCached cache repo context
+  let otherPath = directory </> "other"
+  generateIdentity otherPath
+  other <- loadIdentity otherPath
+  trusted <- trustIdentity repo identity context (identityPublic other) Nothing
+  _ <- claimIssue repo trusted other "other-agent" "other-issue" 60
+  assertEqual "trust extension refreshes cache" 1 . length =<< activeLeasesCached cache repo trusted
+  revoked <- revokeIdentity repo identity trusted (publicIdentityFingerprint (identityPublic other))
+  assertEqual "revoked member is no longer active" [] =<< activeLeasesCached cache repo revoked
+
+testRepositoryWatch :: IO ()
+testRepositoryWatch = withScratch "repository-watch" $ \directory -> do
+  let root = directory </> "checkout"
+      common = directory </> "common-git"
+      gitDir = common </> "worktrees" </> "checkout"
+  createDirectory root
+  createDirectory common
+  createDirectoryIfMissing True gitDir
+  let repo = Repository root gitDir common (root </> ".gremlin") Nothing
+      markdown = root </> "README.md"
+  writeFile markdown "initial"
+  watch <- newRepositoryWatch
+  fetchCount <- newIORef (0 :: Int)
+  let fetch = modifyIORef' fetchCount (+ 1) >> pure ["README.md"]
+  _ <- cachedMarkdownInventory watch fetch
+  _ <- cachedMarkdownInventory watch fetch
+  assertEqual "unchanged inventory is reused" 1 =<< readIORef fetchCount
+  FS.withManager $ \manager -> bracket (startRepositoryWatch manager repo watch) id $ \_ -> do
+    generation <- watchGeneration watch
+    writeFile markdown "changed"
+    waitForGeneration "Markdown edit notification" watch generation
+    _ <- cachedMarkdownInventory watch fetch
+    assert "generic file notifications invalidate the inventory" . (> 1) =<< readIORef fetchCount
+    let nested = root </> "notes"
+    createDirectory nested
+    writeFile (nested </> "new.md") "new document"
+    _ <- waitUntil "new Markdown inventory invalidation" $ do
+      _ <- cachedMarkdownInventory watch fetch
+      (> 1) <$> readIORef fetchCount
+    -- The common Git directory may live outside a worktree checkout.
+    createDirectoryIfMissing True (common </> "refs" </> "gremlin" </> "data")
+    beforeGit <- watchGeneration watch
+    writeFile (common </> "refs" </> "gremlin" </> "data" </> "replica") "new tip"
+    waitForGeneration "external common Git ref notification" watch beforeGit
+    beforeIndex <- watchGeneration watch
+    writeFile (gitDir </> "index") "new worktree index"
+    waitForGeneration "linked worktree index notification" watch beforeIndex
+    beforeRemoval <- watchGeneration watch
+    removeFile (nested </> "new.md")
+    waitForGeneration "Markdown removal notification" watch beforeRemoval
+  clearMarkdownInventory watch
+  _ <- cachedMarkdownInventory watch fetch
+  finalCount <- readIORef fetchCount
+  assert "reconciliation can refresh the inventory" (finalCount >= 3)
+ where
+  waitForGeneration label watch before = void (waitUntil label ((> before) <$> watchGeneration watch))
+  waitUntil label condition = do
+    result <- timeout 5000000 loop
+    assert (label <> " arrived") (result == Just ())
+   where
+    loop = do
+      ready <- condition
+      if ready then pure () else threadDelay 50000 >> loop
+
+testCacheCompatibility :: IO ()
+testCacheCompatibility = withScratch "cache-compatibility" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    let options = GlobalOptions (Just directory) Nothing Nothing Json 2 False
+    assertEqual "private cache fixture initialization" 0 =<< runGremlin (GremlinRequest options (Init False False))
+    assertEqual "cache fixture issue" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Existing cache issue") (Just "Original body") Nothing [] False Nothing)))
+    repo <- discoverRepository (Just directory)
+    identity <- loadIdentity (directory </> "home" </> ".gremlin" </> "keys" </> "id_default")
+    context <- loadTrust repo identity
+    key <- deriveDatabaseKey context
+    let path = repositoryRuntimeDir repo </> "db.sqlite3"
+    withDatabase path (Just key) $ \database -> execute database
+      "INSERT INTO metadata(key,value) VALUES ('compatibility_probe','keep')" []
+    assertEqual "existing encrypted cache opens unchanged" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing)))
+    result <- runGremlin (GremlinRequest options (Issue (IssueShow "not-an-issue")))
+    assert "invalid action returns a failure" (result /= 0)
+    withDatabase path (Just key) $ \database -> do
+      assertEqual "action errors do not rebuild or retry the cache" [[SqlText "keep"]] =<< query database
+        "SELECT value FROM metadata WHERE key='compatibility_probe'" []
+    writeFile path "interrupted cache"
+    assertEqual "corrupt disposable cache is recovered atomically" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing)))
+    withDatabase path (Just key) $ \database -> do
+      assertEqual "cache repair preserves existing issue data" [[SqlText "Existing cache issue"]] =<< query database
+        "SELECT title FROM issues" []
+    assertThrows "wrong key still fails authentication" (withDatabase path (Just (BS.replicate 32 0)) (const (pure ())))
+
+testDoctorRepair :: IO ()
+testDoctorRepair = withScratch "doctor-repair" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let repository = directory </> "repo"
+        home = directory </> "home"
+        options = GlobalOptions (Just repository) Nothing Nothing Json 2 False
+    createDirectory repository
+    callProcess "git" ["-C", repository, "init", "-q"]
+    assertEqual "repair fixture initialization" 0 =<<
+      runGremlin (GremlinRequest options (Init True False))
+    assertEqual "initialization is idempotent" 0 =<<
+      runGremlin (GremlinRequest options (Init True False))
+    repo <- discoverRepository (Just repository)
+    context <- loadTrust repo =<< loadIdentity (home </> ".gremlin" </> "keys" </> "id_default")
+    let repositoryState = home </> ".gremlin" </> "repos" </>
+          Text.unpack (trustStateRepository (trustContextState context))
+        clones = repositoryState </> "clones"
+        replicaFile = repositoryCommonGitDir repo </> "gremlin" </> "replica-id"
+        staleCache = repositoryRuntimeDir repo </> "db.sqlite3.rebuild-stale"
+        daemonFile = home </> ".gremlin" </> "serve" </> "daemon.json"
+        pendingGovernance = repositoryState </> "governance-head.pending"
+    cloneEntries <- listDirectory clones
+    case cloneEntries of
+      [cloneEntry] -> writeFile (clones </> cloneEntry </> "anchor.json") "torn"
+      _ -> ioError (userError "expected one clone checkpoint")
+    writeFile replicaFile "torn/ref\n"
+    writeFile staleCache "partial cache"
+    LBS.writeFile pendingGovernance (Aeson.encode (object
+      [ "format" .= (1 :: Int)
+      , "base" .= trustStateId (trustContextState context)
+      , "clone" .= repositoryCommonGitDir repo
+      ]))
+    createDirectoryIfMissing True (takeDirectory daemonFile)
+    writeFile daemonFile "{torn"
+    assertEqual "doctor repair succeeds" 0 =<<
+      runGremlin (GremlinRequest options (Doctor False True))
+    assertEqual "status succeeds after repair" 0 =<<
+      runGremlin (GremlinRequest options Status)
+    repaired <- discoverRepository (Just repository)
+    assert "doctor repairs unsafe replica IDs"
+      (maybe False validReplicaId (repositoryReplicaId repaired))
+    assert "doctor removes abandoned cache generations" =<< fmap not (doesFileExist staleCache)
+    assert "doctor quarantines malformed daemon state" =<< fmap not (doesFileExist daemonFile)
+
+testCloneGovernance :: IO ()
+testCloneGovernance = withScratch "clone-governance" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let cloneA = directory </> "clone-a"
+        cloneB = directory </> "clone-b"
+        options root = GlobalOptions (Just root) Nothing Nothing Json 2 False
+    createDirectory cloneA
+    createDirectory cloneB
+    callProcess "git" ["-C", cloneA, "init", "-q"]
+    callProcess "git" ["-C", cloneB, "init", "-q"]
+    assertEqual "first clone initialization" 0 =<<
+      runGremlin (GremlinRequest (options cloneA) (Init True False))
+    callProcess "git" ["-C", cloneB, "fetch", "-q", cloneA,
+      "+refs/gremlin/*:refs/gremlin/*"]
+    assertEqual "second clone local initialization" 0 =<<
+      runGremlin (GremlinRequest (options cloneB) (Init True False))
+    assertEqual "first clone data mutation" 0 =<< runGremlin
+      (GremlinRequest (options cloneA) (Issue (IssueAdd (Just "From A") (Just "body") Nothing [] False Nothing)))
+    assertEqual "second clone has an independent rollback anchor" 0 =<< runGremlin
+      (GremlinRequest (options cloneB) (Issue (IssueAdd (Just "From B") (Just "body") Nothing [] False Nothing)))
+    assertEqual "first clone trust rotation" 0 =<<
+      runGremlin (GremlinRequest (options cloneA) (Admin AdminRotate))
+    repoB <- discoverRepository (Just cloneB)
+    before <- listRefTips repoB "refs/gremlin/trust/"
+    assertEqual "stale clone trust mutation is rejected before writing" 4 =<<
+      runGremlin (GremlinRequest (options cloneB) (Admin AdminRotate))
+    assertEqual "rejected trust mutation leaves refs unchanged" before =<<
+      listRefTips repoB "refs/gremlin/trust/"
+    dataBefore <- listRefTips repoB "refs/gremlin/data/"
+    assertEqual "stale clone data mutation is rejected" 4 =<< runGremlin
+      (GremlinRequest (options cloneB) (Issue (IssueAdd (Just "Too stale") (Just "body") Nothing [] False Nothing)))
+    assertEqual "rejected stale data mutation leaves refs unchanged" dataBefore =<<
+      listRefTips repoB "refs/gremlin/data/"
+
+testPartialRestore :: IO ()
+testPartialRestore = withScratch "partial-restore" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let source = directory </> "source"
+        target = directory </> "target"
+        backup = directory </> "backup.bundle"
+        options root = GlobalOptions (Just root) Nothing Nothing Json 2 False
+    createDirectory source
+    createDirectory target
+    callProcess "git" ["-C", source, "init", "-q"]
+    callProcess "git" ["-C", target, "init", "-q"]
+    assertEqual "backup source initialization" 0 =<<
+      runGremlin (GremlinRequest (options source) (Init True False))
+    assertEqual "backup source issue" 0 =<< runGremlin
+      (GremlinRequest (options source) (Issue (IssueAdd (Just "Recover me") (Just "body") Nothing [] False Nothing)))
+    assertEqual "backup source creation" 0 =<<
+      runGremlin (GremlinRequest (options source) (Backup (BackupCreate backup)))
+    heads <- Text.lines . Text.pack <$> readProcess "git" ["-C", target, "bundle", "list-heads", backup] ""
+    let gremlinHeads = [(Text.strip rest, oid) | line <- heads,
+          let (oid, rest) = Text.breakOn " " line,
+          "refs/gremlin/" `Text.isPrefixOf` Text.strip rest]
+    case gremlinHeads of
+      (refName, _) : _ -> callProcess "git"
+        ["-C", target, "fetch", "-q", backup,
+         Text.unpack refName <> ":" <> Text.unpack refName]
+      [] -> ioError (userError "backup contains no test refs")
+    assertEqual "matching partial restore resumes" 0 =<<
+      runGremlin (GremlinRequest (options target) (Backup (BackupRestore backup)))
+    assertEqual "restored repository is readable" 0 =<<
+      runGremlin (GremlinRequest (options target) Status)
+
+testCommandSafety :: IO ()
+testCommandSafety = withScratch "command-safety" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    writeFile (directory </> "README.md") "# Overview\n\nGremlin source canary\n"
+    callProcess "git" ["-C", directory, "add", "README.md"]
+    callProcess "git"
+      ["-C", directory, "-c", "user.name=Gremlin Test", "-c", "user.email=test@localhost",
+       "commit", "-q", "-m", "initial"]
+    let keyPath = directory </> "identity"
+        options = GlobalOptions (Just directory) (Just keyPath) (Just "test-agent") Json 2 False
+    generateIdentity keyPath
+    assertEqual "command initialization" 0 =<< runGremlin (GremlinRequest options (Init False False))
+    let unsafeBodies =
+          [ "/tmp/outside.txt"
+          , "[absolute](/etc/passwd)"
+          , "[root](/)"
+          , "[traversal](../outside.hs)"
+          , "[drive](C:\\Users\\someone\\file.hs)"
+          , "[UNC](\\\\server\\share\\file.hs)"
+          ]
+    mapM_ (\body -> assertEqual "portable issue path rejection" 6 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Unsafe path")
+        (Just body) Nothing [] False Nothing)))) unsafeBodies
+    assertEqual "valid issue creation" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Workflow") (Just "body") Nothing [] False Nothing)))
+    assertEqual "source anchor with line and fragment is accepted" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Anchored")
+        (Just "Passage: “Gremlin source canary” [source](README.md:1#overview)") Nothing [] False Nothing)))
+    repo <- discoverRepository (Just directory)
+    context <- loadTrust repo =<< loadIdentity keyPath
+    key <- deriveDatabaseKey context
+    (identifier, anchoredIdentifier) <- withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just key) $ \database -> do
+      rows <- query database "SELECT id,title,creation_branch,creation_commit,creation_dirty FROM issues ORDER BY title" []
+      headCommit <- Text.strip <$> gitText repo ["rev-parse", "HEAD"]
+      case rows of
+        [ [SqlText anchored, SqlText "Anchored", SqlText _, SqlText commitA, SqlInteger 1]
+          , [SqlText workflow, SqlText "Workflow", SqlText _, SqlText commitB, SqlInteger 1]
+          ] | commitA == headCommit && commitB == headCommit -> pure (workflow, anchored)
+        _ -> ioError (userError "test issue was not projected")
+    let safeBodies =
+          [ "The root / concept is distinct from a filesystem path."
+          , "TeX references such as \\cref{sec:model}, \\partial_t, and \\nabla\\cdot must remain ordinary prose."
+          , "The compiler reported `../artifacts/generated/output.txt` while explaining a diagnostic."
+          , "Python code such as `range(1, count // 2)` is not a filesystem path."
+          ]
+    mapM_ (\body -> assertEqual "non-path prose is accepted" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Portable prose")
+        (Just body) Nothing [] False Nothing)))) safeBodies
+    let structuredReport = Text.unlines
+          [ "## Scope"
+          , "One coherent review was completed."
+          , ""
+          , "## Findings"
+          , "1. child-a — The first linked finding remains open."
+          , "2. child-b — The second linked finding remains open."
+          , ""
+          , "## Verdict"
+          , "The review fails until both linked findings are resolved."
+          ]
+    assertEqual "structured single-issue reports are accepted" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Structured report")
+        (Just structuredReport) Nothing ["review", "report"] False Nothing)))
+    let compoundBody = Text.unlines
+          [ "First independent problem — This needs one repair."
+          , ""
+          , "Second independent problem — This needs another repair."
+          ]
+    assertEqual "compound issue rejection is a validation error" 6 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Compound input")
+        (Just compoundBody) Nothing [] False Nothing)))
+    assertEqual "tag-filter fixture issue" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Urgent bug")
+        (Just "Filter fixture") Nothing ["bug", "urgent"] False Nothing)))
+    let tagExpression = TagAnd (TagName "bug")
+          (TagOr (TagName "urgent") (TagName "documentation"))
+        tagFilterValue = TagFilter [] (Just tagExpression)
+    assertEqual "Boolean tag-filtered issue list executes" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueList Nothing tagFilterValue ExcludeArchived (Just 10))))
+    assertEqual "tag-only issue grep executes" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueGrep [] tagFilterValue Nothing ExcludeArchived 10)))
+    assertEqual "tag-only global grep executes" 0 =<< runGremlin
+      (GremlinRequest options (Grep [] Nothing tagFilterValue ExcludeArchived 10))
+    let documentFile = directory </> "filter-document.md"
+    writeFile documentFile "# Filter fixture\n"
+    assertEqual "tag-filter fixture document" 0 =<< runGremlin
+      (GremlinRequest options (Doc (DocAdd "gremlin:/notes/filter.md"
+        (Just "Filter document") (Just documentFile) ["bug", "documentation"])))
+    assertEqual "Boolean tag-filtered document list executes" 0 =<< runGremlin
+      (GremlinRequest options (Doc (DocList tagFilterValue (Just 10))))
+    assertEqual "line-plus-fragment anchor still blocks resolution" 6 =<< runGremlin
+      (GremlinRequest options (Issue (IssueResolve anchoredIdentifier False Nothing)))
+    before <- listRefTips repo "refs/gremlin/data/"
+    assertEqual "generic edit cannot bypass resolution" 6 =<< runGremlin
+      (GremlinRequest options (Issue (IssueEdit identifier Nothing Nothing Nothing (Just "done"))))
+    assertEqual "rejected edit does not move refs" before =<< listRefTips repo "refs/gremlin/data/"
+    assertEqual "agent comment records caller provenance" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueComment identifier (Just "Attribution check") Nothing)))
+    assertEqual "agent resolution records caller provenance" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueResolve identifier False Nothing)))
+    withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just key) $ \database -> do
+      assertEqual "comment projection retains agent ID" [[SqlText "test-agent"]] =<<
+        query database "SELECT agent_id FROM issue_comments WHERE issue_id=?" [SqlText identifier]
+      assertEqual "resolution projection retains agent ID" [[SqlText "test-agent"]] =<<
+        query database "SELECT agent_id FROM issue_resolutions WHERE issue_id=?" [SqlText identifier]
+      unattributed <- query database
+        "SELECT count(*) FROM applied_events WHERE agent_id IS NULL" []
+      assertEqual "all option-driven mutations retain agent ID" [[SqlInteger 0]] unattributed
+    assertEqual "an empty ready queue is a coordination result, not an internal failure" 5 =<<
+      runGremlin (GremlinRequest options (Issue (IssueClaim Nothing 7200)))
+    assertEqual "secret argv requires explicit acknowledgement" 6 =<< runGremlin
+      (GremlinRequest options (Secret (SecretSet "token" (Just "plaintext-canary") Nothing False Nothing)))
+    afterResolution <- listRefTips repo "refs/gremlin/data/"
+    assertEqual "rejected secret does not move refs" afterResolution =<< listRefTips repo "refs/gremlin/data/"
+    let staged = directory </> ".gremlin" </> "should-not-be-committed"
+    writeFile staged ""
+    callProcess "git" ["-C", directory, "add", "-f", ".gremlin/should-not-be-committed"]
+    assertEqual "pre-commit doctor rejects staged runtime files" 5 =<<
+      runGremlin (GremlinRequest options (Doctor True False))
+    assertEqual "full doctor ignores the source-index-only hook check" 0 =<<
+      runGremlin (GremlinRequest options (Doctor False False))
+    let backup = directory </> "gremlin.bundle"
+    assertEqual "backup creation" 0 =<< runGremlin
+      (GremlinRequest options (Backup (BackupCreate backup)))
+    assertEqual "backup performs full Gremlin verification" 0 =<< runGremlin
+      (GremlinRequest options (Backup (BackupVerify backup)))
+    let outside = directory </> "outside"
+    createDirectory outside
+    assertEqual "backup verification is repository-independent" 0 =<<
+      withCurrentDirectory outside (runGremlin
+        (GremlinRequest options {globalRepo = Nothing} (Backup (BackupVerify backup))))
+    assertEqual "out-of-range serve port is rejected" 6 =<< runGremlin
+      (GremlinRequest options (Serve ServeAdd 70000 True))
+    anchoredData <- listRefTips repo "refs/gremlin/data/"
+    mapM_ (\(refName, oid) -> void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack oid])) anchoredData
+    assertEqual "data rewind is rejected by rollback anchor" 4 =<<
+      runGremlin (GremlinRequest options Status)
+    mapM_ (\(refName, oid) -> void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])) anchoredData
+
+testIssueLifecycle :: IO ()
+testIssueLifecycle = withScratch "issue-lifecycle" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    let keyPath = directory </> "identity"
+        options = GlobalOptions (Just directory) (Just keyPath) (Just "lifecycle-agent") Json 2 False
+    generateIdentity keyPath
+    assertEqual "lifecycle initialization" 0 =<<
+      runGremlin (GremlinRequest options (Init False False))
+    let addIssue :: Text.Text -> Text.Text -> IO Text.Text
+        addIssue title status = do
+          assertEqual ("add lifecycle issue " <> Text.unpack title) 0 =<< runGremlin
+            (GremlinRequest options (Issue (IssueAdd (Just title) (Just "body") Nothing ["stale-tag"] False Nothing)))
+          repo <- discoverRepository (Just directory)
+          context <- loadTrust repo =<< loadIdentity keyPath
+          key <- deriveDatabaseKey context
+          identifier <- withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just key) $ \database -> do
+            rows <- query database "SELECT id FROM issues WHERE title=?" [SqlText title]
+            case rows of
+              [[SqlText value]] -> pure value
+              _ -> ioError (userError "lifecycle issue was not projected")
+          case status of
+            "done" -> assertEqual "resolve lifecycle issue" 0 =<< runGremlin
+              (GremlinRequest options (Issue (IssueResolve identifier False Nothing)))
+            "cancelled" -> assertEqual "cancel lifecycle issue" 0 =<< runGremlin
+              (GremlinRequest options (Issue (IssueEdit identifier Nothing Nothing Nothing (Just "cancelled"))))
+            "backlog" -> pure ()
+            _ -> ioError (userError "unsupported lifecycle test status")
+          pure identifier
+    doneIssue <- addIssue "Done lifecycle issue" "done"
+    cancelledIssue <- addIssue "Cancelled lifecycle issue" "cancelled"
+    openIssue <- addIssue "Open lifecycle issue" "backlog"
+    let documentFile = directory </> "lifecycle-document.md"
+    writeFile documentFile "# Lifecycle document\n"
+    assertEqual "add tagged lifecycle document" 0 =<< runGremlin
+      (GremlinRequest options (Doc (DocAdd "gremlin:/notes/lifecycle.md"
+        (Just "Lifecycle document") (Just documentFile) ["stale-tag"])))
+    beforeDryRun <- discoverRepository (Just directory) >>= \repo -> listRefTips repo "refs/gremlin/data/"
+    assertEqual "bulk archive dry-run" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueArchive True [] (Just "done") Nothing True)))
+    assertEqual "archive cutoff accepts an uppercase UTC timestamp" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueArchive True [] (Just "done")
+        (Just "2099-01-01T00:00:00Z") True)))
+    afterDryRun <- discoverRepository (Just directory) >>= \repo -> listRefTips repo "refs/gremlin/data/"
+    assertEqual "archive dry-run does not move refs" beforeDryRun afterDryRun
+    assertEqual "archive terminal issues" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueArchive True [doneIssue, cancelledIssue] Nothing Nothing False)))
+    assertEqual "default archived filtering executes" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing)))
+    assertEqual "archived-only filtering executes" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) OnlyArchived Nothing)))
+    assertEqual "default tag rename excludes archived issues" 0 =<< runGremlin
+      (GremlinRequest options (Tag (TagRename "stale-tag" "current-tag" False)))
+    repo <- discoverRepository (Just directory)
+    context <- loadTrust repo =<< loadIdentity keyPath
+    key <- deriveDatabaseKey context
+    withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just key) $ \database -> do
+      archivedTagRows <- query database
+        "SELECT issue_id FROM issue_tags WHERE tag='stale-tag'" []
+      assertEqual "only archived issues retain the old tag"
+        (Set.fromList [cancelledIssue, doneIssue])
+        (Set.fromList [identifier | [SqlText identifier] <- archivedTagRows])
+      assertEqual "current issue receives renamed tag" [[SqlText openIssue]] =<< query database
+        "SELECT issue_id FROM issue_tags WHERE tag='current-tag'" []
+      assertEqual "document receives renamed tag" [[SqlText "current-tag"]] =<< query database
+        "SELECT tag FROM document_tags" []
+    assertEqual "tag rename can include archived issues" 0 =<< runGremlin
+      (GremlinRequest options (Tag (TagRename "stale-tag" "current-tag" True)))
+    assertEqual "global tag removal" 0 =<< runGremlin
+      (GremlinRequest options (Tag (TagRemove "current-tag" True)))
+    assertEqual "unarchive one issue" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueArchive False [doneIssue] Nothing Nothing False)))
+    assertEqual "reopening implicitly unarchives" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueReopen cancelledIssue)))
+    assertEqual "remove a terminal issue" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueRemove doneIssue "duplicate test record")))
+    assertEqual "removed issue remains directly inspectable" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueShow doneIssue)))
+    assertEqual "open issues cannot be removed" 6 =<< runGremlin
+      (GremlinRequest options (Issue (IssueRemove openIssue "not terminal")))
+    assertEqual "invalid archive age is rejected" 6 =<< runGremlin
+      (GremlinRequest options (Issue (IssueArchive True [] Nothing (Just "eventually") True)))
+    withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just key) $ \database -> do
+      tombstone <- query database
+        "SELECT removal_reason,removal_actor,removed_at FROM issues WHERE id=?" [SqlText doneIssue]
+      assert "removed issue has a minimal projected tombstone" $ case tombstone of
+        [[SqlText "duplicate test record", SqlText _, SqlText _]] -> True
+        _ -> False
+      assertEqual "removed issue has no tags" [] =<< query database
+        "SELECT tag FROM issue_tags WHERE issue_id=?" [SqlText doneIssue]
+      assertEqual "removed issue is absent from full-text search" [] =<< query database
+        "SELECT entity_id FROM search_index WHERE entity_type='issue' AND entity_id=?" [SqlText doneIssue]
+      assertEqual "all tag cleanup targets are gone" [] =<< query database
+        "SELECT tag FROM issue_tags UNION SELECT tag FROM document_tags" []
+      assertEqual "reopened issue is unarchived" [[SqlNull, SqlText "ready"]] =<< query database
+        "SELECT archived_at,status FROM issues WHERE id=?" [SqlText cancelledIssue]
+
+testIssueRemovalConcurrency :: IO ()
+testIssueRemovalConcurrency = withScratch "issue-remove-conflict" $ \directory -> do
+  (repo, identity, context) <- initializedRepository directory "identity"
+  baseRevision <- appendPayload repo identity context (issueAdd "removed-issue" "Original" "body")
+  terminalRevision <- appendPayload repo identity context (object
+    [ "operation" .= ("issue.resolve" :: Text.Text)
+    , "id" .= ("removed-issue" :: Text.Text)
+    , "base_revision" .= baseRevision
+    , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+    ])
+  let repoA = repo {repositoryReplicaId = Just "replica-a"}
+      repoB = repo {repositoryReplicaId = Just "replica-b"}
+  _ <- appendPayload repoA identity context (object
+    [ "operation" .= ("issue.edit" :: Text.Text)
+    , "id" .= ("removed-issue" :: Text.Text)
+    , "title" .= ("Concurrent edit" :: Text.Text)
+    , "base_revision" .= terminalRevision
+    , "updated_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
+    ])
+  [(refA, oidA)] <- listRefTips repo "refs/gremlin/data/replica-a"
+  void (gitText repo ["update-ref", "-d", Text.unpack refA, Text.unpack oidA])
+  _ <- appendPayload repoB identity context (object
+    [ "operation" .= ("issue.remove" :: Text.Text)
+    , "id" .= ("removed-issue" :: Text.Text)
+    , "base_revision" .= terminalRevision
+    , "removed_at" .= ("2026-01-01T00:00:03Z" :: Text.Text)
+    , "reason" .= ("obsolete duplicate" :: Text.Text)
+    ])
+  void (gitText repo ["update-ref", Text.unpack refA, Text.unpack oidA])
+  withProjection directory repo context "issue-remove" $ \database -> do
+    assertEqual "concurrent removal leaves a tombstone"
+      [[SqlText "2026-01-01T00:00:03Z", SqlText "obsolete duplicate"]] =<< query database
+        "SELECT removed_at,removal_reason FROM issues WHERE id='removed-issue'" []
+    assertEqual "concurrent edit is suppressed by removal"
+      [[SqlText "issue.edit", SqlText "concurrent issue removal supersedes this mutation"]] =<<
+        query database "SELECT operation,detail FROM conflicts WHERE entity_id='removed-issue'" []
+    assertEqual "removed issue is not searchable" [] =<< query database
+      "SELECT entity_id FROM search_index WHERE entity_id='removed-issue'" []
+
+testDeinitialization :: IO ()
+testDeinitialization = withScratch "deinitialization" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let repository = directory </> "repo"
+        linked = directory </> "linked"
+        remote = directory </> "remote.git"
+        home = directory </> "home"
+        options path = GlobalOptions (Just path) Nothing Nothing Json 2 False
+        identityPathValue = home </> ".gremlin" </> "keys" </> "id_default"
+    createDirectory repository
+    callProcess "git" ["-C", repository, "init", "-q"]
+    callProcess "git" ["-C", repository, "config", "user.name", "Gremlin Test"]
+    callProcess "git" ["-C", repository, "config", "user.email", "gremlin@example.invalid"]
+    callProcess "git" ["-C", repository, "config", "core.logAllRefUpdates", "always"]
+    writeFile (repository </> "README.md") "# Source repository\n"
+    callProcess "git" ["-C", repository, "add", "README.md"]
+    callProcess "git" ["-C", repository, "commit", "-qm", "source root"]
+    assertEqual "deinit fixture initialization" 0 =<<
+      runGremlin (GremlinRequest (options repository) (Init False False))
+    assertEqual "deinit fixture issue" 0 =<< runGremlin
+      (GremlinRequest (options repository)
+        (Issue (IssueAdd (Just "Disposable Gremlin record") (Just "Removed by deinit.") Nothing [] False Nothing)))
+    callProcess "git" ["init", "--bare", "-q", remote]
+    callProcess "git" ["-C", repository, "remote", "add", "origin", remote]
+    assertEqual "publish deinit fixture" 0 =<<
+      runGremlin (GremlinRequest (options repository) (Sync (SyncPush "origin")))
+    remoteRefsBefore <- readProcess "git"
+      ["--git-dir", remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/gremlin/"] ""
+    assertEqual "enable roles for deinit authorization" 0 =<<
+      runGremlin (GremlinRequest (options repository) (Admin AdminRolesEnable))
+    let memberIdentity = directory </> "member-identity"
+    generateIdentity memberIdentity
+    assertEqual "trust non-admin deinit fixture identity" 0 =<< runGremlin
+      (GremlinRequest (options repository)
+        (Admin (AdminTrust (memberIdentity <> ".pub") (Just RoleMember))))
+    repo <- discoverRepository (Just repository)
+    identity <- loadIdentity identityPathValue
+    context <- loadTrust repo identity
+    let repositoryId = trustStateRepository (trustContextState context)
+        commonState = repositoryCommonGitDir repo </> "gremlin"
+        userState = home </> ".gremlin" </> "repos" </> Text.unpack repositoryId
+        excludePath = repositoryCommonGitDir repo </> "info" </> "exclude"
+    callProcess "git" ["-C", repository, "worktree", "add", "-q", "-b", "deinit-linked", linked]
+    assertEqual "linked worktree builds its own cache" 0 =<<
+      runGremlin (GremlinRequest (options linked) Status)
+    headOid <- Text.strip . Text.pack <$> readProcess "git" ["-C", repository, "rev-parse", "HEAD"] ""
+    forM_ [ "refs/gremlin-remotes/origin/data/stale"
+          , "refs/gremlin-incoming/stale"
+          , "refs/gremlin-staging/stale"
+          , "refs/custom/keep"
+          ] $ \refName -> void (gitText repo ["update-ref", refName, Text.unpack headOid])
+    appendFile excludePath "keep-this-entry\n"
+    refsBefore <- listRefTips repo "refs/gremlin/"
+    assert "deinit fixture has canonical refs" (not (null refsBefore))
+    assertEqual "deinit dry run" 0 =<< runGremlin
+      (GremlinRequest (options repository) (Admin (AdminDeinit True Nothing)))
+    assert "dry run preserves main cache" =<< doesDirectoryExist (repository </> ".gremlin")
+    assert "dry run preserves linked cache" =<< doesDirectoryExist (linked </> ".gremlin")
+    assertEqual "dry run preserves refs" refsBefore =<< listRefTips repo "refs/gremlin/"
+    assertEqual "deinit requires confirmation" 6 =<< runGremlin
+      (GremlinRequest (options repository) (Admin (AdminDeinit False Nothing)))
+    assertEqual "deinit rejects wrong confirmation" 6 =<< runGremlin
+      (GremlinRequest (options repository) (Admin (AdminDeinit False (Just "wrong-repository"))))
+    let memberOptions = (options repository) {globalIdentity = Just memberIdentity}
+    assertEqual "role mode requires an administrator to deinitialize" 4 =<<
+      runGremlin (GremlinRequest memberOptions (Admin (AdminDeinit True Nothing)))
+    assertEqual "confirmed deinit" 0 =<< runGremlin
+      (GremlinRequest (options repository) (Admin (AdminDeinit False (Just repositoryId))))
+    forM_ ["refs/gremlin/", "refs/gremlin-remotes/", "refs/gremlin-incoming/", "refs/gremlin-staging/"] $ \prefix ->
+      assertEqual ("deinit removes " <> Text.unpack prefix) [] =<< listRefTips repo prefix
+    assertEqual "deinit preserves unrelated refs" [("refs/custom/keep", headOid)] =<<
+      listRefTips repo "refs/custom/keep"
+    assert "deinit removes main cache" . not =<< doesPathExist (repository </> ".gremlin")
+    assert "deinit removes linked cache" . not =<< doesPathExist (linked </> ".gremlin")
+    assert "deinit removes common Git state" . not =<< doesPathExist commonState
+    forM_ ["gremlin", "gremlin-remotes", "gremlin-incoming", "gremlin-staging"] $ \namespace ->
+      assert ("deinit removes reflog namespace " <> namespace) . not =<<
+        doesPathExist (repositoryCommonGitDir repo </> "logs" </> "refs" </> namespace)
+    assert "deinit removes per-user repository state" . not =<< doesPathExist userState
+    assert "deinit preserves shared identity" =<< doesFileExist identityPathValue
+    exclude <- lines <$> readFile excludePath
+    assert "deinit removes managed exclude entry" (all (`notElem` [".gremlin/", "/.gremlin/"]) exclude)
+    assert "deinit preserves unrelated exclude entries" ("keep-this-entry" `elem` exclude)
+    assertEqual "source commit remains unchanged" headOid =<<
+      fmap (Text.strip . Text.pack) (readProcess "git" ["-C", repository, "rev-parse", "HEAD"] "")
+    assertEqual "deinit never changes remote Gremlin refs" remoteRefsBefore =<< readProcess "git"
+      ["--git-dir", remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/gremlin/"] ""
+    assertEqual "deinitialized repository reports not initialized" 3 =<<
+      runGremlin (GremlinRequest (options repository) Status)
+
+    -- Simulate a kill after the atomic ref deletion but before local cleanup.
+    assertEqual "reinitialize interrupted-cleanup fixture" 0 =<<
+      runGremlin (GremlinRequest (options repository) (Init False False))
+    resumedRepo <- discoverRepository (Just repository)
+    resumedContext <- loadTrust resumedRepo identity
+    let resumedId = trustStateRepository (trustContextState resumedContext)
+        markerPath = repositoryCommonGitDir resumedRepo </> "gremlin" </> "deinit.json"
+        marker = LBS.toStrict (Aeson.encode (object
+          [ "format" .= (1 :: Int)
+          , "repository_id" .= resumedId
+          , "repository_root" .= repositoryRoot resumedRepo
+          , "common_git_dir" .= repositoryCommonGitDir resumedRepo
+          ]))
+    BS.writeFile markerPath marker
+    allGremlinRefs <- concat <$> traverse (listRefTips resumedRepo)
+      ["refs/gremlin/", "refs/gremlin-remotes/", "refs/gremlin-incoming/", "refs/gremlin-staging/"]
+    void (updateRefsAtomically resumedRepo allGremlinRefs [])
+    assertEqual "confirmed deinit resumes after ref deletion" 0 =<<
+      runGremlin (GremlinRequest (options repository) (Admin (AdminDeinit False (Just resumedId))))
+    assert "resumed deinit removes marker and common state" . not =<<
+      doesPathExist (repositoryCommonGitDir resumedRepo </> "gremlin")
+    assert "resumed deinit removes runtime cache" . not =<< doesPathExist (repository </> ".gremlin")
+    let invalidMarkerDirectory = repositoryCommonGitDir resumedRepo </> "gremlin"
+        invalidMarker = invalidMarkerDirectory </> "deinit.json"
+        sentinel = home </> "must-not-be-removed"
+    createDirectoryIfMissing True invalidMarkerDirectory
+    writeFile sentinel "safe"
+    BS.writeFile invalidMarker (LBS.toStrict (Aeson.encode (object
+      [ "format" .= (1 :: Int)
+      , "repository_id" .= ("../../must-not-be-removed" :: Text.Text)
+      , "repository_root" .= repositoryRoot resumedRepo
+      , "common_git_dir" .= repositoryCommonGitDir resumedRepo
+      ])))
+    assertEqual "invalid resumption marker cannot escape repository state" 6 =<<
+      runGremlin (GremlinRequest (options repository)
+        (Admin (AdminDeinit False (Just "../../must-not-be-removed"))))
+    assert "invalid marker cannot remove an outside path" =<< doesFileExist sentinel
+
+testHistoricalMutations :: IO ()
+testHistoricalMutations = withScratch "historical" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    let options = GlobalOptions (Just directory) Nothing Nothing Json 1 True
+    assertEqual "historical init is rejected" 6 =<<
+      runGremlin (GremlinRequest options (Init True False))
+    assertEqual "historical init creates no Gremlin refs" [] =<<
+      (discoverRepository (Just directory) >>= \repo -> listRefTips repo "refs/gremlin/")
+    assert "historical init creates no runtime directory" =<<
+      fmap not (doesDirectoryExist (directory </> ".gremlin"))
+
+testSyncIsolation :: IO ()
+testSyncIsolation = withScratch "sync-isolation" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let local = directory </> "local"
+        remote = directory </> "remote.git"
+        keyPath = directory </> "identity"
+    createDirectory local
+    callProcess "git" ["-C", local, "init", "-q"]
+    writeFile (local </> "README.md") "sync fixture\n"
+    callProcess "git" ["-C", local, "add", "README.md"]
+    callProcess "git"
+      ["-C", local, "-c", "user.name=Gremlin Test", "-c", "user.email=test@localhost",
+       "commit", "-q", "-m", "fixture"]
+    generateIdentity keyPath
+    callProcess "git" ["init", "--bare", "-q", remote]
+    callProcess "git" ["-C", local, "remote", "add", "origin", remote]
+    callProcess "git" ["-C", local, "push", "-q", "origin", "HEAD:refs/heads/main"]
+    let options = GlobalOptions (Just local) (Just keyPath) Nothing Json 2 False
+    assertEqual "sync fixture initialization" 0 =<< runGremlin (GremlinRequest options (Init True False))
+    assertEqual "sync fixture issue" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueAdd (Just "Synced") (Just "body") Nothing [] False Nothing)))
+    assertEqual "initial Gremlin push" 0 =<< runGremlin
+      (GremlinRequest options (Sync (SyncPush "origin")))
+    let peer = directory </> "peer"
+    createDirectory peer
+    callProcess "git" ["-C", peer, "init", "-q"]
+    callProcess "git" ["-C", peer, "fetch", "-q", remote,
+      "+refs/gremlin/*:refs/gremlin/*"]
+    peerRepo0 <- discoverRepository (Just peer)
+    peerRepo <- ensureReplica peerRepo0 "peer-replica"
+    peerIdentity <- loadIdentity keyPath
+    peerContext <- loadTrust peerRepo peerIdentity
+    _ <- appendPayload peerRepo peerIdentity peerContext
+      (issueAdd "remote-issue" "Remote issue" "from peer")
+    _ <- syncPushRefs peerRepo (Text.pack remote)
+    assertEqual "validated pull installs a remote replica atomically" 0 =<<
+      runGremlin (GremlinRequest options (Sync (SyncPull "origin")))
+    repo <- discoverRepository (Just local)
+    context <- loadTrust repo =<< loadIdentity keyPath
+    withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") Nothing $ \database -> do
+      initializeSchema database
+      _ <- ensureProjection repo context database
+      assertEqual "pulled event is projected" [[SqlText "Remote issue"]] =<<
+        query database "SELECT title FROM issues WHERE id='remote-issue'" []
+    before <- listRefTips repo "refs/gremlin/"
+    ordinaryCommit <- Text.strip <$> gitText repo ["rev-parse", "HEAD"]
+    callProcess "git" ["--git-dir", remote, "update-ref", "refs/gremlin/data/invalid", Text.unpack ordinaryCommit]
+    result <- runGremlin (GremlinRequest options (Sync (SyncPull "origin")))
+    assert "invalid remote state is rejected" (result /= 0)
+    assertEqual "invalid pull leaves canonical refs unchanged" before =<< listRefTips repo "refs/gremlin/"
+    assertEqual "sync leaves no persistent incoming refs" [] =<< listRefTips repo "refs/gremlin-incoming/"
+    assertEqual "sync leaves no staging refs" [] =<< listRefTips repo "refs/gremlin-staging/"
+
+testVersionIsReadOnly :: IO ()
+testVersionIsReadOnly = withScratch "version" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let options = GlobalOptions Nothing Nothing Nothing Human 1 False
+    assertEqual "version command" 0 =<< runGremlin (GremlinRequest options Version)
+    initialized <- doesDirectoryExist (directory </> "home" </> ".gremlin")
+    assert "version does not create ~/.gremlin" (not initialized)
+    let repository = directory </> "repository"
+        repositoryOptions = GlobalOptions (Just repository) Nothing Nothing Json 1 False
+    createDirectory repository
+    callProcess "git" ["-C", repository, "init", "-q"]
+    assertEqual "uninitialized status code" 3 =<< runGremlin (GremlinRequest repositoryOptions Status)
+    runtimeCreated <- doesDirectoryExist (repository </> ".gremlin")
+    identityCreated <- doesDirectoryExist (directory </> "home" </> ".gremlin")
+    assert "uninitialized status leaves repository untouched" (not runtimeCreated)
+    assert "uninitialized status does not create an identity" (not identityCreated)
+
+testOutsideRepository :: IO ()
+testOutsideRepository = withScratch "outside-repository" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    let outside = directory </> "ordinary-directory"
+        options = GlobalOptions (Just outside) Nothing Nothing Json 1 False
+    createDirectory outside
+    assertEqual "a non-repository is a repository-selection error" 3 =<<
+      runGremlin (GremlinRequest options Status)
+    initialized <- doesDirectoryExist (outside </> ".gremlin")
+    identityCreated <- doesDirectoryExist (directory </> "home" </> ".gremlin")
+    assert "repository discovery leaves an ordinary directory untouched" (not initialized)
+    assert "repository discovery does not create an identity" (not identityCreated)
+
+issueAdd :: Text.Text -> Text.Text -> Text.Text -> Value
+issueAdd identifier title body = object
+  [ "operation" .= ("issue.add" :: Text.Text)
+  , "id" .= identifier
+  , "title" .= title
+  , "body" .= body
+  , "tags" .= ([] :: [Text.Text])
+  , "anchors" .= ([] :: [Text.Text])
+  , "created_at" .= ("2026-01-01T00:00:00Z" :: Text.Text)
+  ]
+
+issueEdit :: Text.Text -> Text.Text -> Text.Text -> Value
+issueEdit identifier baseRevision status = object
+  [ "operation" .= ("issue.edit" :: Text.Text)
+  , "id" .= identifier
+  , "status" .= status
+  , "base_revision" .= baseRevision
+  , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+  ]
+
+initializedRepository :: FilePath -> FilePath -> IO (Repository, Identity, TrustContext)
+initializedRepository directory keyName = do
+  callProcess "git" ["-C", directory, "init", "-q"]
+  let keyPath = directory </> keyName
+  generateIdentity keyPath
+  identity <- loadIdentity keyPath
+  repo0 <- discoverRepository (Just directory)
+  ensureRuntimeLayout repo0
+  repo <- ensureReplica repo0 "test-replica"
+  context <- initializeTrust repo identity Private False
+  pure (repo, identity, context)
+
+withProjection
+  :: FilePath -> Repository -> TrustContext -> String -> (Database -> IO a) -> IO a
+withProjection directory repo context label action = do
+  key <- deriveDatabaseKey context
+  withDatabase (directory </> (label <> ".sqlite3")) (Just key) $ \database -> do
+    initializeSchema database
+    _ <- rebuildProjection repo context database
+    action database
+
+hex :: String -> BS.ByteString
+hex [] = BS.empty
+hex (high : low : rest) = BS.cons
+  (fromIntegral (digitToInt high * 16 + digitToInt low)) (hex rest)
+hex _ = error "odd hexadecimal test fixture"
+
 assertProjection :: Repository -> TrustContext -> Text.Text -> IO ()
 assertProjection repo context issueId = do
   key <- deriveDatabaseKey context
@@ -161,6 +1595,12 @@ withScratch label = bracket create removePathForcibly
     let directory = temporary </> ("gremlin-test-" <> label <> "-" <> suffix)
     createDirectory directory
     pure directory
+
+withTemporaryHome :: FilePath -> IO a -> IO a
+withTemporaryHome path action = do
+  original <- lookupEnv "HOME"
+  createDirectoryIfMissing True path
+  bracket_ (setEnv "HOME" path) (maybe (unsetEnv "HOME") (setEnv "HOME") original) action
 
 generateIdentity :: FilePath -> IO ()
 generateIdentity path = callProcess "ssh-keygen"

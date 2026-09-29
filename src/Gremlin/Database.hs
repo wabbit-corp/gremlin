@@ -7,6 +7,7 @@ module Gremlin.Database
   , execute
   , query
   , initializeSchema
+  , projectionSchemaId
   , clearProjection
   ) where
 
@@ -39,16 +40,18 @@ data SqlValue
 foreign import ccall unsafe "sqlite3_open_v2"
   c_open :: CString -> Ptr (Ptr CDatabase) -> CInt -> CString -> IO CInt
 
-foreign import ccall unsafe "sqlite3_close_v2"
+foreign import ccall safe "sqlite3_close_v2"
   c_close :: Ptr CDatabase -> IO CInt
 
 foreign import ccall unsafe "sqlite3_errmsg"
   c_errmsg :: Ptr CDatabase -> IO CString
 
-foreign import ccall unsafe "sqlite3_prepare_v2"
+-- Preparing/stepping can run SQLCipher's KDF or wait for a SQLite lock. Release
+-- the Haskell capability so one connection cannot stall unrelated requests.
+foreign import ccall safe "sqlite3_prepare_v2"
   c_prepare :: Ptr CDatabase -> CString -> CInt -> Ptr (Ptr CStatement) -> Ptr CString -> IO CInt
 
-foreign import ccall unsafe "sqlite3_step"
+foreign import ccall safe "sqlite3_step"
   c_step :: Ptr CStatement -> IO CInt
 
 foreign import ccall unsafe "sqlite3_finalize"
@@ -151,11 +154,18 @@ bindAll (Database database) statement parameters =
     status <- case value of
       SqlNull -> c_bindNull statement index
       SqlInteger number -> c_bindInt64 statement index number
-      SqlText textValue -> BSU.unsafeUseAsCStringLen (Text.encodeUtf8 textValue) $ \(pointer, size) ->
-        c_bindText statement index (castPtr pointer) (fromIntegral size) sqliteTransient
-      SqlBlob bytes -> BSU.unsafeUseAsCStringLen bytes $ \(pointer, size) ->
-        c_bindBlob statement index (castPtr pointer) (fromIntegral size) sqliteTransient
+      SqlText textValue -> bindBytes index c_bindText (Text.encodeUtf8 textValue)
+      SqlBlob bytes -> bindBytes index c_bindBlob bytes
     checkDatabase database status
+   where
+    -- SQLite interprets a null pointer as SQL NULL even when the supplied
+    -- length is zero.  bytestring may use nullPtr for an empty ByteString, so
+    -- lend SQLite a real one-byte allocation while still binding length zero.
+    bindBytes index binder bytes
+      | BS.null bytes = BSU.unsafeUseAsCStringLen (BS.singleton 0) $ \(pointer, _) ->
+          binder statement index (castPtr pointer) 0 sqliteTransient
+      | otherwise = BSU.unsafeUseAsCStringLen bytes $ \(pointer, size) ->
+          binder statement index (castPtr pointer) (fromIntegral size) sqliteTransient
 
 stepUntilDone :: Database -> Ptr CStatement -> IO ()
 stepUntilDone database statement = c_step statement >>= \case
@@ -179,7 +189,14 @@ readRow statement = do
     _ -> pure SqlNull
 
 initializeSchema :: Database -> IO ()
-initializeSchema database = forM_ schemaStatements $ \statement -> execute database statement []
+initializeSchema database = do
+  forM_ schemaStatements $ \statement -> execute database statement []
+  execute database
+    "INSERT OR IGNORE INTO metadata(key,value) VALUES ('projection_schema',?)"
+    [SqlText projectionSchemaId]
+
+projectionSchemaId :: Text
+projectionSchemaId = "gremlin-projection-v5"
 
 clearProjection :: Database -> IO ()
 clearProjection database = forM_ clearStatements (\statement -> execute database statement [])
@@ -187,17 +204,19 @@ clearProjection database = forM_ clearStatements (\statement -> execute database
 schemaStatements :: [Text]
 schemaStatements =
   [ "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS applied_events (event_id TEXT PRIMARY KEY, actor TEXT NOT NULL, trust_id TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, priority TEXT, revision TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), body TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL)"
+  , "CREATE TABLE IF NOT EXISTS applied_events (event_id TEXT PRIMARY KEY, actor TEXT NOT NULL, agent_id TEXT, trust_id TEXT NOT NULL)"
+  , "CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, priority TEXT, revision TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, creation_branch TEXT, creation_commit TEXT, creation_dirty INTEGER, archived_at TEXT, removed_at TEXT, removal_reason TEXT, removal_actor TEXT, removal_agent_id TEXT)"
+  , "CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), body TEXT NOT NULL, actor TEXT NOT NULL, agent_id TEXT, created_at TEXT NOT NULL)"
   , "CREATE TABLE IF NOT EXISTS issue_tags (issue_id TEXT NOT NULL REFERENCES issues(id), tag TEXT NOT NULL, PRIMARY KEY(issue_id, tag))"
   , "CREATE TABLE IF NOT EXISTS issue_relations (source_id TEXT NOT NULL REFERENCES issues(id), kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY(source_id, kind, target_id))"
   , "CREATE TABLE IF NOT EXISTS issue_anchors (issue_id TEXT NOT NULL REFERENCES issues(id), path TEXT NOT NULL, snippet TEXT NOT NULL, predicate TEXT NOT NULL, PRIMARY KEY(issue_id,path,snippet))"
   , "CREATE TABLE IF NOT EXISTS issue_claims (issue_id TEXT NOT NULL, fingerprint TEXT NOT NULL, agent_id TEXT NOT NULL, expires_at TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(issue_id, fingerprint, agent_id))"
+  , "CREATE TABLE IF NOT EXISTS issue_resolutions (event_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), actor TEXT NOT NULL, agent_id TEXT, forced INTEGER NOT NULL, reason TEXT, failed_anchors TEXT NOT NULL, created_at TEXT NOT NULL)"
   , "CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, title TEXT, content TEXT NOT NULL, revision TEXT NOT NULL, updated_at TEXT NOT NULL)"
   , "CREATE TABLE IF NOT EXISTS document_tags (document_id TEXT NOT NULL REFERENCES documents(id), tag TEXT NOT NULL, PRIMARY KEY(document_id, tag))"
   , "CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, description TEXT, epoch INTEGER NOT NULL, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, revision TEXT NOT NULL)"
   , "CREATE TABLE IF NOT EXISTS references_index (source_type TEXT NOT NULL, source_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(source_type, source_id, kind, target))"
+  , "CREATE TABLE IF NOT EXISTS conflicts (event_id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, operation TEXT NOT NULL, expected_revision TEXT, actual_revision TEXT, detail TEXT NOT NULL)"
   , "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(entity_type UNINDEXED, entity_id UNINDEXED, title, body)"
   ]
 
@@ -205,9 +224,11 @@ clearStatements :: [Text]
 clearStatements =
   [ "DELETE FROM search_index"
   , "DELETE FROM references_index"
+  , "DELETE FROM conflicts"
   , "DELETE FROM document_tags"
   , "DELETE FROM documents"
   , "DELETE FROM issue_claims"
+  , "DELETE FROM issue_resolutions"
   , "DELETE FROM issue_relations"
   , "DELETE FROM issue_anchors"
   , "DELETE FROM issue_tags"

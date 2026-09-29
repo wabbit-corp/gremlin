@@ -3,8 +3,11 @@ module Gremlin.CLI
   ) where
 
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Control.Applicative ((<|>))
+import Data.List.NonEmpty (NonEmpty (..))
 import Wabbit.CLI
+import Gremlin.TagExpression (parseTagExpression)
 import Gremlin.Types
 
 gremlinCommand :: Command IO GremlinRequest
@@ -17,21 +20,33 @@ gremlinCommand = mustCommand "gremlin" "Encrypted repository-local issue trackin
               <*> switch "roles" "Enable member/admin roles immediately.")
     , leaf "status" "Show repository, trust, cache, and claim status." (pure Status)
     , leaf "doctor" "Validate storage, cryptography, refs, and the local cache."
-        (Doctor <$> switch "pre-commit" "Run checks appropriate to a Git pre-commit hook.")
+        ((\(preCommit, repair) -> Doctor preCommit repair) . maybe (False, False) id <$>
+          atMostOneOf
+            [ orNone ((True, False) <$ flag (Just "pre-commit")
+                "Run checks appropriate to a Git pre-commit hook." Nothing [] Normal Nothing)
+            , orNone ((False, True) <$ flag (Just "repair")
+                "Repair disposable and interrupted local state, then validate it." Nothing [] Normal Nothing)
+            ])
     , leaf "cache" "Manage the disposable query cache."
         (Cache <$> subcommands [leaf "rebuild" "Rebuild the SQL projection from canonical events." (pure CacheRebuild)])
     , syncCommand
     , leafAliases "grep" "Search issues, documents, secret metadata, and references."
-        (Grep <$> nonEmptyArguments "query" "Search words or quoted phrases."
+        (Grep <$> arguments "query" (Just "Optional search words or quoted phrases.") Normal
               <*> optionalText "type" "Restrict results to an entity type."
-              <*> optionalText "tag" "Restrict results to a tag."
-              <*> defaultInt "limit" "Maximum result count." 50)
+              <*> tagFilter
+              <*> archiveSelection
+              <*> positiveInt "limit" "Maximum result count." 50)
         [commandAlias "search" False Nothing]
-    , leaf "serve" "Serve the local Gremlin browser UI."
-        (Serve <$> defaultInt "port" "Loopback port; zero chooses an available port." 0
-               <*> switch "no-open" "Do not open the system browser."
-               <*> switch "write" "Enable ordinary issue and document writes.")
+    , leaf "serve" "Register repositories with the background Gremlin browser UI."
+        (Serve
+          <$> (maybe ServeAdd id <$> atMostOneOf
+                [ orNone (ServeRemove <$ flag (Just "remove") "Stop watching the current repository." Nothing [] Normal Nothing)
+                , orNone (ServeStop <$ flag (Just "stop") "Stop the Gremlin web daemon." Nothing [] Normal Nothing)
+                ])
+          <*> nonNegativeInt "port" "Loopback port for a newly started daemon; zero chooses an available port." 0
+          <*> switch "no-open" "Do not open the system browser.")
     , issueCommand
+    , tagCommand
     , docCommand
     , secretCommand
     , leaf "export" "Export non-secret records."
@@ -43,7 +58,8 @@ gremlinCommand = mustCommand "gremlin" "Encrypted repository-local issue trackin
     , leaf "help" "Show help for a command path."
         (Help <$> arguments "command" (Just "Command path.") Normal)
     , leaf "completions" "Generate shell completion."
-        (Completions <$> positionalText "shell" "Shell name.")
+        (Completions <$> positionalChoice "shell" "Shell name."
+          [("bash", "bash"), ("fish", "fish"), ("zsh", "zsh")])
     , leaf "schema" "Print the machine-readable CLI schema."
         (Schema <$> arguments "command" (Just "Optional command path.") Normal)
     , leaf "version" "Show the Gremlin version." (pure Version)
@@ -51,9 +67,12 @@ gremlinCommand = mustCommand "gremlin" "Encrypted repository-local issue trackin
 
 globalOptions :: Opts IO GlobalOptions
 globalOptions = GlobalOptions
-  <$> globalOptionalPath "repo" "Operate on the repository containing this path."
-  <*> globalOptionalPath "identity" "Use this OpenSSH Ed25519 private key."
-  <*> globalOptionalText "agent-id" "Identify this agent instance."
+  <$> ((<|>) <$> globalOptionalPath "repo" "Operate on the repository containing this path."
+        <*> optionalEnvironmentPath "GREMLIN_REPO" "Fallback repository path." "PATH")
+  <*> ((<|>) <$> globalOptionalPath "identity" "Use this OpenSSH Ed25519 private key."
+        <*> optionalEnvironmentPath "GREMLIN_IDENTITY" "Fallback OpenSSH Ed25519 private key." "PATH")
+  <*> ((<|>) <$> globalOptionalText "agent-id" "Identify this agent instance."
+        <*> optionalEnvironmentText "GREMLIN_AGENT_ID" "Fallback agent identity." "ID")
   <*> globalDefaultChoice "message-format" "Diagnostic and result format." "human"
         [("human", Human), ("short", Short), ("json", Json), ("json-lines", JsonLines)]
   <*> globalDefaultInt "lock-timeout" "Maximum seconds to wait for a local writer lock." 30
@@ -69,7 +88,7 @@ syncCommand = leaf "sync" "Synchronize Gremlin refs with a Git remote."
 
 issueCommand :: Command IO GremlinCommand
 issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> subcommands
-  [ leaf "add" "Create exactly one issue."
+  [ leaf "add" "Create one issue with --title, --body/--body-file, and repeatable --tag."
       ((\namedTitle body bodyFile tags allowCompound reason positionalTitle ->
           IssueAdd (namedTitle <|> positionalTitle) body bodyFile tags allowCompound reason)
         <$> optionalText "title" "Issue title."
@@ -80,16 +99,19 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
         <*> optionalText "reason" "Reason for a compound override."
         <*> optionalPositionalTitle)
   , leaf "batch" "Create an explicitly structured JSON issue graph." (IssueBatch <$> positionalPath "path" "Batch JSON file.")
-  , leaf "list" "List issues." (IssueList <$> optionalStatus "Filter by workflow state." <*> optionalText "tag" "Filter by tag.")
-  , leaf "ready" "List unblocked, unclaimed work." (IssueReady <$> optionalStatus "Filter by workflow state." <*> optionalText "tag" "Filter by tag.")
+  , leaf "list" "List issues, optionally filtered by status or Boolean tag expression."
+      (IssueList <$> optionalStatus "Filter by workflow state." <*> tagFilter
+        <*> archiveSelection
+        <*> optionalPositiveInt "limit" "Maximum result count; omit for every matching issue.")
+  , leaf "ready" "List ready, unblocked, unclaimed work." (IssueReady <$> tagFilter)
   , leaf "show" "Show an issue with tags, comments, relations, source anchors, and active claims." (IssueShow <$> issueId)
   , leaf "edit" "Edit issue fields; matching agent activity renews its claim."
       (IssueEdit <$> issueId <*> optionalText "title" "New title."
         <*> optionalText "body" "New body." <*> optionalPath "body-file" "Read body from a file."
-        <*> optionalStatus "New workflow state.")
-  , leaf "comment" "Add an issue comment; matching agent activity renews its claim."
-      (IssueComment <$> issueId <*> optionalText "message" "Comment text; mutually exclusive with --file."
-        <*> optionalPath "file" "Read comment text from a file; mutually exclusive with --message.")
+        <*> optionalEditableStatus "New workflow state; use `issue resolve` to mark work done.")
+  , leaf "comment" "Add a comment with ISSUE --message TEXT or ISSUE --file PATH; matching agent activity renews its claim."
+      (IssueComment <$> issueId <*> optionalText "message" "Comment message; mutually exclusive with --file."
+        <*> optionalPath "file" "Read comment message from a file; mutually exclusive with --message.")
   , leaf "claim" "Claim or renew an issue, or atomically choose ready work; each signed renewal has a new ID and incremented counter."
       (IssueClaim <$> optionalPositional "issue" "Issue ID or unambiguous prefix."
         <*> defaultInt "for" "Lease duration in seconds." 7200)
@@ -102,21 +124,46 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
       (IssueResolve <$> issueId <*> switch "force" "Override failed source predicates."
         <*> optionalText "reason" "Required reason for a forced resolution.")
   , leaf "reopen" "Reopen a resolved issue." (IssueReopen <$> issueId)
+  , leaf "archive" "Archive closed issues by ID or with --status/--before selectors."
+      (IssueArchive True
+        <$> arguments "issue" (Just "Issue IDs or unambiguous prefixes.") Normal
+        <*> optionalArchiveStatus
+        <*> optionalText "before" "Only archive issues last updated before this date or age (for example 2026-08-01 or 90d)."
+        <*> switch "dry-run" "Show matching issues without archiving them.")
+  , leaf "unarchive" "Restore archived issues to ordinary closed-issue views."
+      (IssueArchive False <$> nonEmptyArguments "issue" "Issue ID or unambiguous prefix."
+        <*> pure Nothing <*> pure Nothing <*> pure False)
+  , leaf "remove" "Replace a closed issue with a signed logical tombstone."
+      (IssueRemove <$> issueId <*> namedText "reason" "Audit reason for removing the issue.")
   , leaf "lint" "Preview issue structure, portable paths, and source-anchor resolution checks." (IssueLint <$> issueId)
   , leafAliases "grep" "Search issues."
-      (IssueGrep <$> nonEmptyArguments "query" "Search words or quoted phrases."
-        <*> optionalText "tag" "Filter by tag." <*> optionalStatus "Filter by status."
-        <*> defaultInt "limit" "Maximum result count." 50)
+      (IssueGrep <$> arguments "query" (Just "Optional search words or quoted phrases.") Normal
+        <*> tagFilter
+        <*> optionalStatus "Filter by status."
+        <*> archiveSelection
+        <*> positiveInt "limit" "Maximum result count." 50)
       [commandAlias "search" False Nothing]
   ])
  where
   issueId = positionalText "issue" "Issue ID or unambiguous prefix."
   issueTarget = positionalText "target" "Target issue ID."
-  relation = positionalChoice "relation" "Relation kind."
-    [("blocks", Blocks), ("depends-on", DependsOn), ("duplicate-of", DuplicateOf),
+  relation = positionalChoice "relation"
+    "Relation kind: blocks, blocked-by, depends-on, duplicate-of, related-to, or references."
+    [("blocks", Blocks), ("blocked-by", DependsOn), ("depends-on", DependsOn), ("duplicate-of", DuplicateOf),
      ("related-to", RelatedTo), ("references", References)]
   -- Retains the optional positional form while preferring --title in scripts.
   optionalPositionalTitle = orNone (argument nonEmptyStringArgument (Just "title") (Just "Optional title.") Normal)
+
+tagCommand :: Command IO GremlinCommand
+tagCommand = leaf "tag" "Inspect and consolidate issue and document tags." (Tag <$> subcommands
+  [ leaf "list" "List tag usage counts." (TagList <$> switch "include-archived" "Include archived issues in counts.")
+  , leaf "rename" "Rename a tag across current issues and documents."
+      (TagRename <$> positionalText "old" "Existing tag." <*> positionalText "new" "Replacement tag."
+        <*> switch "include-archived" "Also rename the tag on archived issues.")
+  , leaf "remove" "Remove a tag across current issues and documents."
+      (TagRemove <$> positionalText "tag" "Tag to remove."
+        <*> switch "include-archived" "Also remove the tag from archived issues.")
+  ])
 
 optionalStatus :: Text -> Opts IO (Maybe Text)
 optionalStatus description = orNone (namedChoice "status"
@@ -124,13 +171,33 @@ optionalStatus description = orNone (namedChoice "status"
   [("backlog", "backlog"), ("ready", "ready"), ("in_progress", "in_progress"),
    ("blocked", "blocked"), ("done", "done"), ("cancelled", "cancelled")])
 
+optionalEditableStatus :: Text -> Opts IO (Maybe Text)
+optionalEditableStatus description = orNone (namedChoice "status"
+  (description <> " Accepted values: backlog, ready, in_progress, blocked, cancelled.")
+  [("backlog", "backlog"), ("ready", "ready"), ("in_progress", "in_progress"),
+   ("blocked", "blocked"), ("cancelled", "cancelled")])
+
+optionalArchiveStatus :: Opts IO (Maybe Text)
+optionalArchiveStatus = orNone (namedChoice "status"
+  "Archive only this terminal workflow state."
+  [("done", "done"), ("cancelled", "cancelled")])
+
+archiveSelection :: Opts IO ArchiveSelection
+archiveSelection = maybe ExcludeArchived id <$> atMostOneOf
+  [ orNone (IncludeArchived <$ flag (Just "include-archived")
+      "Include archived issues." Nothing [] Normal Nothing)
+  , orNone (OnlyArchived <$ flag (Just "archived-only")
+      "Return only archived issues." Nothing [] Normal Nothing)
+  ]
+
 docCommand :: Command IO GremlinCommand
 docCommand = leafAliases "doc" "Manage the virtual document tree." (Doc <$> subcommands
-  [ leaf "add" "Add a stored or repository-backed document."
+  [ leaf "add" "Index a repository Markdown path, or store a virtual path with --file; repeat --tag as needed."
       (DocAdd <$> positionalPath "path" "Virtual or repository path."
         <*> optionalText "title" "Document title." <*> optionalPath "file" "Read content from a file."
         <*> repeatedText "tag" "Attach a tag.")
-  , leaf "list" "List documents." (DocList <$> optionalText "tag" "Filter by tag.")
+  , leaf "list" "List documents, optionally filtered by a Boolean tag expression."
+      (DocList <$> tagFilter <*> optionalPositiveInt "limit" "Maximum result count; omit for every matching document.")
   , leaf "show" "Show a document." (DocShow <$> documentId)
   , leaf "edit" "Edit a document." (DocEdit <$> documentId <*> optionalText "content" "New Markdown content." <*> optionalPath "file" "Read content from a file.")
   , leaf "move" "Move a virtual document." (DocMove <$> documentId <*> positionalPath "path" "New virtual path.")
@@ -143,16 +210,19 @@ docCommand = leafAliases "doc" "Manage the virtual document tree." (Doc <$> subc
  where
   documentId = positionalText "document" "Document ID or path."
   target = positionalText "target" "Relation target."
-  relation = positionalChoice "relation" "Relation kind."
-    [("blocks", Blocks), ("depends-on", DependsOn), ("duplicate-of", DuplicateOf),
+  relation = positionalChoice "relation"
+    "Relation kind: blocks, blocked-by, depends-on, duplicate-of, related-to, or references."
+    [("blocks", Blocks), ("blocked-by", DependsOn), ("depends-on", DependsOn), ("duplicate-of", DuplicateOf),
      ("related-to", RelatedTo), ("references", References)]
 
 secretCommand :: Command IO GremlinCommand
 secretCommand = leaf "secret" "Manage encrypted secret values." (Secret <$> subcommands
   [ leaf "set" "Create or replace a secret value."
       (SecretSet <$> positionalText "name" "Secret name."
-        <*> optionalText "value" "Secret value; prefer stdin or --file in shared shells."
-        <*> optionalPath "file" "Read the value from a file.")
+        <*> optionalText "value" "Secret value in argv; requires --allow-insecure-value."
+        <*> optionalPath "file" "Read the value from a file."
+        <*> switch "allow-insecure-value" "Acknowledge that --value may be exposed in process listings and shell history."
+        <*> optionalText "description" "Searchable non-secret description.")
   , leaf "get" "Write exactly one secret value to stdout." (SecretGet <$> positionalText "name" "Secret name.")
   , leaf "list" "List secret names and descriptions, never values." (pure SecretList)
   , leaf "remove" "Tombstone a secret." (SecretRemove <$> positionalText "name" "Secret name.")
@@ -174,7 +244,6 @@ adminCommand = leaf "admin" "Manage trust, encryption epochs, and canonical stor
         <*> orNone (namedChoice "role" "Initial role in role mode." [("member", RoleMember), ("admin", RoleAdmin)]))
   , leaf "revoke" "Revoke an identity and rotate the epoch." (AdminRevoke <$> positionalText "key" "Fingerprint or prefix.")
   , leaf "rotate" "Rotate the active repository epoch." (pure AdminRotate)
-  , leaf "reconcile" "Join concurrent trust heads." (pure AdminReconcile)
   , leaf "roles" "Manage optional governance roles." (subcommands
       [ leaf "enable" "Enable member/admin roles." (AdminRolesEnable <$ unit)
       ])
@@ -183,10 +252,17 @@ adminCommand = leaf "admin" "Manage trust, encryption epochs, and canonical stor
           (AdminRoleSet <$> positionalText "key" "Fingerprint or prefix."
             <*> positionalChoice "role" "Role." [("member", RoleMember), ("admin", RoleAdmin)])
       ])
-  , leaf "gc" "Verify, snapshot, and compact canonical storage." (pure AdminGc)
+  , leaf "gc" "Verify the event graph, rebuild the cache, and run Git object maintenance." (pure AdminGc)
+  , leaf "deinit" "Remove Gremlin from this local Git repository and all attached worktrees."
+      (AdminDeinit
+        <$> switch "dry-run" "Show the exact local state that would be removed."
+        <*> optionalText "confirm" "Required repository ID for destructive removal.")
   , leaf "anchor" "Inspect or replace the local rollback anchor." (subcommands
       [ leaf "show" "Show the local rollback anchor." (pure AdminAnchorShow)
-      , leaf "accept" "Explicitly replace the local rollback anchor." (pure AdminAnchorAccept)
+      , leaf "accept" "Replace the rollback anchor using compare-and-accept semantics."
+          (AdminAnchorAccept
+            <$> namedText "expected-anchored" "Currently stored trust ID (use 'none' when absent)."
+            <*> namedText "reason" "Audit reason for accepting the new trust head.")
       ])
   ])
 
@@ -212,6 +288,19 @@ optionalText name = orNone . namedText name
 repeatedText :: Text -> Text -> Opts IO [Text]
 repeatedText name = repeated . namedText name
 
+tagFilter :: Opts IO TagFilter
+tagFilter = TagFilter
+  <$> repeatedText "tag" "Require this tag; repeat to require every named tag."
+  <*> orNone (option tagExpressionArgument (Just "tags")
+        "Boolean tag expression using AND, OR, and parentheses; AND binds more tightly."
+        Nothing [] (Just "expression") Normal Nothing)
+
+tagExpressionArgument :: Argument IO TagExpression
+tagExpressionArgument = validatedArgument "tag expression" $ \input -> pure $
+  case parseTagExpression input of
+    Right expression -> valid expression
+    Left detail -> invalid (ValidationFailed ("Invalid tag expression: " <> detail) :| [])
+
 namedPath :: Text -> Text -> Opts IO FilePath
 namedPath name description = option pathArgument (Just name) description Nothing [] Nothing Normal Nothing
 
@@ -221,6 +310,18 @@ optionalPath name = orNone . namedPath name
 defaultInt :: Text -> Text -> Int -> Opts IO Int
 defaultInt name description fallback = withDefault
   (option intArgument (Just name) description Nothing [] Nothing Normal Nothing) fallback
+
+positiveInt :: Text -> Text -> Int -> Opts IO Int
+positiveInt name description fallback = validate "Expected a positive integer." (> 0)
+  (defaultInt name description fallback)
+
+optionalPositiveInt :: Text -> Text -> Opts IO (Maybe Int)
+optionalPositiveInt name description = orNone $ validate "Expected a positive integer." (> 0)
+  (option intArgument (Just name) description Nothing [] Nothing Normal Nothing)
+
+nonNegativeInt :: Text -> Text -> Int -> Opts IO Int
+nonNegativeInt name description fallback = validate "Expected a non-negative integer." (>= 0)
+  (defaultInt name description fallback)
 
 namedChoice :: Text -> Text -> [(Text, a)] -> Opts IO a
 namedChoice name description choices = option (choiceArgument name choices)
@@ -257,6 +358,14 @@ globalOptionalText name description = orNone (globalOption nonEmptyStringArgumen
 globalOptionalPath :: Text -> Text -> Opts IO (Maybe FilePath)
 globalOptionalPath name description = orNone (globalOption pathArgument
   (Just name) description Nothing [] Nothing Normal Nothing)
+
+optionalEnvironmentText :: Text -> Text -> Text -> Opts IO (Maybe Text)
+optionalEnvironmentText name description metavar = orNone
+  (validate "Environment value must not be empty." (not . Text.null) (env name description metavar))
+
+optionalEnvironmentPath :: Text -> Text -> Text -> Opts IO (Maybe FilePath)
+optionalEnvironmentPath name description metavar = fmap Text.unpack <$>
+  optionalEnvironmentText name description metavar
 
 globalDefaultInt :: Text -> Text -> Int -> Opts IO Int
 globalDefaultInt name description fallback = withDefault (globalOption intArgument

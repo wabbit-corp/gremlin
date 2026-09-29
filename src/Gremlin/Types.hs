@@ -4,14 +4,19 @@ module Gremlin.Types
   , GremlinRequest (..)
   , GremlinCommand (..)
   , IssueCommand (..)
+  , TagCommand (..)
   , DocCommand (..)
   , SecretCommand (..)
   , AdminCommand (..)
   , CacheCommand (..)
   , BackupCommand (..)
   , SyncCommand (..)
+  , ServeAction (..)
   , OutputFormat (..)
   , RelationKind (..)
+  , TagExpression (..)
+  , TagFilter (..)
+  , ArchiveSelection (..)
   , Role (..)
   , VisibilityMode (..)
   , GremlinError (..)
@@ -20,6 +25,7 @@ module Gremlin.Types
 
 import Control.Exception (Exception)
 import Data.Text (Text)
+import Gremlin.TagExpression (TagExpression (..), TagFilter (..))
 import GHC.Generics (Generic)
 
 data MessageFormat = Human | Short | Json | JsonLines
@@ -47,12 +53,13 @@ data GremlinRequest = GremlinRequest !GlobalOptions !GremlinCommand
 data GremlinCommand
   = Init !Bool !Bool
   | Status
-  | Doctor !Bool
+  | Doctor !Bool !Bool
   | Cache !CacheCommand
   | Sync !SyncCommand
-  | Grep ![Text] !(Maybe Text) !(Maybe Text) !Int
-  | Serve !Int !Bool !Bool
+  | Grep ![Text] !(Maybe Text) !TagFilter !ArchiveSelection !Int
+  | Serve !ServeAction !Int !Bool
   | Issue !IssueCommand
+  | Tag !TagCommand
   | Doc !DocCommand
   | Secret !SecretCommand
   | Export !OutputFormat !(Maybe FilePath)
@@ -73,11 +80,14 @@ data SyncCommand
   | SyncPush !Text
   deriving stock (Eq, Show, Generic)
 
+data ServeAction = ServeAdd | ServeRemove | ServeStop
+  deriving stock (Eq, Show, Generic)
+
 data IssueCommand
   = IssueAdd !(Maybe Text) !(Maybe Text) !(Maybe FilePath) ![Text] !Bool !(Maybe Text)
   | IssueBatch !FilePath
-  | IssueList !(Maybe Text) !(Maybe Text)
-  | IssueReady !(Maybe Text) !(Maybe Text)
+  | IssueList !(Maybe Text) !TagFilter !ArchiveSelection !(Maybe Int)
+  | IssueReady !TagFilter
   | IssueShow !Text
   | IssueEdit !Text !(Maybe Text) !(Maybe Text) !(Maybe FilePath) !(Maybe Text)
   | IssueComment !Text !(Maybe Text) !(Maybe FilePath)
@@ -87,13 +97,24 @@ data IssueCommand
   | IssueLink !Bool !Text !RelationKind !Text
   | IssueResolve !Text !Bool !(Maybe Text)
   | IssueReopen !Text
+  | IssueArchive !Bool ![Text] !(Maybe Text) !(Maybe Text) !Bool
+  | IssueRemove !Text !Text
   | IssueLint !Text
-  | IssueGrep ![Text] !(Maybe Text) !(Maybe Text) !Int
+  | IssueGrep ![Text] !TagFilter !(Maybe Text) !ArchiveSelection !Int
+  deriving stock (Eq, Show, Generic)
+
+data TagCommand
+  = TagList !Bool
+  | TagRename !Text !Text !Bool
+  | TagRemove !Text !Bool
+  deriving stock (Eq, Show, Generic)
+
+data ArchiveSelection = ExcludeArchived | IncludeArchived | OnlyArchived
   deriving stock (Eq, Show, Generic)
 
 data DocCommand
   = DocAdd !FilePath !(Maybe Text) !(Maybe FilePath) ![Text]
-  | DocList !(Maybe Text)
+  | DocList !TagFilter !(Maybe Int)
   | DocShow !Text
   | DocEdit !Text !(Maybe Text) !(Maybe FilePath)
   | DocMove !Text !FilePath
@@ -103,7 +124,7 @@ data DocCommand
   deriving stock (Eq, Show, Generic)
 
 data SecretCommand
-  = SecretSet !Text !(Maybe Text) !(Maybe FilePath)
+  = SecretSet !Text !(Maybe Text) !(Maybe FilePath) !Bool !(Maybe Text)
   | SecretGet !Text
   | SecretList
   | SecretRemove !Text
@@ -115,12 +136,12 @@ data AdminCommand
   | AdminTrust !FilePath !(Maybe Role)
   | AdminRevoke !Text
   | AdminRotate
-  | AdminReconcile
   | AdminRolesEnable
   | AdminRoleSet !Text !Role
   | AdminGc
+  | AdminDeinit !Bool !(Maybe Text)
   | AdminAnchorShow
-  | AdminAnchorAccept
+  | AdminAnchorAccept !Text !Text
   deriving stock (Eq, Show, Generic)
 
 data BackupCommand

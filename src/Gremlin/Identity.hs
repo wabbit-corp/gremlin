@@ -1,3 +1,5 @@
+{-# LANGUAGE CPP #-}
+
 module Gremlin.Identity
   ( Identity (..)
   , PublicIdentity (..)
@@ -29,9 +31,14 @@ import System.Directory
   , removeFile
   , renameFile
   )
+#ifdef mingw32_HOST_OS
+import System.Directory (pathIsSymbolicLink)
+#endif
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
+#ifndef mingw32_HOST_OS
 import System.Posix.Files (getSymbolicLinkStatus, isRegularFile, isSymbolicLink, setFileMode)
+#endif
 import System.Process (readProcessWithExitCode)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import Gremlin.Crypto (randomBytes, sha256)
@@ -62,8 +69,8 @@ ensureDefaultIdentity = do
   let root = takeDirectory (takeDirectory path)
       keys = takeDirectory path
   createDirectoryIfMissing True keys
-  setFileMode root 0o700
-  setFileMode keys 0o700
+  setPrivateDirectoryMode root
+  setPrivateDirectoryMode keys
   withFileLock (keys </> ".identity.lock") Exclusive $ \_ -> ensureAt path
   pure path
  where
@@ -85,8 +92,8 @@ ensureDefaultIdentity = do
         ExitSuccess -> (do
           raced <- doesFileExist path
           when raced (ioError (userError ("identity appeared during initialization: " <> path)))
-          setFileMode temporary 0o600
-          setFileMode (temporary <> ".pub") 0o644
+          setPrivateFileMode temporary
+          setPublicFileMode (temporary <> ".pub")
           renameFile temporary path
           renameFile (temporary <> ".pub") (path <> ".pub")) `onException` cleanup
         ExitFailure _ -> ioError (userError ("ssh-keygen failed: " <> errors))
@@ -95,20 +102,15 @@ ensureDefaultIdentity = do
       case status of
         ExitSuccess -> writeFile (path <> ".pub") (publicText <> " gremlin default identity\n")
         ExitFailure _ -> ioError (userError ("ssh-keygen could not reconstruct the public key: " <> errors))
-    setFileMode path 0o600
-    whenM (doesFileExist (path <> ".pub")) (setFileMode (path <> ".pub") 0o644)
+    setPrivateFileMode path
+    whenM (doesFileExist (path <> ".pub")) (setPublicFileMode (path <> ".pub"))
   whenM action consequence = action >>= (`when` consequence)
-  validateRegular label file = do
-    status <- getSymbolicLinkStatus file
-    unless (isRegularFile status && not (isSymbolicLink status)) $
-      ioError (userError (label <> " is not a regular, non-symlink file: " <> file))
+  validateRegular = validateRegularFile
   removeIfPresent file = doesFileExist file >>= \exists -> when exists (removeFile file)
 
 loadIdentity :: FilePath -> IO Identity
 loadIdentity path = do
-  status <- getSymbolicLinkStatus path
-  unless (isRegularFile status && not (isSymbolicLink status)) $
-    ioError (userError ("identity is not a regular, non-symlink file: " <> path))
+  validateRegularFile "identity" path
   pem <- BS.readFile path
   decoded <- either (ioError . userError) pure (decodePrivatePem pem)
   (publicKey, secretKey) <- either (ioError . userError) pure (parseOpenSshPrivate decoded)
@@ -118,6 +120,30 @@ loadIdentity path = do
     , identityPublic = public
     , identitySecretKey = secretKey
     }
+
+validateRegularFile :: String -> FilePath -> IO ()
+#ifdef mingw32_HOST_OS
+validateRegularFile label path = do
+  exists <- doesFileExist path
+  symbolic <- if exists then pathIsSymbolicLink path else pure False
+  unless (exists && not symbolic) $
+    ioError (userError (label <> " is not a regular, non-symlink file: " <> path))
+
+setPrivateDirectoryMode, setPrivateFileMode, setPublicFileMode :: FilePath -> IO ()
+setPrivateDirectoryMode _ = pure ()
+setPrivateFileMode _ = pure ()
+setPublicFileMode _ = pure ()
+#else
+validateRegularFile label path = do
+  status <- getSymbolicLinkStatus path
+  unless (isRegularFile status && not (isSymbolicLink status)) $
+    ioError (userError (label <> " is not a regular, non-symlink file: " <> path))
+
+setPrivateDirectoryMode, setPrivateFileMode, setPublicFileMode :: FilePath -> IO ()
+setPrivateDirectoryMode path = setFileMode path 0o700
+setPrivateFileMode path = setFileMode path 0o600
+setPublicFileMode path = setFileMode path 0o644
+#endif
 
 loadPublicIdentity :: FilePath -> IO PublicIdentity
 loadPublicIdentity pathOrKey = do

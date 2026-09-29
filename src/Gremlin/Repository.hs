@@ -4,30 +4,42 @@ module Gremlin.Repository
   , discoverRepository
   , ensureRuntimeLayout
   , ensureReplica
+  , replaceReplica
+  , validReplicaId
   , gitText
   , gitTextInput
   , listRefTips
   , readEvents
+  , readEventsBetween
   , writeEventCommit
   , readRefDocuments
+  , readRefDocumentsAt
   , writeRefDocument
+  , commitDescendsFrom
   , syncPullRefs
   , syncPushRefs
+  , updateRefsAtomically
   ) where
 
-import Control.Exception (IOException, try)
-import Control.Monad (forM, unless, when)
+import Control.Exception (IOException, finally, try)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
+import Control.Monad (forM, unless, void, when)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
 import qualified Data.ByteString as BS
-import Data.Char (isAlphaNum)
+import qualified Data.ByteString.Char8 as BS8
+import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import qualified Data.Text.IO as TextIO
 import System.Directory
   ( canonicalizePath
   , createDirectoryIfMissing
   , doesDirectoryExist
   , doesFileExist
+  , removeFile
+  , renameFile
   )
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, normalise, takeDirectory)
@@ -37,6 +49,7 @@ import System.Process
   , StdStream (CreatePipe)
   , createProcess
   , proc
+  , readProcessWithExitCode
   , waitForProcess
   )
 
@@ -61,7 +74,11 @@ discoverRepository requested = do
   resolved <- maybe (canonicalizePath ".") canonicalizePath requested
   isDirectory <- doesDirectoryExist resolved
   let start = if isDirectory then resolved else takeDirectory resolved
-  rootText <- rawGit start ["rev-parse", "--show-toplevel"] Nothing
+  rootResult <- try (rawGit start ["rev-parse", "--show-toplevel"] Nothing)
+  rootText <- case rootResult of
+    Right value -> pure value
+    Left (_ :: IOException) ->
+      ioError (userError "not a Git repository; run Gremlin inside one, pass --repo PATH, or set GREMLIN_REPO")
   let root = Text.unpack (Text.strip rootText)
   gitDirText <- rawGit root ["rev-parse", "--absolute-git-dir"] Nothing
   commonText <- rawGit root ["rev-parse", "--git-common-dir"] Nothing
@@ -71,7 +88,7 @@ discoverRepository requested = do
       replicaFile = commonDir </> "gremlin" </> "replica-id"
   hasReplica <- doesFileExist replicaFile
   replica <- if hasReplica
-    then Just . Text.strip . Text.pack <$> readFile replicaFile
+    then Just . Text.strip <$> TextIO.readFile replicaFile
     else pure Nothing
   pure Repository
     { repositoryRoot = root
@@ -92,24 +109,43 @@ ensureRuntimeLayout Repository {..} = do
   let excludePath = repositoryCommonGitDir </> "info" </> "exclude"
   createDirectoryIfMissing True (repositoryCommonGitDir </> "info")
   exists <- doesFileExist excludePath
-  old <- if exists then readFile excludePath else pure ""
-  unless (any (`elem` [".gremlin/", "/.gremlin/"]) (lines old)) $
-    appendFile excludePath (linePrefix old <> ".gremlin/\n")
+  old <- if exists then TextIO.readFile excludePath else pure ""
+  unless (any (`elem` [".gremlin/", "/.gremlin/"]) (Text.lines old)) $
+    TextIO.appendFile excludePath (linePrefix old <> ".gremlin/\n")
  where
   linePrefix "" = ""
-  linePrefix value = if last value == '\n' then "" else "\n"
+  linePrefix value = if Text.last value == '\n' then "" else "\n"
 
 ensureReplica :: Repository -> Text -> IO Repository
 ensureReplica repo@Repository {repositoryReplicaId = Just _} _ = pure repo
 ensureReplica repo@Repository {..} replicaId = do
+  unless (validReplicaId replicaId) (ioError (userError "invalid Gremlin replica ID"))
   ensureRuntimeLayout repo
   let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
   result <- try (writeFileExclusive path (Text.unpack replicaId <> "\n"))
   case result of
     Right () -> pure repo {repositoryReplicaId = Just replicaId}
     Left (_ :: IOException) -> do
-      existing <- Text.strip . Text.pack <$> readFile path
+      existing <- Text.strip <$> TextIO.readFile path
       pure repo {repositoryReplicaId = Just existing}
+
+replaceReplica :: Repository -> Text -> IO Repository
+replaceReplica repo@Repository {..} replicaId = do
+  unless (validReplicaId replicaId) (ioError (userError "invalid Gremlin replica ID"))
+  ensureRuntimeLayout repo
+  let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
+      temporary = path <> "." <> Text.unpack replicaId <> ".tmp"
+  writeFile temporary (Text.unpack replicaId <> "\n")
+  renameFile temporary path `finally` do
+    exists <- doesFileExist temporary
+    when exists (removeFile temporary)
+  pure repo {repositoryReplicaId = Just replicaId}
+
+validReplicaId :: Text -> Bool
+validReplicaId value = not (Text.null value) && Text.length value <= 64 && Text.all safe value
+ where
+  safe character = isAsciiLower character || isAsciiUpper character || isDigit character ||
+    character == '-' || character == '_'
 
 writeFileExclusive :: FilePath -> String -> IO ()
 writeFileExclusive path content = do
@@ -124,7 +160,10 @@ gitTextInput :: Repository -> [String] -> BS.ByteString -> IO Text
 gitTextInput repo args input = rawGit (repositoryRoot repo) args (Just input)
 
 rawGit :: FilePath -> [String] -> Maybe BS.ByteString -> IO Text
-rawGit cwd args input = do
+rawGit cwd args input = Text.decodeUtf8 <$> rawGitBytes cwd args input
+
+rawGitBytes :: FilePath -> [String] -> Maybe BS.ByteString -> IO BS.ByteString
+rawGitBytes cwd args input = do
   let config = (proc "git" args)
         { cwd = Just cwd
         , std_in = CreatePipe
@@ -132,13 +171,19 @@ rawGit cwd args input = do
         , std_err = CreatePipe
         }
   (Just stdinHandle, Just stdoutHandle, Just stderrHandle, processHandle) <- createProcess config
+  outputResult <- newEmptyMVar
+  errorResult <- newEmptyMVar
+  _ <- forkIO (BS.hGetContents stdoutHandle >>= putMVar outputResult)
+  _ <- forkIO (BS.hGetContents stderrHandle >>= putMVar errorResult)
+  -- Batch commands can produce output while still consuming input. Drain both
+  -- output pipes first so neither process can fill a pipe and wait forever.
   maybe (pure ()) (BS.hPut stdinHandle) input
   hClose stdinHandle
-  output <- BS.hGetContents stdoutHandle
-  errors <- BS.hGetContents stderrHandle
+  output <- takeMVar outputResult
+  errors <- takeMVar errorResult
   status <- waitForProcess processHandle
   case status of
-    ExitSuccess -> pure (Text.decodeUtf8 output)
+    ExitSuccess -> pure output
     ExitFailure _ -> ioError (userError (Text.unpack (Text.strip (Text.decodeUtf8 errors))))
 
 listRefTips :: Repository -> Text -> IO [(Text, Text)]
@@ -158,15 +203,25 @@ listRefTips repo prefix = do
 
 readEvents :: Repository -> EventNamespace -> IO [(Text, BS.ByteString)]
 readEvents repo namespace = do
+  tips <- listRefTips repo ("refs/gremlin/" <> namespaceText namespace <> "/")
+  readEventsBetween repo (map snd tips) []
+
+-- Read the part of an immutable commit graph reachable from the supplied tips
+-- but not from the supplied exclusions.  Callers snapshot refs first so a
+-- concurrent ref movement cannot change the history being read underneath
+-- them.
+readEventsBetween :: Repository -> [Text] -> [Text] -> IO [(Text, BS.ByteString)]
+readEventsBetween _ [] _ = pure []
+readEventsBetween repo included excluded = do
+  unless (all validObjectId (included <> excluded)) $
+    ioError (userError "invalid Git object ID in a Gremlin history snapshot")
+  let exclusions = if null excluded then [] else "--not" : map Text.unpack excluded
   output <- gitText repo
-    [ "rev-list"
-    , "--reverse"
-    , "--topo-order"
-    , "--glob=refs/gremlin/" <> Text.unpack (namespaceText namespace) <> "/*"
-    ]
-  forM (filter (not . Text.null) (Text.lines output)) $ \oid -> do
-    body <- gitText repo ["show", Text.unpack oid <> ":event.json"]
-    pure (oid, Text.encodeUtf8 body)
+    (["rev-list", "--reverse", "--topo-order"] <>
+      map Text.unpack included <> exclusions <> ["--"])
+  let oids = filter (not . Text.null) (Text.lines output)
+  bodies <- readObjectBodies repo (map (<> ":event.json") oids)
+  pure (zip oids bodies)
 
 writeEventCommit :: Repository -> EventNamespace -> BS.ByteString -> IO Text
 writeEventCommit Repository {repositoryReplicaId = Nothing} _ _ =
@@ -188,9 +243,58 @@ writeEventCommit repo@Repository {repositoryReplicaId = Just replicaId} namespac
 readRefDocuments :: Repository -> Text -> IO [(Text, Text, BS.ByteString)]
 readRefDocuments repo prefix = do
   refs <- listRefTips repo prefix
-  forM refs $ \(refName, oid) -> do
-    body <- gitText repo ["show", Text.unpack oid <> ":event.json"]
-    pure (refName, oid, Text.encodeUtf8 body)
+  readRefDocumentsAt repo refs
+
+readRefDocumentsAt :: Repository -> [(Text, Text)] -> IO [(Text, Text, BS.ByteString)]
+readRefDocumentsAt repo refs = do
+  bodies <- readObjectBodies repo [oid <> ":event.json" | (_, oid) <- refs]
+  pure [(refName, oid, body) | ((refName, oid), body) <- zip refs bodies]
+
+commitDescendsFrom :: Repository -> Text -> Text -> IO Bool
+commitDescendsFrom repo ancestor descendant = do
+  unless (validObjectId ancestor && validObjectId descendant) $
+    ioError (userError "invalid Git object ID in a Gremlin history snapshot")
+  if ancestor == descendant
+    then pure True
+    else do
+      (status, _output, errors) <- readProcessWithExitCode "git"
+        ["-C", repositoryRoot repo, "merge-base", "--is-ancestor",
+         Text.unpack ancestor, Text.unpack descendant] ""
+      case status of
+        ExitSuccess -> pure True
+        ExitFailure 1 -> pure False
+        ExitFailure _ -> ioError (userError (Text.unpack (Text.strip (Text.pack errors))))
+
+validObjectId :: Text -> Bool
+validObjectId value = Text.length value `elem` [40, 64] && Text.all isHexDigit value
+
+readObjectBodies :: Repository -> [Text] -> IO [BS.ByteString]
+readObjectBodies _ [] = pure []
+readObjectBodies repo objects = do
+  output <- rawGitBytes (repositoryRoot repo) ["cat-file", "--batch"]
+    (Just (Text.encodeUtf8 (Text.unlines objects)))
+  either (ioError . userError) pure (parseBatchObjects (length objects) output)
+
+parseBatchObjects :: Int -> BS.ByteString -> Either String [BS.ByteString]
+parseBatchObjects expected = go expected []
+ where
+  go 0 bodies remaining
+    | BS.null remaining = Right (reverse bodies)
+    | otherwise = Left "git cat-file returned trailing data"
+  go count bodies remaining = do
+    let (header, afterHeaderMarker) = BS8.break (== '\n') remaining
+    whenEither (BS.null afterHeaderMarker) "git cat-file returned an incomplete header"
+    size <- case BS8.words header of
+      [_objectId, "blob", sizeText] -> case BS8.readInt sizeText of
+        Just (value, suffix) | value >= 0 && BS.null suffix -> Right value
+        _ -> Left "git cat-file returned an invalid object size"
+      _ -> Left ("git cat-file could not read an event object: " <> BS8.unpack header)
+    let afterHeader = BS.drop 1 afterHeaderMarker
+    whenEither (BS.length afterHeader < size + 1) "git cat-file returned a truncated object"
+    let (body, afterBody) = BS.splitAt size afterHeader
+    whenEither (BS.take 1 afterBody /= "\n") "git cat-file omitted an object separator"
+    go (count - 1) (body : bodies) (BS.drop 1 afterBody)
+  whenEither condition message = if condition then Left message else Right ()
 
 writeRefDocument :: Repository -> Text -> BS.ByteString -> IO Text
 writeRefDocument repo refName body = do
@@ -214,28 +318,32 @@ createDocumentCommit repo parents body = do
 
 syncPullRefs :: Repository -> Text -> IO Int
 syncPullRefs repo remote = do
-  let safeRemote = safeRefPart remote
-      destination = "refs/gremlin-remotes/" <> safeRemote <> "/*"
+  let incomingPrefix = "refs/gremlin-incoming/"
+      destination = incomingPrefix <> "*"
       refspec = "+refs/gremlin/*:" <> destination
-  _ <- gitText repo ["fetch", "--no-tags", Text.unpack remote, Text.unpack refspec]
-  remoteRefs <- listRefTips repo ("refs/gremlin-remotes/" <> safeRemote <> "/")
-  results <- forM remoteRefs $ \(remoteRef, remoteOid) -> do
-    let suffix = Text.drop (Text.length ("refs/gremlin-remotes/" <> safeRemote <> "/")) remoteRef
-        localRef = "refs/gremlin/" <> suffix
-    local <- lookup localRef <$> listRefTips repo localRef
-    case local of
-      Nothing -> gitText repo ["update-ref", Text.unpack localRef, Text.unpack remoteOid] >> pure True
-      Just localOid | localOid == remoteOid -> pure False
-      Just localOid -> do
-        remoteAhead <- isAncestor repo localOid remoteOid
-        localAhead <- isAncestor repo remoteOid localOid
-        if remoteAhead
-          then gitText repo
-            ["update-ref", Text.unpack localRef, Text.unpack remoteOid, Text.unpack localOid] >> pure True
-          else if localAhead
-            then pure False
-            else ioError (userError ("divergent Gremlin replica ref: " <> Text.unpack localRef))
-  pure (length (filter id results))
+      cleanup = listRefTips repo incomingPrefix >>= mapM_ (\(refName, oid) ->
+        void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack oid]))
+  (do
+    cleanup
+    _ <- gitText repo ["fetch", "--no-tags", "--prune", Text.unpack remote, Text.unpack refspec]
+    remoteRefs <- listRefTips repo incomingPrefix
+    results <- forM remoteRefs $ \(remoteRef, remoteOid) -> do
+      let suffix = Text.drop (Text.length incomingPrefix) remoteRef
+          localRef = "refs/gremlin/" <> suffix
+      local <- lookup localRef <$> listRefTips repo localRef
+      case local of
+        Nothing -> gitText repo ["update-ref", Text.unpack localRef, Text.unpack remoteOid] >> pure True
+        Just localOid | localOid == remoteOid -> pure False
+        Just localOid -> do
+          remoteAhead <- isAncestor repo localOid remoteOid
+          localAhead <- isAncestor repo remoteOid localOid
+          if remoteAhead
+            then gitText repo
+              ["update-ref", Text.unpack localRef, Text.unpack remoteOid, Text.unpack localOid] >> pure True
+            else if localAhead
+              then pure False
+              else ioError (userError ("divergent Gremlin replica ref: " <> Text.unpack localRef))
+    pure (length (filter id results))) `finally` cleanup
 
 syncPushRefs :: Repository -> Text -> IO Int
 syncPushRefs repo remote = do
@@ -262,5 +370,25 @@ isAncestor repo old new = do
     ExitFailure 1 -> pure False
     ExitFailure _ -> ioError (userError "git merge-base failed")
 
-safeRefPart :: Text -> Text
-safeRefPart = Text.map (\char -> if isAlphaNum char || char `elem` ("._-" :: String) then char else '-')
+updateRefsAtomically :: Repository -> [(Text, Text)] -> [(Text, Text)] -> IO Int
+updateRefsAtomically repo originals desired = do
+  let originalMap = Map.fromList originals
+      desiredMap = Map.fromList desired
+      changes =
+        [ (refName, oid, Map.lookup refName originalMap)
+        | (refName, oid) <- desired
+        , Map.lookup refName originalMap /= Just oid
+        ]
+      deletions =
+        [ (refName, oid)
+        | (refName, oid) <- originals
+        , Map.notMember refName desiredMap
+        ]
+      command (refName, oid, Nothing) = "create " <> refName <> " " <> oid
+      command (refName, oid, Just oldOid) =
+        "update " <> refName <> " " <> oid <> " " <> oldOid
+      deleteCommand (refName, oldOid) = "delete " <> refName <> " " <> oldOid
+      commands = map command changes <> map deleteCommand deletions
+  unless (null commands) $ void (gitTextInput repo ["update-ref", "--stdin"]
+    (Text.encodeUtf8 (Text.unlines (["start"] <> commands <> ["prepare", "commit"]))))
+  pure (length commands)

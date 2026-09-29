@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               app-gremlin
-version:            0.1.0.0
+version:            0.2.0.0
 synopsis:           Encrypted repository-local issue tracker
 description:        A signed, encrypted issue tracker and working memory stored alongside Git repositories.
 license:            AGPL-3.0-or-later
@@ -41,8 +41,10 @@ library
       Gremlin.Lease
       Gremlin.Projection
       Gremlin.Repository
+      Gremlin.TagExpression
       Gremlin.Trust
       Gremlin.Types
+      Gremlin.Watch
       Gremlin.Web
       Gremlin.WebAssets
   build-depends:
@@ -53,18 +55,23 @@ library
       bytestring >= 0.12 && < 0.13,
       containers >= 0.7 && < 0.9,
       directory >= 1.3 && < 1.4,
+      double-conversion >= 2.0.5 && < 2.1,
       file-embed >= 0.0.16 && < 0.1,
       filelock >= 0.1 && < 0.2,
       filepath >= 1.5 && < 1.6,
+      fsnotify >= 0.4.4 && < 0.5,
       http-types >= 0.12 && < 0.13,
+      network >= 3.1 && < 3.3,
       process >= 1.6 && < 1.7,
       scientific >= 0.3 && < 0.4,
       text >= 2.1 && < 2.2,
       time >= 1.12 && < 1.16,
-      unix >= 2.8 && < 2.9,
       wai >= 3.2 && < 3.3,
       warp >= 3.4 && < 3.5,
       wabbit-cli >= 0.1 && < 0.2
+  if !os(windows)
+    build-depends:
+      unix >= 2.8 && < 2.9
   pkgconfig-depends:
       libsodium >= 1.0.18,
       sqlcipher
@@ -75,14 +82,17 @@ executable gremlin
   hs-source-dirs: app
   main-is: Main.hs
   build-depends:
+      aeson,
       app-gremlin,
       base,
+      bytestring,
       containers,
       text,
       wabbit-cli
 
 test-suite gremlin-test
   import: warnings
+  ghc-options: -threaded
   type: exitcode-stdio-1.0
   hs-source-dirs: test
   main-is: Main.hs
@@ -94,5 +104,7 @@ test-suite gremlin-test
       containers,
       directory,
       filepath,
+      fsnotify,
       process,
-      text
+      text,
+      wabbit-cli

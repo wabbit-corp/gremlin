@@ -19,6 +19,19 @@ for the storage, trust, concurrency, and command contracts.
 - `REPO/.gremlin/db.sqlite3` is a rebuildable SQLCipher projection. Gremlin adds
   `.gremlin/` to `.git/info/exclude`; it does not edit `.gitignore`.
 
+Canonical records carry a small signed compatibility contract and exact
+operation schema numbers. Unsupported readers and writers fail closed; changes
+to the disposable database schema simply rebuild the cache. Gremlin does not
+expose a general migration framework.
+
+Gremlin follows Git and SQLite's normal durability settings; it does not force
+an `fsync` policy of its own. If a process or machine stops mid-operation, rerun
+the interrupted `init`, `sync pull`, or `backup restore`. Use
+`gremlin doctor --repair` when local state is malformed or abandoned: it
+revalidates canonical refs, rebuilds the disposable database, repairs local
+replica state, and cleans recoverable staging debris. It does not fabricate
+missing events or merge trust forks.
+
 ## Quick start
 
 ```sh
@@ -27,13 +40,40 @@ gremlin issue add --title "Fix parser recovery" --body "One focused problem." --
 gremlin issue edit <issue> --status ready
 GREMLIN_AGENT_ID=codex-1 gremlin issue claim
 gremlin issue grep parser
+gremlin issue grep parser --tag bug --tag urgent
+gremlin issue grep --tags 'bug AND (urgent OR documentation)'
 gremlin grep recovery
+gremlin issue archive --status done --before 90d --dry-run
+gremlin tag list
 gremlin serve
 ```
 
-The browser updates automatically when another local Gremlin process commits a
-change. It uses an authenticated, same-origin event stream and does not poll or
-synchronize Git remotes.
+Repeated `--tag` options require every named tag. `--tags` accepts Boolean
+expressions with case-insensitive `AND` and `OR`, parentheses, and quoted tag
+names; `AND` binds more tightly. The text query is optional when filters alone
+identify the desired issues. `issue list` and `doc list` accept the same tag
+filters and an optional `--limit`.
+
+Run Gremlin from anywhere with the global `--repo PATH` option, or set
+`GREMLIN_REPO` as its fallback. Repository discovery failures use the stable
+`not_repository` diagnostic instead of suggesting initialization.
+
+`gremlin serve` registers the current repository with one background, per-user
+loopback daemon. Running it in another repository adds that repository to the
+same UI, whose top bar switches between watched repositories. The browser
+updates automatically when another local Gremlin process commits a change in
+the selected repository. It uses an authenticated, same-origin event stream;
+the CLI verifies a daemon challenge before sending its control credential. It
+does not poll or synchronize Git remotes. Use `gremlin serve --remove` to
+unregister the current repository and `gremlin serve --stop` to stop the daemon.
+A daemon with no attached browser tabs exits after 15 minutes.
+
+Local updates use filesystem notifications, coalesced into the browser event
+stream about once per second. A reconciliation scan every 30 seconds recovers
+missed notifications; systems where native watching cannot start fall back to
+polling. Validated lease objects and the Markdown directory inventory are cached
+in memory, with trust/ref changes, expiry, and file additions/removals handled
+without changing any repository or encrypted-cache formats.
 
 `issue add` always creates one issue. For deliberate bulk creation, use a
 versioned graph:
@@ -52,10 +92,81 @@ versioned graph:
 ```
 
 Pass it to `gremlin issue batch issues.json`. The graph is validated and
-committed as one encrypted event.
+committed as one encrypted event. Issue creation records the current Git branch,
+exact `HEAD` commit, and whether the worktree has tracked or untracked changes,
+providing lightweight source-state provenance.
+
+Add discussion with `gremlin issue comment ISSUE --message TEXT`, or pass a file
+with `--file PATH`. Dependencies may be written naturally as `ISSUE blocked-by
+TARGET` or as `ISSUE depends-on TARGET`; both store the same dependency
+relation. The inverse form is `ISSUE blocks TARGET`.
+
+Archive is a reversible visibility layer over terminal workflow state. Normal
+lists, searches, and the web application's Open and All views omit archived
+issues; use `--include-archived`, `--archived-only`, or the web Archive view to
+inspect them. Archive issues explicitly, or select older terminal work in one
+signed batch:
+
+```sh
+gremlin issue archive ISSUE...
+gremlin issue archive --status done --before 90d --dry-run
+gremlin issue archive --status done --before 90d
+gremlin issue unarchive ISSUE...
+```
+
+`gremlin issue remove ISSUE --reason TEXT` replaces a done or cancelled,
+unclaimed issue with a signed logical tombstone. Direct lookup reports its ID,
+removal provenance, and reason, while normal views and search omit it. The old
+event remains in canonical Git history; removal is not secure erasure.
+
+`gremlin tag list` reports issue and document usage. `gremlin tag rename OLD
+NEW` and `gremlin tag remove TAG` update every current matching record in one
+signed operation. Archived issues are excluded unless `--include-archived` is
+specified.
 
 Synchronization is explicit: `gremlin sync pull`, `gremlin sync push`, or
-`gremlin sync`. Ordinary commands never contact a remote.
+`gremlin sync`. Pulls validate a proposed remote state in isolation before an
+atomic canonical-ref update. Ordinary commands never contact a remote.
+
+To remove Gremlin completely from the current local Git repository, preview the
+scope and then confirm the exact repository ID:
+
+```sh
+gremlin admin deinit --dry-run
+gremlin admin deinit --confirm <repository-id>
+```
+
+This unregisters the repository from the browser daemon, deletes local Gremlin
+refs and checkpoints, removes every attached worktree's disposable `.gremlin/`
+cache, and removes Gremlin's exact `info/exclude` entry. It preserves the shared
+identity and never contacts or modifies remotes, independent clones, or backup
+bundles. It does remove this machine's shared rollback checkpoint for the
+repository ID, so another local clone will establish a fresh checkpoint on its
+next access. Unreachable Git objects remain eligible for normal Git garbage
+collection; the command does not risk unrelated recovery objects with an
+immediate prune. An interrupted deinitialization is safe to rerun with the same
+confirmation.
+
+Rollback anchors are clone-local, while a per-user governance checkpoint
+serializes trust changes made from multiple local clones. Data work may proceed
+independently while clones share a trust head; after a local trust change, a
+stale clone must synchronize before it can write. Concurrent offline claims remain visible, with a stable
+winner reported as `contested-winner` and other claimants as
+`contested-loser`.
+
+## Install
+
+After installing the development requirements below, install the executable in
+your user PATH:
+
+```sh
+cabal install exe:gremlin --installdir "$HOME/.local/bin" --overwrite-policy=always
+```
+
+Ensure `$HOME/.local/bin` is on `PATH`. Generate completion source with one of
+`gremlin completions bash`, `gremlin completions fish`, or
+`gremlin completions zsh`, then place or source the output using that shell's
+normal completion setup.
 
 ## Development
 
@@ -74,6 +185,8 @@ cabal build all
 cabal test all
 ```
 
-The current browser is read-only; `--write`, automatic trust-fork
-reconciliation, and signed snapshot compaction are reserved for subsequent
-delivery stages described in the design.
+The browser can add user comments and reject issues with a required explanation.
+Those signed events carry explicit `user` provenance and never renew an agent
+claim. General browser editing, signed trust-fork merges, and signed snapshot
+compaction remain future work; the CLI does not expose placeholder commands for
+them.
