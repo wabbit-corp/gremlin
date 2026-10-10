@@ -87,7 +87,7 @@ data IssueCommand
   = IssueAdd !(Maybe Text) !(Maybe Text) !(Maybe FilePath) ![Text] !Bool !(Maybe Text)
   | IssueBatch !FilePath
   | IssueList !(Maybe Text) !TagFilter !ArchiveSelection !(Maybe Int)
-  | IssueReady !TagFilter
+  | IssueReady !TagFilter !(Maybe Int)
   | IssueShow !Text
   | IssueEdit !Text !(Maybe Text) !(Maybe Text) !(Maybe FilePath) !(Maybe Text)
   | IssueComment !Text !(Maybe Text) !(Maybe FilePath)

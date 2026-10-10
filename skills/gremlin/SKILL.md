@@ -33,7 +33,8 @@ commands or explicitly exclude `refs/gremlin/*` when source history is the goal.
    files are malformed. It quarantines malformed local checkpoints and rebuilds
    from canonical refs, so review its reported repairs. Use `gremlin cache
    rebuild` only for a disposable-cache problem.
-4. Prefer `--message-format json` or `json-lines` when consuming output in an
+4. Prefer `--json` (equivalent to `--message-format json`) or
+   `--message-format json-lines` when consuming output in an
    agent or script. Use `gremlin help COMMAND...` or `gremlin schema COMMAND...`
    instead of guessing syntax.
 
@@ -111,6 +112,8 @@ Before adding or editing issue text, scan it for absolute paths. Convert paths
 inside the current repository to repository-relative paths. Do not preserve a
 path outside the repository as though it were a valid source link; ask for a
 portable reference or describe it without a machine-specific link.
+Numeric count separators and explicit JSON-pointer/coordinate prose are not
+filesystem paths; absolute Markdown file links remain invalid.
 
 When resolution should prove that obsolete source text disappeared, put the
 exact source substring and its repository-relative Markdown link in the same
@@ -136,14 +139,19 @@ check.
 - Use `gremlin grep [QUERY...]` for issues, documents, secret metadata, and
   references. Narrow with `--type`, `--tag`, `--tags`, `--status` where
   supported, and `--limit`. `issue list`, `issue ready`, and `doc list` accept
-  the same tag filters; the list commands also accept `--limit`.
+  the same tag filters and optional `--limit`. Ready limits exclude claims and
+  blockers before counting results. `issue list --status open` and
+  `issue grep --status open` select all nonterminal workflow states; `open`
+  cannot be assigned as an issue state.
 - Use `gremlin tag list` to inspect current issue/document usage, and `tag
   rename OLD NEW` or `tag remove TAG` to consolidate it. These repository-wide
   mutations exclude archived issues unless `--include-archived` is supplied.
 - Store durable Markdown working memory with `gremlin doc`. Documents form a
   virtual tree and may use a virtual path such as `gremlin:/notes/parser.md` or a
   repository-relative path. Notes, decisions, and artifacts are document tags,
-  not separate command groups.
+  not separate command groups. Document-reference operands accept
+  `/notes/parser.md` as shorthand for `gremlin:/notes/parser.md`; this does not
+  change filesystem `--file` operands or creation paths.
 - Prefer an issue for actionable work and a document for reusable context,
   rationale, plans, or reference material. Link related records when useful.
 

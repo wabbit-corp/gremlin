@@ -38,6 +38,8 @@ missing events or merge trust forks.
 gremlin init
 gremlin issue add --title "Fix parser recovery" --body "One focused problem." --tag bug
 gremlin issue edit <issue> --status ready
+gremlin --json issue ready --limit 5
+gremlin issue list --status open
 GREMLIN_AGENT_ID=codex-1 gremlin issue claim
 gremlin issue grep parser
 gremlin issue grep parser --tag bug --tag urgent
@@ -51,8 +53,17 @@ gremlin serve
 Repeated `--tag` options require every named tag. `--tags` accepts Boolean
 expressions with case-insensitive `AND` and `OR`, parentheses, and quoted tag
 names; `AND` binds more tightly. The text query is optional when filters alone
-identify the desired issues. `issue list` and `doc list` accept the same tag
-filters and an optional `--limit`.
+identify the desired issues. `issue list`, `issue ready`, and `doc list` accept
+the same tag filters and an optional `--limit`. Ready-work limits apply after
+excluding claims and blockers. `--status open` on issue list/grep means every
+nonterminal workflow state; it is a filter, not a stored state.
+
+Use global `--json` for structured results and diagnostics, or
+`--message-format json-lines` for streaming rows. `issue create`, `get`/`view`,
+and `update` are visible aliases for `add`, `show`, and `edit`. Comments accept
+`--body` as well as `--message`; claims accept `--ttl` as well as `--for`.
+Document lookups accept `/plans/queue.md` as shorthand for
+`gremlin:/plans/queue.md`; file operands still use actual filesystem paths.
 
 Run Gremlin from anywhere with the global `--repo PATH` option, or set
 `GREMLIN_REPO` as its fallback. Repository discovery failures use the stable

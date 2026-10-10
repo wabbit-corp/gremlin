@@ -11,7 +11,7 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (stderr)
 import Wabbit.CLI
 import Gremlin.App (runGremlin)
-import Gremlin.CLI (gremlinCommand)
+import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
 
 main :: IO ()
 main = do
@@ -24,14 +24,17 @@ main = do
     DispatchHelp helpText -> Text.putStrLn helpText >> pure 0
     DispatchCompletion completion -> Text.putStr completion >> pure 0
     DispatchFailure issues -> do
+      let hints = gremlinUsageHints commandLine (NonEmpty.toList issues)
       if requestsJson commandLine
         then LBS.hPutStr stderr (encode (object
           [ "code" .= ("usage_error" :: Text.Text)
           , "message" .= ("Command-line input is invalid." :: Text.Text)
-          , "hint" .= ("Run `gremlin help` or `gremlin help COMMAND` for usage." :: Text.Text)
+          , "hint" .= Text.intercalate " " (hints <>
+              ["Run `gremlin " <> Text.unwords (commandPathForArgs gremlinCommand commandLine <> ["--help"]) <> "` for usage."])
           , "details" .= map issueMessage (NonEmpty.toList issues)
           ])) >> Text.hPutStrLn stderr ""
-        else Text.hPutStrLn stderr (renderFailure False gremlinCommand issues)
+        else Text.hPutStrLn stderr (Text.intercalate "\n\n"
+          (renderFailureForArgs False gremlinCommand commandLine issues : hints))
       pure 2
   exitWith (if code == 0 then ExitSuccess else ExitFailure code)
 
@@ -39,6 +42,7 @@ requestsJson :: [Text.Text] -> Bool
 requestsJson = go
  where
   go ("--message-format" : value : rest) = value `elem` ["json", "json-lines"] || go rest
-  go (token : rest) = any (`Text.isPrefixOf` token)
-    ["--message-format=json", "--message-format=json-lines"] || go rest
+  go ("--" : _) = False
+  go (token : rest) = token `elem`
+    ["--json", "--message-format=json", "--message-format=json-lines"] || go rest
   go [] = False

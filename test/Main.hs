@@ -1,10 +1,11 @@
 module Main (main) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket, bracket_, catch, displayException, evaluate, try)
+import Control.Exception (SomeException, bracket, bracket_, catch, displayException, evaluate, finally, try)
 import Control.Monad (forM_, unless, void)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (digitToInt)
@@ -14,7 +15,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Gremlin.Crypto
 import Gremlin.App (runGremlin)
-import Gremlin.CLI (gremlinCommand)
+import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
 import Gremlin.Database
 import Gremlin.Event
 import Gremlin.Identity
@@ -26,20 +27,25 @@ import Gremlin.Trust
 import Gremlin.Types
 import Gremlin.Web (renderMarkdown)
 import Gremlin.Watch
+import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>), takeDirectory)
+import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
 import qualified System.FSNotify as FS
 import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
-import Wabbit.CLI (Validation (..), defaultParseConfig, parseCommand)
+import Wabbit.CLI (Validation (..), defaultParseConfig, parseCommand, renderFailureForArgs)
+import qualified Data.List.NonEmpty as NonEmpty
 
 main :: IO ()
 main = do
   results <- traverse runTest
     [ ("authenticated encryption", testAead)
     , ("CLI Boolean tag filters", testCliTagFilters)
+    , ("CLI conveniences and focused diagnostics", testCliConveniences)
+    , ("ready limits, open filters, and virtual document references", testQueryConveniences)
     , ("RFC 5869 HKDF", testHkdf)
     , ("RFC 8785 JSON and duplicate-key rejection", testCanonicalJson)
     , ("empty SQLite values remain non-null", testEmptySqlValues)
@@ -173,6 +179,157 @@ testBatchedGitRead = withScratch "git-batch-stream" $ \directory -> do
       assertEqual "batched Git object count" objectCount (length rows)
       assert "batched Git object bodies are intact"
         (all (\(_, _, stored) -> stored == body) rows)
+
+testCliConveniences :: IO ()
+testCliConveniences = do
+  let emptyTags = TagFilter [] Nothing
+      cases =
+        [ (["issue", "ready", "--limit", "1"], Issue (IssueReady emptyTags (Just 1)))
+        , (["issue", "ready"], Issue (IssueReady emptyTags Nothing))
+        , (["issue", "get", "abc"], Issue (IssueShow "abc"))
+        , (["issue", "view", "abc"], Issue (IssueShow "abc"))
+        , (["issue", "update", "abc", "--status", "ready"], Issue (IssueEdit "abc" Nothing Nothing Nothing (Just "ready")))
+        , (["issue", "create", "--title", "Concern", "--body", "One concern"],
+            Issue (IssueAdd (Just "Concern") (Just "One concern") Nothing [] False Nothing))
+        , (["issue", "add", "Concern", "--body", "One concern"],
+            Issue (IssueAdd (Just "Concern") (Just "One concern") Nothing [] False Nothing))
+        , (["issue", "comment", "abc", "--body", "Reviewed"], Issue (IssueComment "abc" (Just "Reviewed") Nothing))
+        , (["issue", "claim", "abc", "--ttl", "300"], Issue (IssueClaim (Just "abc") 300))
+        , (["issue", "list", "--status", "open"], Issue (IssueList (Just "open") emptyTags ExcludeArchived Nothing))
+        , (["issue", "grep", "--status", "open"], Issue (IssueGrep [] emptyTags (Just "open") ExcludeArchived 50))
+        ]
+  forM_ cases $ \(args, expected) -> do
+    result <- parseCommand (defaultParseConfig Map.empty) gremlinCommand args
+    case result of
+      Success (GremlinRequest _ command) [] -> assertEqual ("convenience parse " <> show args) expected command
+      other -> ioError (userError ("unexpected convenience parse result: " <> show other))
+  forM_ [["--json", "issue", "list"], ["issue", "list", "--json"]] $ \args -> do
+    result <- parseCommand (defaultParseConfig Map.empty) gremlinCommand args
+    case result of
+      Success (GremlinRequest options _) [] -> assertEqual "JSON flag is global" Json (globalMessageFormat options)
+      other -> ioError (userError ("unexpected JSON parse result: " <> show other))
+  forM_ [["issue", "ready", "--limit", "0"], ["issue", "edit", "abc", "--status", "open"],
+      ["--json", "--message-format", "human", "issue", "list"]] $ \args -> do
+    result <- parseCommand (defaultParseConfig Map.empty) gremlinCommand args
+    case result of
+      Failure _ -> pure ()
+      other -> ioError (userError ("expected usage failure: " <> show other))
+  let mistakes =
+        [ (["issue", "show", "abc", "--format", "json"], "Use --json")
+        , (["claim", "renew", "abc"], "gremlin issue claim")
+        , (["claim", "list"], "gremlin status")
+        , (["issue", "show", "abc", "--include-comments"], "already includes comments")
+        , (["issue", "resolve", "abc", "--resolution", "Finished"], "--reason TEXT")
+        , (["issue", "lint", "abc", "def"], "once for each issue")
+        , (["issue", "add", "--title", "Concern", "--tag", "atlas", "schema", "ingestion"], "Repeat --tag")
+        , (["issue", "add", "--title", "Concern", "--tag", "atlas", "schema"], "Repeat --tag")
+        , (["issue", "add", "--title", "Concern", "Accidental"], "one positional title")
+        ]
+  forM_ mistakes $ \(args, expected) -> do
+    result <- parseCommand (defaultParseConfig Map.empty) gremlinCommand args
+    case result of
+      Failure issues -> assert ("repair hint " <> show args)
+        (any (Text.isInfixOf expected) (gremlinUsageHints args (NonEmpty.toList issues)))
+      other -> ioError (userError ("expected mistaken command to fail: " <> show other))
+  let badArgs = ["issue", "update", "abc", "--typo"]
+  result <- parseCommand (defaultParseConfig Map.empty) gremlinCommand badArgs
+  case result of
+    Failure issues -> do
+      let message = renderFailureForArgs False gremlinCommand badArgs issues
+      assert "focused canonical error usage" ("Usage: gremlin issue edit " `Text.isPrefixOf` message)
+      assert "focused help link" ("See `gremlin issue edit --help`" `Text.isInfixOf` message)
+      assert "usage does not expand unrelated commands" (not ("backup" `Text.isInfixOf` message))
+    other -> ioError (userError ("expected bad option failure: " <> show other))
+
+testQueryConveniences :: IO ()
+testQueryConveniences = withScratch "query-conveniences" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    let keyPath = directory </> "identity"
+        options = GlobalOptions (Just directory) (Just keyPath) (Just "query-agent") Json 2 False
+        tags = TagFilter [] Nothing
+        run = runGremlinJson options
+        add title status = do
+          created <- run (Issue (IssueAdd (Just title) (Just "Query fixture") Nothing [] False Nothing))
+          identifier <- jsonText "id" created
+          case status of
+            "backlog" -> pure ()
+            "done" -> void (run (Issue (IssueResolve identifier False Nothing)))
+            _ -> void (run (Issue (IssueEdit identifier Nothing Nothing Nothing (Just status))))
+          pure identifier
+    generateIdentity keyPath
+    void (run (Init False False))
+    _ <- add "First ready" "ready"
+    _ <- add "Second ready" "ready"
+    _ <- add "Third ready" "ready"
+    _ <- add "Later ready" "ready"
+    blocker <- add "Backlog" "backlog"
+    _ <- add "In progress" "in_progress"
+    _ <- add "Blocked" "blocked"
+    _ <- add "Done" "done"
+    _ <- add "Cancelled" "cancelled"
+    archived <- add "Archived" "done"
+    removed <- add "Removed" "done"
+    initialQueue <- run (Issue (IssueReady tags Nothing)) >>= jsonRows >>= traverse (jsonText "id")
+    (claimed, blockedReady, remaining) <- case initialQueue of
+      first : second : rest | length rest == 2 -> pure (first, second, rest)
+      _ -> ioError (userError "expected four ready fixture issues")
+    void (run (Issue (IssueLink True blockedReady DependsOn blocker)))
+    void (run (Issue (IssueClaim (Just claimed) 7200)))
+    void (run (Issue (IssueArchive True [archived] Nothing Nothing False)))
+    void (run (Issue (IssueRemove removed "Fixture tombstone")))
+    allReady <- run (Issue (IssueReady tags Nothing)) >>= jsonRows
+    assertEqual "omitted ready limit returns all available work" 2 (length allReady)
+    availableIds <- traverse (jsonText "id") allReady
+    assertEqual "ready query excludes claims and blockers" (Set.fromList remaining) (Set.fromList availableIds)
+    ready <- run (Issue (IssueReady tags (Just 1))) >>= jsonRows
+    assertEqual "ready limit applies after claims and blockers" (take 1 availableIds) =<< traverse (jsonText "id") ready
+    selected <- run (Issue (IssueClaim Nothing 7200))
+    selectedId <- jsonText "issue" selected
+    assertEqual "automatic claim uses the same available queue" (take 1 availableIds) [selectedId]
+    forM_ [IssueList (Just "open") tags ExcludeArchived Nothing,
+           IssueGrep [] tags (Just "open") ExcludeArchived 50,
+           IssueGrep ["fixture"] tags (Just "open") IncludeArchived 50] $ \command -> do
+      rows <- run (Issue command) >>= jsonRows
+      titles <- traverse (jsonText "title") rows
+      assertEqual "open query includes every active workflow state" 7 (length titles)
+      assert "open query excludes closed, archived, and removed issues"
+        (all (`notElem` titles) ["Done", "Cancelled", "Archived", "Removed"])
+    let markdownFile = directory </> "queue.md"
+    writeFile markdownFile "# Queue\n"
+    void (run (Doc (DocAdd "gremlin:/plans/queue.md" Nothing (Just markdownFile) [])))
+    full <- run (Doc (DocShow "gremlin:/plans/queue.md"))
+    shorthand <- run (Doc (DocShow "/plans/queue.md"))
+    assertEqual "virtual shorthand resolves the same document" full shorthand
+    void (run (Doc (DocEdit "/plans/queue.md" (Just "# Updated queue") Nothing)))
+    void (run (Doc (DocTag True "/plans/queue.md" ["plan"])))
+    void (run (Doc (DocMove "/plans/queue.md" "gremlin:/plans/moved.md")))
+    void (run (Doc (DocRemove "/plans/moved.md")))
+
+-- Capture real command output to exercise SQL filters, not a parallel test query.
+runGremlinJson :: GlobalOptions -> GremlinCommand -> IO Value
+runGremlinJson options command = withScratch "json-output" $ \directory -> do
+  let path = directory </> "output.json"
+  code <- bracket (hDuplicate stdout) hClose $ \original ->
+    withFile path WriteMode $ \output -> do
+      hFlush stdout
+      hDuplicateTo output stdout
+      runGremlin (GremlinRequest options command) `finally`
+        (hFlush stdout >> hDuplicateTo original stdout)
+  assertEqual ("command succeeds " <> show command) 0 code
+  bytes <- BS.readFile path
+  either (ioError . userError) pure (decodeJsonStrict bytes)
+
+jsonText :: Aeson.Key -> Value -> IO Text.Text
+jsonText field (Aeson.Object values) = case KeyMap.lookup field values of
+  Just (Aeson.String value) -> pure value
+  _ -> ioError (userError ("missing JSON text field: " <> show field))
+jsonText field _ = ioError (userError ("expected JSON object for " <> show field))
+
+jsonRows :: Value -> IO [Value]
+jsonRows value = case Aeson.fromJSON value of
+  Aeson.Success rows -> pure rows
+  Aeson.Error detail -> ioError (userError detail)
 
 testAead :: IO ()
 testAead = do
@@ -1040,11 +1197,15 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
     assertEqual "command initialization" 0 =<< runGremlin (GremlinRequest options (Init False False))
     let unsafeBodies =
           [ "/tmp/outside.txt"
+          , "/account"
           , "[absolute](/etc/passwd)"
           , "[root](/)"
           , "[traversal](../outside.hs)"
           , "[drive](C:\\Users\\someone\\file.hs)"
           , "[UNC](\\\\server\\share\\file.hs)"
+          , "JSON pointer coordinates are prose, but [absolute](/account) is a file link."
+          , "Counts allow /166 in prose, but [absolute](/166) is a file link."
+          , "JSON coordinates do not allow /tmp/private.txt as a raw file path."
           ]
     mapM_ (\body -> assertEqual "portable issue path rejection" 6 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Unsafe path")
@@ -1070,10 +1231,16 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
           , "TeX references such as \\cref{sec:model}, \\partial_t, and \\nabla\\cdot must remain ordinary prose."
           , "The compiler reported `../artifacts/generated/output.txt` while explaining a diagnostic."
           , "Python code such as `range(1, count // 2)` is not a filesystem path."
+          , "The derived historical witness is explicitly evidenced at /account and actual /rows/N coordinates, not misrepresented as printed bank account/ownership evidence."
+          , "Exact reconstruction matches all 2,864 tables /4,286,767 rows, including 64 card identities /166 edges."
+          , "The JSON pointer `/account` and JSON-pointer `/rows/N` identify values."
           ]
     mapM_ (\body -> assertEqual "non-path prose is accepted" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Portable prose")
         (Just body) Nothing [] False Nothing)))) safeBodies
+    assertEqual "observed coordinate and count prose also survives edits" 0 =<< runGremlin
+      (GremlinRequest options (Issue (IssueEdit identifier Nothing
+        (Just (Text.intercalate "\n" safeBodies)) Nothing Nothing)))
     let structuredReport = Text.unlines
           [ "## Scope"
           , "One coherent review was completed."

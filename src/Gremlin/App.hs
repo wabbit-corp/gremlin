@@ -621,11 +621,11 @@ runIssue options command = case command of
       "issues" .= object [AesonKey.fromText name .= identifier | (name, identifier) <- Map.toList identifierMap]])
   IssueList status tagFilterValue archives limit -> withContext options $ \repo _ context database -> do
     refresh repo context database
-    rows <- listIssues database status tagFilterValue archives False limit
+    rows <- listIssues database status tagFilterValue archives False [] limit
     emitRows options issueListFields rows
-  IssueReady tagFilterValue -> withContext options $ \repo _ context database -> do
+  IssueReady tagFilterValue limit -> withContext options $ \repo _ context database -> do
     refresh repo context database
-    rows <- readyIssues repo context database tagFilterValue
+    rows <- readyIssues repo context database tagFilterValue limit
     emitRows options issueListFields rows
   IssueShow reference -> withContext options $ \repo _ context database -> do
     refresh repo context database
@@ -687,7 +687,7 @@ runIssue options command = case command of
     identifier <- case requested of
       Just reference -> resolveIssue database reference
       Nothing -> do
-        rows <- readyIssues repo context database (TagFilter [] Nothing)
+        rows <- readyIssues repo context database (TagFilter [] Nothing) (Just 1)
         case rows of
           (SqlText value : _):_ -> pure value
           _ -> ioError (userError "no ready issue is available")
@@ -1663,6 +1663,12 @@ resolveDocument database reference = do
   exact <- query database "SELECT id FROM documents WHERE id=? OR path=?" [SqlText reference, SqlText reference]
   case exact of
     [[SqlText identifier]] -> pure identifier
+    [] | "/" `Text.isPrefixOf` reference -> do
+      virtual <- query database "SELECT id FROM documents WHERE path=?" [SqlText ("gremlin:" <> reference)]
+      case virtual of
+        [[SqlText identifier]] -> pure identifier
+        [] -> resolveBy database "documents" "id" reference
+        _ -> ioError (userError "ambiguous document reference")
     [] -> resolveBy database "documents" "id" reference
     _ -> ioError (userError "ambiguous document reference")
 
@@ -1688,29 +1694,37 @@ resolveMember context reference = do
  where
   matches lookupValue member = lookupValue `Text.isPrefixOf` trustMemberFingerprint member
 
-listIssues :: Database -> Maybe Text -> TagFilter -> ArchiveSelection -> Bool -> Maybe Int -> IO [[SqlValue]]
-listIssues database status tagFilterValue archives readyOnly limit = query database sql parameters
+listIssues :: Database -> Maybe Text -> TagFilter -> ArchiveSelection -> Bool -> [Text] -> Maybe Int -> IO [[SqlValue]]
+listIssues database status tagFilterValue archives readyOnly claimed limit = query database sql parameters
  where
+  (statusClause, statusParameters) = issueStatusClause "i.status" status
   (tagClause, tagParameters) = entityTagClause "issue_tags" "issue_id" "i.id"
     (combinedTagExpression tagFilterValue)
   limitClause = maybe "" (const " LIMIT ?") limit
   limitParameters = maybe [] (pure . SqlInteger . fromIntegral) limit
+  claimClause = if null claimed then "" else
+    " AND i.id NOT IN (" <> Text.intercalate "," (map (const "?") claimed) <> ")"
   archiveClause = case archives of
     ExcludeArchived -> " AND i.archived_at IS NULL"
     IncludeArchived -> ""
     OnlyArchived -> " AND i.archived_at IS NOT NULL"
   sql = "SELECT i.id,i.title,i.status,i.updated_at,i.archived_at FROM issues i" <>
-    " WHERE i.removed_at IS NULL AND (? IS NULL OR i.status=?)" <> archiveClause <> tagClause <>
+    " WHERE i.removed_at IS NULL" <> statusClause <> archiveClause <> tagClause <> claimClause <>
     (if readyOnly then " AND NOT EXISTS (SELECT 1 FROM issue_relations r JOIN issues blocker ON blocker.id=r.target_id WHERE r.source_id=i.id AND r.kind='depends-on' AND blocker.status NOT IN ('done','cancelled'))" else "") <>
     " ORDER BY i.updated_at,i.id" <> limitClause
-  parameters = [maybe SqlNull SqlText status, maybe SqlNull SqlText status] <>
-    tagParameters <> limitParameters
+  parameters = statusParameters <> tagParameters <> map SqlText claimed <> limitParameters
 
-readyIssues :: Repository -> TrustContext -> Database -> TagFilter -> IO [[SqlValue]]
-readyIssues repo context database tagFilterValue = do
-  rows <- listIssues database (Just "ready") tagFilterValue ExcludeArchived True Nothing
+readyIssues :: Repository -> TrustContext -> Database -> TagFilter -> Maybe Int -> IO [[SqlValue]]
+readyIssues repo context database tagFilterValue limit = do
   claimed <- map leaseIssue <$> activeLeases repo context
-  pure [row | row@(SqlText identifier : _) <- rows, identifier `notElem` claimed]
+  listIssues database (Just "ready") tagFilterValue ExcludeArchived True claimed limit
+
+-- "open" is a query aggregate, never a stored workflow state.
+issueStatusClause :: Text -> Maybe Text -> (Text, [SqlValue])
+issueStatusClause _ Nothing = ("", [])
+issueStatusClause column (Just "open") =
+  (" AND " <> column <> " IN ('backlog','ready','in_progress','blocked')", [])
+issueStatusClause column (Just status) = (" AND " <> column <> "=?", [SqlText status])
 
 search :: Database -> [Text] -> Maybe Text -> TagFilter -> Maybe Text -> ArchiveSelection -> Int -> IO [[SqlValue]]
 search database terms entityType tagFilterValue status archives limit = do
@@ -1725,18 +1739,20 @@ search database terms entityType tagFilterValue status archives limit = do
         ExcludeArchived -> " AND (entity_type<>'issue' OR EXISTS (SELECT 1 FROM issues WHERE id=entity_id AND removed_at IS NULL AND archived_at IS NULL))"
         IncludeArchived -> " AND (entity_type<>'issue' OR EXISTS (SELECT 1 FROM issues WHERE id=entity_id AND removed_at IS NULL))"
         OnlyArchived -> " AND entity_type='issue' AND EXISTS (SELECT 1 FROM issues WHERE id=entity_id AND removed_at IS NULL AND archived_at IS NOT NULL)"
+      (statusClause, statusParameters) = issueStatusClause "status" status
+      issueClause = case status of
+        Nothing -> ""
+        Just _ -> " AND entity_type='issue' AND EXISTS (SELECT 1 FROM issues WHERE id=entity_id" <> statusClause <> ")"
   query database
     ("SELECT entity_type,entity_id,title," <> textColumn <> " FROM search_index WHERE 1=1" <>
       matchClause <> " AND (? IS NULL OR entity_type=?)" <>
       tagClause <>
       archiveClause <>
-      " AND (? IS NULL OR (entity_type='issue' AND EXISTS (SELECT 1 FROM issues WHERE id=entity_id AND status=?)))" <>
+      issueClause <>
       orderClause <> " LIMIT ?")
     (matchParameters <> [maybe SqlNull SqlText entityType, maybe SqlNull SqlText entityType] <>
       tagParameters <>
-      [ maybe SqlNull SqlText status, maybe SqlNull SqlText status
-      , SqlInteger (fromIntegral limit)
-      ])
+      statusParameters <> [SqlInteger (fromIntegral limit)])
 
 entityTagClause :: Text -> Text -> Text -> Maybe TagExpression -> (Text, [SqlValue])
 entityTagClause _ _ _ Nothing = ("", [])
@@ -1936,8 +1952,30 @@ portableAbsolutePath value =
   in isAbsolute (Text.unpack stripped) || WindowsPath.isAbsolute (Text.unpack stripped)
 
 candidatePaths :: Text -> [Text]
-candidatePaths = filter (not . Text.null) . map clean . Text.words
+candidatePaths body =
+  [ path
+  | (path, nearby) <- tokenContexts [] tokens
+  , not (Text.null path)
+  , not (numericSeparator path)
+  , not (logicalPointer nearby path)
+  ]
  where
+  tokens = map clean (Text.words body)
+  tokenContexts _ [] = []
+  tokenContexts preceding remaining@(path : rest) =
+    (path, Text.toCaseFold (Text.unwords (reverse preceding <> take 7 remaining))) :
+      tokenContexts (take 6 (path : preceding)) rest
+  -- Counts such as "64 cards /166 edges" and ratios are ordinary prose.
+  numericSeparator path = case Text.stripPrefix "/" path of
+    Just value -> Text.any isDigit value && Text.all (\c -> isDigit c || c `elem` (",._%+-" :: String)) value
+    Nothing -> False
+  -- Bare slash-prefixed identifiers are ambiguous. Explicit nearby JSON-pointer
+  -- or coordinate terminology disambiguates them; Markdown file links are
+  -- checked separately and never exempted by this prose heuristic.
+  logicalPointer nearby path = "/" `Text.isPrefixOf` path &&
+    not ("//" `Text.isPrefixOf` path) &&
+    not (Text.any (`elem` ("\\.:" :: String)) path) &&
+    any (`Text.isInfixOf` nearby) ["json pointer", "json-pointer", "coordinate"]
   clean raw = Text.dropAround (`elem` ("`'\"()[]{}<>,;" :: String)) $
     case Text.breakOnEnd "](" raw of
       (prefix, rest) | not (Text.null prefix) && not (Text.null rest) -> rest

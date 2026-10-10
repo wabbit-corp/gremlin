@@ -1,5 +1,6 @@
 module Gremlin.CLI
   ( gremlinCommand
+  , gremlinUsageHints
   ) where
 
 import Data.Text (Text)
@@ -73,8 +74,7 @@ globalOptions = GlobalOptions
         <*> optionalEnvironmentPath "GREMLIN_IDENTITY" "Fallback OpenSSH Ed25519 private key." "PATH")
   <*> ((<|>) <$> globalOptionalText "agent-id" "Identify this agent instance."
         <*> optionalEnvironmentText "GREMLIN_AGENT_ID" "Fallback agent identity." "ID")
-  <*> globalDefaultChoice "message-format" "Diagnostic and result format." "human"
-        [("human", Human), ("short", Short), ("json", Json), ("json-lines", JsonLines)]
+  <*> messageFormat
   <*> globalDefaultInt "lock-timeout" "Maximum seconds to wait for a local writer lock." 30
   <*> (orFalse (globalFlag (Just "historical") "Permit explicit read-only historical inspection."
         Nothing [] Normal Nothing))
@@ -88,33 +88,40 @@ syncCommand = leaf "sync" "Synchronize Gremlin refs with a Git remote."
 
 issueCommand :: Command IO GremlinCommand
 issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> subcommands
-  [ leaf "add" "Create one issue with --title, --body/--body-file, and repeatable --tag."
-      ((\namedTitle body bodyFile tags allowCompound reason positionalTitle ->
-          IssueAdd (namedTitle <|> positionalTitle) body bodyFile tags allowCompound reason)
-        <$> optionalText "title" "Issue title."
+  [ leafAliases "add" "Create one issue with --title, --body/--body-file, and repeatable --tag."
+      (IssueAdd <$> atMostOneOf
+        [ optionalText "title" "Issue title; mutually exclusive with a positional title."
+        , optionalPositionalTitle
+        ]
         <*> optionalText "body" "Markdown issue body."
         <*> optionalPath "body-file" "Read the Markdown body from a file."
         <*> repeatedText "tag" "Attach a tag."
         <*> switch "allow-compound" "Override a compound-issue analyzer result."
-        <*> optionalText "reason" "Reason for a compound override."
-        <*> optionalPositionalTitle)
+        <*> optionalText "reason" "Reason for a compound override.")
+      [commandAlias "create" False Nothing]
   , leaf "batch" "Create an explicitly structured JSON issue graph." (IssueBatch <$> positionalPath "path" "Batch JSON file.")
   , leaf "list" "List issues, optionally filtered by status or Boolean tag expression."
       (IssueList <$> optionalStatus "Filter by workflow state." <*> tagFilter
         <*> archiveSelection
         <*> optionalPositiveInt "limit" "Maximum result count; omit for every matching issue.")
-  , leaf "ready" "List ready, unblocked, unclaimed work." (IssueReady <$> tagFilter)
-  , leaf "show" "Show an issue with tags, comments, relations, source anchors, and active claims." (IssueShow <$> issueId)
-  , leaf "edit" "Edit issue fields; matching agent activity renews its claim."
+  , leaf "ready" "List ready, unblocked, unclaimed work."
+      (IssueReady <$> tagFilter <*> optionalPositiveInt "limit" "Maximum result count; omit for every available issue.")
+  , leafAliases "show" "Show an issue with tags, comments, relations, source anchors, and active claims." (IssueShow <$> issueId)
+      [commandAlias "get" False Nothing, commandAlias "view" False Nothing]
+  , leafAliases "edit" "Edit issue fields; matching agent activity renews its claim."
       (IssueEdit <$> issueId <*> optionalText "title" "New title."
         <*> optionalText "body" "New body." <*> optionalPath "body-file" "Read body from a file."
         <*> optionalEditableStatus "New workflow state; use `issue resolve` to mark work done.")
+      [commandAlias "update" False Nothing]
   , leaf "comment" "Add a comment with ISSUE --message TEXT or ISSUE --file PATH; matching agent activity renews its claim."
-      (IssueComment <$> issueId <*> optionalText "message" "Comment message; mutually exclusive with --file."
+      (IssueComment <$> issueId <*> orNone (option nonEmptyStringArgument
+        (Just "message") "Comment message; mutually exclusive with --file."
+        Nothing [longAlias "body"] Nothing Normal Nothing)
         <*> optionalPath "file" "Read comment message from a file; mutually exclusive with --message.")
   , leaf "claim" "Claim or renew an issue, or atomically choose ready work; each signed renewal has a new ID and incremented counter."
       (IssueClaim <$> optionalPositional "issue" "Issue ID or unambiguous prefix."
-        <*> defaultInt "for" "Lease duration in seconds." 7200)
+        <*> withDefault (option intArgument (Just "for") "Lease duration in seconds."
+          Nothing [longAlias "ttl"] Nothing Normal Nothing) 7200)
   , leaf "release" "Release this agent's issue claim." (IssueRelease <$> issueId)
   , leaf "tag" "Add tags to an issue." (IssueTag True <$> issueId <*> nonEmptyArguments "tag" "Tag to add." )
   , leaf "untag" "Remove tags from an issue." (IssueTag False <$> issueId <*> nonEmptyArguments "tag" "Tag to remove.")
@@ -167,8 +174,8 @@ tagCommand = leaf "tag" "Inspect and consolidate issue and document tags." (Tag 
 
 optionalStatus :: Text -> Opts IO (Maybe Text)
 optionalStatus description = orNone (namedChoice "status"
-  (description <> " Accepted values: backlog, ready, in_progress, blocked, done, cancelled.")
-  [("backlog", "backlog"), ("ready", "ready"), ("in_progress", "in_progress"),
+  (description <> " Use open for all nonterminal states. Accepted values: open, backlog, ready, in_progress, blocked, done, cancelled.")
+  [("open", "open"), ("backlog", "backlog"), ("ready", "ready"), ("in_progress", "in_progress"),
    ("blocked", "blocked"), ("done", "done"), ("cancelled", "cancelled")])
 
 optionalEditableStatus :: Text -> Opts IO (Maybe Text)
@@ -208,7 +215,7 @@ docCommand = leafAliases "doc" "Manage the virtual document tree." (Doc <$> subc
   , leaf "unlink" "Remove a document relation." (DocLink False <$> documentId <*> relation <*> target)
   ]) [commandAlias "document" False Nothing]
  where
-  documentId = positionalText "document" "Document ID or path."
+  documentId = positionalText "document" "Document ID, repository path, or gremlin:/path (also /path for a virtual document)."
   target = positionalText "target" "Relation target."
   relation = positionalChoice "relation"
     "Relation kind: blocks, blocked-by, depends-on, duplicate-of, related-to, or references."
@@ -371,7 +378,32 @@ globalDefaultInt :: Text -> Text -> Int -> Opts IO Int
 globalDefaultInt name description fallback = withDefault (globalOption intArgument
   (Just name) description Nothing [] Nothing Normal Nothing) fallback
 
-globalDefaultChoice :: Show a => Text -> Text -> Text -> [(Text, a)] -> Opts IO a
-globalDefaultChoice name description fallback choices = withDefault
-  (globalOption (choiceArgument name choices) (Just name) description Nothing [] Nothing Normal Nothing)
-  (case lookup fallback choices of Just value -> value; Nothing -> error "invalid global CLI default")
+messageFormat :: Opts IO MessageFormat
+messageFormat = global $ maybe Human id <$> atMostOneOf
+  [ orNone (option (choiceArgument "message-format"
+      [("human", Human), ("short", Short), ("json", Json), ("json-lines", JsonLines)])
+      (Just "message-format") "Diagnostic and result format." Nothing [] Nothing Normal Nothing)
+  , orNone (Json <$ flag (Just "json") "Emit JSON results and diagnostics."
+      Nothing [] Normal Nothing)
+  ]
+
+-- Semantic guidance supplements the CLI library's spelling suggestions.
+gremlinUsageHints :: [Text] -> [ParseIssue] -> [Text]
+gremlinUsageHints args issues = concatMap hint issues
+ where
+  path = commandPathForArgs gremlinCommand args
+  hint (UnknownOption "--format" _) =
+    ["Use --json or --message-format json for JSON results; export --format selects the exported document format."]
+  hint (UnknownSubcommand (Just "claim") _ _ []) =
+    ["Use gremlin issue claim ISSUE to claim or renew work, gremlin issue release ISSUE to release it, and gremlin status to list active claims."]
+  hint (UnknownOption "--include-comments" _) | path == ["issue", "show"] =
+    ["gremlin issue show ISSUE already includes comments."]
+  hint (UnknownOption "--resolution" _) | path == ["issue", "resolve"] =
+    ["Use gremlin issue comment ISSUE --message TEXT for the completion summary, then gremlin issue resolve ISSUE --reason TEXT."]
+  hint (UnexpectedArgument _) | path == ["issue", "lint"] =
+    ["Run gremlin issue lint ISSUE once for each issue."]
+  hint (UnexpectedArgument _) | path == ["issue", "add"], "--tag" `elem` args =
+    ["Repeat --tag for each label: --tag atlas --tag schema --tag ingestion."]
+  hint (MutuallyExclusiveInputs inputs) | path == ["issue", "add"], any (Text.isPrefixOf "--title") inputs =
+    ["Supply either --title TEXT or one positional title, not both. Repeat --tag for each label."]
+  hint _ = []

@@ -787,6 +787,10 @@ an explicit issue atomically chooses from the same ready query in the shared
 local repository. Filters and ordering are explicit and deterministic so racing
 local agents receive different work when enough ready issues exist.
 
+The optional `--limit N` is applied after excluding blocked and actively claimed
+issues; it never loses result slots to unavailable work. Omitting the limit
+returns every available issue.
+
 Agent runtimes must not assume that exporting an environment variable in one
 short-lived shell affects later commands. They should retain a stable ID in
 per-agent session memory and either pass `--agent-id ID` or inject
@@ -804,6 +808,11 @@ Stored content has a virtual path such as `gremlin:/notes/release-check.md`.
 Repository-backed content has a normalized reference such as
 `repo:/docs/design.md`. A document record always preserves its path or virtual
 node identity; content is not an anonymous Markdown blob.
+
+Document-reference operands also accept `/plans/queue.md` as shorthand for
+`gremlin:/plans/queue.md`. Exact stored IDs and paths take precedence. This is
+lookup syntax, not an interpretation of absolute filenames supplied to `--file`
+or of new document paths.
 
 A note is a document tagged `note`; a plan may be tagged `plan`; an
 architectural decision may be tagged `decision`. These names do not introduce
@@ -911,7 +920,9 @@ containment and symlink checks.
 
 Free prose receives a deliberately narrower check for unambiguous POSIX and
 Windows-drive absolute paths. A standalone `/`, TeX commands such as `\cref`,
-and quoted compiler diagnostics mentioning `../artifacts/...` are prose, not
+numeric separators such as `/166` or `/4,286,767`, explicit nearby JSON-pointer
+or coordinate prose such as `/account` and `/rows/N`, and quoted compiler
+diagnostics mentioning `../artifacts/...` are prose, not
 source links, and are not rejected. Parent traversal and UNC paths remain
 invalid when used as Markdown destinations. Machine-readable diagnostics let
 an agent repair genuinely unsafe links without asking the user for routine
@@ -997,7 +1008,7 @@ gremlin issue add [TITLE]
 gremlin issue batch PATH
 gremlin issue list [--status STATUS] [--tag TAG]... [--tags EXPR]
                    [--include-archived | --archived-only] [--limit N]
-gremlin issue ready [--tag TAG]... [--tags EXPR]
+gremlin issue ready [--tag TAG]... [--tags EXPR] [--limit N]
 gremlin issue show|edit <issue>
 gremlin issue comment <issue> (--message TEXT | --file PATH)
 gremlin issue claim [<issue>] [--for DURATION]
@@ -1050,6 +1061,7 @@ Global options are:
 --identity PATH
 --agent-id ID                 # defaults to GREMLIN_AGENT_ID
 --message-format human|short|json|json-lines
+--json                            # shorthand for --message-format json
 --lock-timeout DURATION
 --historical
 ```
@@ -1062,6 +1074,20 @@ relations, and typed links.
 `grep` is the primary searchable command name; `search` is a visible alias.
 `issue grep` fixes the result type to issues while preserving the same query
 and output contract.
+
+`issue create` aliases `issue add`; `issue get` and `issue view` alias `issue
+show`; `issue update` aliases `issue edit`. Comments accept `--body` as a spelling
+of `--message`, and claims accept `--ttl` as a spelling of `--for`. These are
+visible semantic aliases, not deprecated compatibility commands. `--json` and
+`--message-format` are mutually exclusive; `--format` belongs only to `export`.
+Named and positional issue titles are also mutually exclusive, preventing an
+extra bare tag from silently becoming an ignored title. Repeat `--tag` for
+separate labels.
+
+For `issue list` and `issue grep`, `--status open` selects `backlog`, `ready`,
+`in_progress`, and `blocked`; it is not a writable workflow state. Archive and
+tombstone visibility rules still apply. Usage errors show the active command's
+grammar and help location, with targeted guidance for invalid command shapes.
 
 Flat mode rejects role-specific flags with an explanation. Normal data changes,
 secret retrieval, and explicitly named admin operations do not ask for an extra
