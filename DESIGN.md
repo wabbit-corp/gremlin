@@ -1159,10 +1159,29 @@ recover missed events, and falls back to polling if native watching cannot start
 Markdown inventory discovery is cached; relevant file/directory events,
 Git-ignore/index changes, and reconciliation invalidate the cache. Browser
 tabs read the selected repository's in-memory revision through an authenticated
-same-origin Server-Sent Events stream. A tab reloads for its selected repository
-or for registry membership changes, not for unrelated activity in another
-watched repository. This deliberately watches local state only. It does not
+same-origin Server-Sent Events stream. A persistent stream sends revision IDs
+and honors `Last-Event-ID` on reconnection. Selected-repository or registry
+changes trigger a coalesced same-origin fetch of the current rendered page,
+not a document reload; unrelated activity in another watched repository does
+not trigger a refresh. This deliberately watches local state only. It does not
 fetch, poll, or otherwise contact a Git remote.
+
+Small, dependency-free JavaScript reconciles the existing DOM with that HTML.
+Stable issue, comment, form and directory keys preserve node identity, collapsed
+folders, the reading/scroll position, focused controls, text selections and
+unfinished drafts. Browser-owned textarea state and pending form action IDs
+are not overwritten by newly rendered templates. If a response becomes invalid
+because the issue closes, is archived, or is removed, retain a nonempty draft
+visibly but disable submission. Fetch failures leave the current page intact
+and retry with bounded backoff; a back/forward-cache restore reconnects the
+stream and catches up. This adds no alternate JSON view model or frontend
+framework. Pages, links and forms carry an explicit repository selector so
+selection cookies shared across tabs cannot redirect a refresh or user action
+to another repository.
+
+Native form submissions retain a same-origin `Origin` header via
+`Referrer-Policy: same-origin`; off-origin referrers remain suppressed. The
+server still requires the exact loopback origin and the form's CSRF token.
 
 Validated leases are cached by ref/object ID and trust head. Disappeared refs are
 removed from the cache, and expiry/current membership are checked on every read.
@@ -1183,17 +1202,22 @@ the complete replay path.
 
 The UI provides:
 
-- an open-work-first repository workspace with live issue and claim counts;
-- clickable open-issue tag facets and an all-issues view;
-- issue detail pages with claims, comments, relations, source anchors, and
-  resolution context;
-- forms to add a user comment or reject a non-terminal issue with a required
-  explanation;
-- a persistent virtual document tree with a rendered page for every Markdown
-  document;
+- an open-work-first repository workspace that groups issues by status, with
+  live issue and claim counts;
+- a text filter over issue titles, bodies, tags, and IDs, combined with
+  clickable open-issue tag facets and open, all, and archived views; filters
+  live in the address, and every count on a filtered page honors them;
+- issue detail pages with claims, comments, relations shown by title and
+  status, source anchors, and resolution context;
+- a comment form after the discussion and a separately disclosed form to
+  reject a non-terminal issue with a required explanation; a rejected
+  submission re-renders the issue page with the unsent text and action ID;
+- a documents page holding the persistent virtual document tree, with a
+  rendered page for every Markdown document;
 - a separate repository tree for tracked and unignored Markdown files, rendered
   read-only without exposing `.git`, `.gremlin`, symlink traversals, non-UTF-8
   data, or oversized files;
+- a navigation drawer on narrow screens that works without JavaScript;
 - unified and issue-only grep;
 - secret names and descriptions, never secret values.
 
@@ -1202,8 +1226,11 @@ TeX Gyre Pagella for prose and headings, system sans-serif for controls, and a
 native monospace stack only for code, paths, and identifiers. Markdown is parsed
 server-side into an escaped, deliberately bounded HTML subset; user content is
 never inserted as raw HTML and no third-party browser assets are loaded.
+Paragraph line endings follow CommonMark: a single newline is a soft break, and
+two trailing spaces or a trailing backslash make a hard break.
 The first visit follows the operating-system color preference; a persisted
-in-app control can then select light or dark explicitly. The dark palette is
+in-app control can then select light or dark explicitly. A small synchronous
+script applies the saved choice before the first paint. The dark palette is
 Roman and heroic without using pure black: charcoal surfaces, oxblood accents,
 antique gold focus and warning details, and emerald/teal live and ready states.
 

@@ -73,11 +73,25 @@ Run Gremlin from anywhere with the global `--repo PATH` option, or set
 loopback daemon. Running it in another repository adds that repository to the
 same UI, whose top bar switches between watched repositories. The browser
 updates automatically when another local Gremlin process commits a change in
-the selected repository. It uses an authenticated, same-origin event stream;
+the selected repository. Updates patch the existing page in place, preserving
+the reading position, sidebar scroll, collapsed folders, filters, theme, focus,
+and unfinished comments/rejection explanations. A closed or archived issue
+keeps an obsolete response draft visible with submission disabled. Repository
+selection is pinned per tab. It uses an authenticated, same-origin event stream;
 the CLI verifies a daemon challenge before sending its control credential. It
 does not poll or synchronize Git remotes. Use `gremlin serve --remove` to
 unregister the current repository and `gremlin serve --stop` to stop the daemon.
 A daemon with no attached browser tabs exits after 15 minutes.
+
+The workspace groups issues by status and filters them as you type by title,
+body, tag, or ID; the filter, tag, and view are part of the address. Documents
+has its own page listing project-memory documents and repository Markdown.
+Issue pages show relations by title and status, put the comment form after the
+discussion, and keep rejection behind a separate disclosure; a rejected
+submission returns to the page with its text intact. On narrow screens the
+navigation sits behind a Menu button. Markdown follows CommonMark line breaks:
+a single newline continues the paragraph, and a line ending in two spaces or a
+backslash is a hard break.
 
 Local updates use filesystem notifications, coalesced into the browser event
 stream about once per second. A reconciliation scan every 30 seconds recovers
@@ -195,6 +209,12 @@ brew install sqlcipher libsodium
 cabal build all
 cabal test all
 ```
+
+The optional real-browser regression test needs Node.js, Playwright available
+to Node's module resolver, and Google Chrome. Build the executable first, then
+run `node --test test/live-ui.test.cjs`. It creates temporary repositories and
+an isolated daemon, exercises live updates and reconnection, and removes its
+fixtures. `GREMLIN_BINARY` can select another prebuilt executable.
 
 The browser can add user comments and reject issues with a required explanation.
 Those signed events carry explicit `user` provenance and never renew an agent

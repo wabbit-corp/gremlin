@@ -430,10 +430,16 @@ testMarkdown = do
   assert "Markdown source link is inert" ("<code>src/Main.hs</code>" `Text.isInfixOf` rendered)
   assert "Markdown fenced code" ("data-language='haskell'" `Text.isInfixOf` rendered)
   let lineBreaks = renderMarkdown "first line\nsecond line\n\nthird line"
-  assert "Markdown preserves authored line breaks"
-    ("<p>first line<br>\nsecond line</p><p>third line</p>" `Text.isInfixOf` lineBreaks)
-  assert "Markdown strips a hard-break marker"
+  assert "Markdown soft line breaks continue the paragraph"
+    ("<p>first line\nsecond line</p><p>third line</p>" `Text.isInfixOf` lineBreaks)
+  assert "Markdown trailing spaces make a hard break"
     ("<p>first<br>\nsecond</p>" == renderMarkdown "first  \nsecond")
+  assert "Markdown trailing backslash makes a hard break"
+    ("<p>first<br>\nsecond</p>" == renderMarkdown "first\\\nsecond")
+  assert "Markdown escaped backslash before a newline stays a soft break"
+    ("<p>first\\\nsecond</p>" == renderMarkdown "first\\\\\nsecond")
+  assert "Markdown paragraph end has no hard break"
+    ("<p>end\\</p><p>next</p>" == renderMarkdown "end\\\n\nnext")
   let localLinks = renderMarkdown
         "[readme](README.md) [section](docs/guide.md#install) [here](#project-brief)"
   assert "Markdown repository links use the safe file route"
@@ -450,17 +456,17 @@ testMarkdown = do
     (not ("</a>)" `Text.isInfixOf` parenthesized))
   let list = renderMarkdown "- first\n  continuation\n  - nested\n- second"
   assert "Markdown list continuations remain in their item"
-    ("first<br>\ncontinuation" `Text.isInfixOf` list)
+    ("first\ncontinuation" `Text.isInfixOf` list)
   assert "Markdown nested lists remain nested"
-    ("<ul><li><p>first<br>\ncontinuation</p><ul><li>nested</li></ul></li><li>second</li></ul>" == list)
+    ("<ul><li><p>first\ncontinuation</p><ul><li>nested</li></ul></li><li>second</li></ul>" == list)
   assert "Markdown ordered lists preserve their start"
     ("<ol start='3'><li>third</li><li>fourth</li></ol>" ==
       renderMarkdown "3. third\n4. fourth")
   assert "Markdown nested inline constructs render recursively"
     ("<p><strong>bold and <code>code</code></strong></p>" ==
       renderMarkdown "**bold and `code`**")
-  assert "Markdown inline formatting may span authored line breaks"
-    ("<p><strong>bold<br>\ncontinuation</strong></p>" ==
+  assert "Markdown inline formatting may span soft line breaks"
+    ("<p><strong>bold\ncontinuation</strong></p>" ==
       renderMarkdown "**bold\ncontinuation**")
   assert "Markdown escapes suppress formatting"
     ("<p>*literal*</p>" == renderMarkdown "\\*literal*")
@@ -976,9 +982,11 @@ testLeaseCache = withScratch "lease-cache" $ \directory -> do
   void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
   _ <- releaseIssue repo context identity "cached-agent" "cached-issue"
   assertEqual "release is reflected immediately" [] =<< activeLeasesCached cache repo context
-  short <- claimIssue repo context identity "expiry-agent" "expiry-issue" 1
+  -- Wire timestamps have second precision; leave time for the Git write and
+  -- initial cache read even when other integration tests load the machine.
+  short <- claimIssue repo context identity "expiry-agent" "expiry-issue" 3
   assert "short claim initially active" . any ((== leaseId short) . leaseId) =<< activeLeasesCached cache repo context
-  threadDelay 1100000
+  threadDelay 3100000
   assertEqual "unchanged cached claim expires" [] =<< activeLeasesCached cache repo context
   let otherPath = directory </> "other"
   generateIdentity otherPath
