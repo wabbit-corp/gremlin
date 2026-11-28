@@ -48,7 +48,33 @@ gremlin grep recovery
 gremlin issue archive --status done --before 90d --dry-run
 gremlin tag list
 gremlin serve
+gremlin tui
 ```
+
+## Terminal browser
+
+`gremlin tui` opens a read-only, ncurses-style issue browser: a searchable list
+and a Markdown reader, styled in charcoal, gold and teal. Start with a query or
+filters, for example `gremlin tui parser --tag bug` or
+`gremlin tui --status backlog`. The default Open scope includes backlog.
+
+Press `/` to search as you type, `t` for a Boolean tag filter, `s` to cycle
+workflow states, and `a` to include or isolate archived work. Use arrows or
+`j`/`k` to navigate, `Tab` to focus the reader, and `Enter` for a full-width
+reading view. `PgUp`/`PgDn`, `Home` and `End` scroll; `?` shows the keys and `q`
+quits. Narrow terminals show one pane at a time.
+
+Headings, emphasis, code blocks, lists, task checkboxes, links, tables and
+comments are rendered directly in the terminal. Local changes refresh the
+results while preserving selection and reader scroll. Search runs off the UI
+thread and displays up to 500 matches with the total count; narrow the filters
+for larger queues. The TUI neither loads secrets nor mutates canonical records,
+starts a web daemon, or synchronizes remotes. It requires a real terminal; use
+the JSON CLI commands for scripts.
+
+The web UI also has a direct **Backlog** view. Status summaries filter the
+listing instead of jumping to a potentially missing group, and Previous/Next
+controls expose queues larger than the 300-issue page size.
 
 Repeated `--tag` options require every named tag. `--tags` accepts Boolean
 expressions with case-insensitive `AND` and `OR`, parentheses, and quoted tag
@@ -215,6 +241,12 @@ to Node's module resolver, and Google Chrome. Build the executable first, then
 run `node --test test/live-ui.test.cjs`. It creates temporary repositories and
 an isolated daemon, exercises live updates and reconnection, and removes its
 fixtures. `GREMLIN_BINARY` can select another prebuilt executable.
+
+`node --test test/backlog-ui.test.cjs` additionally checks large-queue backlog
+visibility and pagination. The optional POSIX TUI integration test uses a real
+pseudo-terminal and the Python `pyte` emulator: run `python3 test/tui.test.py`
+with `pyte` available. It covers live search, Markdown, comments, filters,
+resizing, refresh, read-only refs, and restoration of terminal settings.
 
 The browser can add user comments and reject issues with a required explanation.
 Those signed events carry explicit `user` provenance and never renew an agent

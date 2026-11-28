@@ -36,6 +36,7 @@ import Gremlin.Projection
 import Gremlin.Repository
 import Gremlin.TagExpression (combinedTagExpression)
 import Gremlin.Trust
+import Gremlin.TUI (TuiBackend (..), initialQuery, readTuiIssues, readTuiDetail, requireTerminal, runTui)
 import Gremlin.Types
 import Gremlin.Web (removeGremlinRepository, repairGremlinDaemonState, serveGremlin,
   stopGremlinDaemon, unregisterGremlinRepositoryIfRunning)
@@ -283,6 +284,15 @@ dispatchCommand options = \case
     ensureUsableCache repo context
     serveGremlin repo identity port noOpen validateAnchor rollbackAnchorRevision
       (webMutation options)
+  Tui searchText tags status archives -> do
+    requireTerminal
+    repo <- withContext options (\repository _ _ _ -> pure repository)
+    let backend = TuiBackend
+          { backendIssues = \queryValue -> withContext options (\_ _ _ database -> readTuiIssues database queryValue)
+          , backendDetail = \identifier -> withContext options (\_ _ _ database -> readTuiDetail database identifier)
+          , backendRevision = listRefTips repo "refs/gremlin/"
+          }
+    runTui (Text.pack (repositoryRoot repo)) (initialQuery searchText tags status archives) backend
   Issue issueCommand -> runIssue options issueCommand
   Tag tagCommand -> runTag options tagCommand
   Doc docCommand -> runDoc options docCommand

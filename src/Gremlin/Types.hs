@@ -58,6 +58,7 @@ data GremlinCommand
   | Sync !SyncCommand
   | Grep ![Text] !(Maybe Text) !TagFilter !ArchiveSelection !Int
   | Serve !ServeAction !Int !Bool
+  | Tui !Text !TagFilter !(Maybe Text) !ArchiveSelection
   | Issue !IssueCommand
   | Tag !TagCommand
   | Doc !DocCommand

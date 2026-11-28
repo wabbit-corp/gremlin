@@ -78,7 +78,7 @@ data VerifiedLiveState = VerifiedLiveState
   , verifiedContext :: !TrustContext
   }
 
-data IssueView = OpenIssues | CurrentIssues | ArchivedIssues
+data IssueView = OpenIssues | CurrentIssues | ArchivedIssues | StateIssues !Text !Bool
   deriving stock (Eq)
 
 data IssueFilters = IssueFilters
@@ -808,32 +808,58 @@ dashboard repos repo database leases markdown revisionRef repositoryId request =
       issueView = case queryText "view" request of
         Just "all" -> CurrentIssues
         Just "archived" -> ArchivedIssues
+        Just state | state `elem` workflowStates -> StateIssues state False
+        Just value | Just state <- Text.stripPrefix "archived-" value, state `elem` workflowStates -> StateIssues state True
         _ -> OpenIssues
       (filterSql, filterParameters) = issueFilterSql filters
       scope = "FROM issues WHERE removed_at IS NULL AND " <> issueViewSql issueView <> " AND " <> filterSql
-  issues <- query database
-    ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <>
-     ",updated_at DESC,id LIMIT " <> tshow issueLimit)
-    filterParameters
+      requestedPage = fromMaybe 1 (queryText "page" request >>= readPositivePage)
   statusRows <- query database ("SELECT status,COUNT(*) " <> scope <> " GROUP BY status") filterParameters
-  issueTags <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY tag" []
-  workspace <- loadWorkspace database leases markdown filters
   let statusCounts = [(status, fromIntegral count) | [SqlText status, SqlInteger count] <- statusRows]
       total = sum (map snd statusCounts)
-      title = viewName issueView <> filterQualifier filters
+      pageNumber = min requestedPage (max 1 ((total + issueLimit - 1) `div` issueLimit))
+  issues <- query database
+    ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <>
+     ",updated_at DESC,id LIMIT " <> tshow issueLimit <> " OFFSET " <> tshow ((pageNumber - 1) * issueLimit))
+    filterParameters
+  issueTags <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY tag" []
+  workspace <- loadWorkspace database leases markdown filters
+  let title = viewName issueView <> filterQualifier filters
       hidden = [("view", value) | Just value <- [viewParameter issueView]] <>
         [("tag", tag) | Just tag <- [filterTag filters]]
       content =
         "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
         "</p><h1>" <> escape title <> "</h1></div>" <>
         listFilter repositoryId "/" hidden (filterQuery filters) "Filter by title, text, tag or ID" <>
-        resultSummary issueView filters total (length issues) <>
-        statusSummary statusCounts <>
-        (if null issues then issueEmptyState issueView filters else issueGroups issueTags issues)
+        resultSummary issueView filters total (length issues) pageNumber <>
+        statusSummary issueView filters statusCounts <>
+        (if null issues then issueEmptyState issueView filters else issueGroups issueTags issues) <>
+        issuePagination issueView filters total pageNumber
   pure (html status200 (page revision repositoryId title repos repo workspace (NavIssues issueView) content))
 
 issueLimit :: Int
 issueLimit = 300
+
+workflowStates :: [Text]
+workflowStates = ["backlog", "ready", "in_progress", "blocked", "done", "cancelled"]
+
+readPositivePage :: Text -> Maybe Int
+readPositivePage value = case reads (Text.unpack value) of
+  [(number, "")] | number > (0 :: Integer) && number <= 1000000000 -> Just (fromInteger number)
+  _ -> Nothing
+
+issuePagination :: IssueView -> IssueFilters -> Int -> Int -> Text
+issuePagination view filters total current
+  | total <= issueLimit = ""
+  | otherwise = "<nav class='pagination result-summary' aria-label='Issue pages'>" <>
+      (if current > 1 then link (current - 1) "← Previous" else "") <>
+      " <span>Page " <> tshow current <> " of " <> tshow pages <> "</span> " <>
+      (if current < pages then link (current + 1) "Next →" else "") <> "</nav>"
+ where
+  pages = (total + issueLimit - 1) `div` issueLimit
+  base = issuesHref view filters
+  link number label = "<a href='" <> escape (base <> (if "?" `Text.isInfixOf` base then "&" else "?") <>
+    "page=" <> tshow number) <> "'>" <> label <> "</a>"
 
 statusOrderSql :: Text
 statusOrderSql = "CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'ready' THEN 2 " <>
@@ -844,6 +870,8 @@ issueViewSql issueView = case issueView of
   OpenIssues -> "archived_at IS NULL AND status NOT IN ('done','cancelled')"
   CurrentIssues -> "archived_at IS NULL"
   ArchivedIssues -> "archived_at IS NOT NULL"
+  StateIssues state archived -> "archived_at IS " <> (if archived then "NOT " else "") <>
+    "NULL AND status='" <> Text.replace "'" "''" state <> "'"
 
 -- One predicate over `issues`, shared by the listing, its status counts and
 -- the navigation counts, so every number on a filtered page agrees.
@@ -878,12 +906,14 @@ viewName issueView = case issueView of
   OpenIssues -> "Open work"
   CurrentIssues -> "All issues"
   ArchivedIssues -> "Archived issues"
+  StateIssues state archived -> (if archived then "Archived " else "") <> statusLabel state <> " issues"
 
 viewParameter :: IssueView -> Maybe Text
 viewParameter issueView = case issueView of
   OpenIssues -> Nothing
   CurrentIssues -> Just "all"
   ArchivedIssues -> Just "archived"
+  StateIssues state archived -> Just ((if archived then "archived-" else "") <> state)
 
 issuesHref :: IssueView -> IssueFilters -> Text
 issuesHref issueView IssueFilters {..} = "/" <> queryHref
@@ -910,8 +940,8 @@ listFilter repositoryId action hidden current label =
 hiddenField :: Text -> Text -> Text
 hiddenField name value = "<input type='hidden' name='" <> name <> "' value='" <> escape value <> "'>"
 
-resultSummary :: IssueView -> IssueFilters -> Int -> Int -> Text
-resultSummary issueView filters total shown
+resultSummary :: IssueView -> IssueFilters -> Int -> Int -> Int -> Text
+resultSummary issueView filters total shown pageNumber
   | not (filtered filters) && shown >= total = ""
   | otherwise = "<p class='result-summary'>" <> count <>
       (if filtered filters
@@ -919,18 +949,20 @@ resultSummary issueView filters total shown
         else "") <> "</p>"
  where
   count
-    | shown < total = "Showing the first " <> tshow shown <> " of " <> tshow total <> " issues"
+    | shown < total = "Showing " <> tshow ((pageNumber - 1) * issueLimit + 1) <> "–" <>
+        tshow ((pageNumber - 1) * issueLimit + shown) <> " of " <> tshow total <> " issues"
     | total == 1 = "1 matching issue"
     | otherwise = tshow total <> " matching issues"
 
-statusSummary :: [(Text, Int)] -> Text
-statusSummary counts
+statusSummary :: IssueView -> IssueFilters -> [(Text, Int)] -> Text
+statusSummary view filters counts
   | null present = ""
   | otherwise = "<nav class='status-summary' aria-label='Issues by status'>" <>
       foldMap item present <> "</nav>"
  where
   present = sortOn (statusRank . fst) (filter ((> 0) . snd) counts)
-  item (status, count) = "<a href='#status-" <> statusClass status <> "'><strong>" <> tshow count <>
+  archived = case view of ArchivedIssues -> True; StateIssues _ value -> value; _ -> False
+  item (status, count) = "<a href='" <> escape (issuesHref (StateIssues status archived) filters) <> "'><strong>" <> tshow count <>
     "</strong><span><i class='status-dot status-" <> statusClass status <> "'></i>" <>
     escape (statusLabel status) <> "</span></a>"
 
@@ -944,6 +976,8 @@ issueEmptyState issueView filters
       CurrentIssues -> emptyState False "No issues yet" "Create one with <code>gremlin issue add</code>."
       ArchivedIssues -> emptyState False "Nothing archived"
         "Issues archived with <code>gremlin issue archive</code> appear here."
+      StateIssues state _ -> emptyState False ("No " <> Text.toLower (statusLabel state) <> " issues")
+        "Choose Open work or All issues to see other states."
 
 issuePage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions ->
   Text -> Text -> Maybe (Status, FormFailure) -> IO Response
@@ -1106,6 +1140,7 @@ data Workspace = Workspace
   , workspaceOpenIssues :: !Int
   , workspaceTotalIssues :: !Int
   , workspaceArchivedIssues :: !Int
+  , workspaceBacklogIssues :: !Int
   }
 
 -- Navigation counts honor the dashboard's filters so they match its listing.
@@ -1122,12 +1157,13 @@ loadWorkspace database leases repositoryMarkdown filters = do
   counts <- query database
     ("SELECT SUM(CASE WHEN archived_at IS NULL AND status NOT IN ('done','cancelled') THEN 1 ELSE 0 END)," <>
      "SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END)," <>
-     "SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END) FROM issues WHERE removed_at IS NULL AND " <>
+     "SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END)," <>
+     "SUM(CASE WHEN archived_at IS NULL AND status='backlog' THEN 1 ELSE 0 END) FROM issues WHERE removed_at IS NULL AND " <>
      filterSql) filterParameters
-  let (openCount, totalCount, archivedCount) = case counts of
-        [[openValue, totalValue, archivedValue]] ->
-          (sqlCount openValue, sqlCount totalValue, sqlCount archivedValue)
-        _ -> (0, 0, 0)
+  let (openCount, totalCount, archivedCount, backlogCount) = case counts of
+        [[openValue, totalValue, archivedValue, backlogValue]] ->
+          (sqlCount openValue, sqlCount totalValue, sqlCount archivedValue, sqlCount backlogValue)
+        _ -> (0, 0, 0, 0)
   pure Workspace
     { workspaceDocuments = documents
     , workspaceRepositoryMarkdown = repositoryMarkdown
@@ -1138,6 +1174,7 @@ loadWorkspace database leases repositoryMarkdown filters = do
     , workspaceOpenIssues = openCount
     , workspaceTotalIssues = totalCount
     , workspaceArchivedIssues = archivedCount
+    , workspaceBacklogIssues = backlogCount
     }
  where
   sqlCount (SqlInteger value) = fromIntegral value
@@ -1245,6 +1282,7 @@ sidebar workspace location =
   "<aside class='sidebar' id='sidebar' aria-label='Repository navigation'>" <>
   "<nav class='primary-nav' aria-label='Views'>" <>
   navLink (NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (workspaceOpenIssues workspace) <>
+  navLink (NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (workspaceBacklogIssues workspace) <>
   navLink (NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (workspaceTotalIssues workspace) <>
   navLink (NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (workspaceArchivedIssues workspace) <>
   navLink NavDocuments "/docs" "Documents"

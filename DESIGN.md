@@ -1003,6 +1003,8 @@ gremlin grep [QUERY...] [--type TYPE] [--tag TAG]... [--tags EXPR]
 gremlin serve [--port PORT] [--no-open]
 gremlin serve --remove
 gremlin serve --stop
+gremlin tui [QUERY...] [--status STATUS] [--tag TAG]... [--tags EXPR]
+             [--include-archived | --archived-only]
 
 gremlin issue add [TITLE]
 gremlin issue batch PATH
@@ -1125,6 +1127,26 @@ with compare-and-swap behavior and never force-pushes trust or data refs. A
 fresh ordinary clone can run `gremlin sync pull` to discover and bootstrap an
 existing Gremlin repository without creating a new trust root.
 
+### 13.0 Terminal interface
+
+`gremlin tui` is a read-only Brick/Vty application in the existing executable.
+It has a live search editor, Boolean tag editor, workflow/archive selectors,
+issue list and scrollable Markdown/comments reader. It uses the web app's
+charcoal/gold/teal palette and a single-pane mode on narrow terminals. The
+default open filter includes backlog. A count makes the 500-result query bound
+explicit; queries are parameterized, and no secret tables are read.
+
+An asynchronous worker coalesces requests and ignores superseded replies.
+Each data read opens the ordinary validated repository context and releases
+its database connection and locks immediately; no lock survives a keystroke
+wait. A two-second local ref-tip check triggers refreshes while retaining
+selection and reader position. Startup reports repository/trust errors before
+entering the alternate screen. Terminal state is restored on exit. Headings,
+inline styles, code, quotes, lists, tables and links are rendered without HTML
+or a shell pager, using cell-aware wrapping and filtering control characters
+and bidi overrides from stored text. This is not a second canonical store or a
+remote synchronization client. Mutations remain in the CLI/web UI for now.
+
 ### 13.1 Local web interface
 
 `gremlin serve` registers the current repository with one background HTTP daemon
@@ -1199,6 +1221,12 @@ tip snapshot incrementally where safe. Consequently, ordinary page reads scale
 with the small ref/frontier set rather than total event history, while daemon
 startup, recovery, suspicious history changes, and explicit verification retain
 the complete replay path.
+
+Issue pages are bounded to 300 results with Previous/Next pagination rather
+than silently hiding later workflow groups. A direct Backlog navigation item
+and status-summary links select a workflow-specific view while preserving
+search/tag filters; archived status links stay within the archive. Backlog is
+also part of the default Open work scope.
 
 The UI provides:
 

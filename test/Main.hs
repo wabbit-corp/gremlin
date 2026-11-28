@@ -24,6 +24,8 @@ import Gremlin.Projection
 import Gremlin.Repository
 import Gremlin.TagExpression (matchesTagExpression, parseTagExpression)
 import Gremlin.Trust
+import Gremlin.TUI
+import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
 import Gremlin.Web (renderMarkdown)
 import Gremlin.Watch
@@ -45,6 +47,7 @@ main = do
     [ ("authenticated encryption", testAead)
     , ("CLI Boolean tag filters", testCliTagFilters)
     , ("CLI conveniences and focused diagnostics", testCliConveniences)
+    , ("terminal issue queries and safe Markdown", testTui)
     , ("ready limits, open filters, and virtual document references", testQueryConveniences)
     , ("RFC 5869 HKDF", testHkdf)
     , ("RFC 8785 JSON and duplicate-key rejection", testCanonicalJson)
@@ -330,6 +333,57 @@ jsonRows :: Value -> IO [Value]
 jsonRows value = case Aeson.fromJSON value of
   Aeson.Success rows -> pure rows
   Aeson.Error detail -> ioError (userError detail)
+
+testTui :: IO ()
+testTui = withScratch "tui" $ \directory -> do
+  parsed <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
+    ["tui", "parser", "--status", "backlog", "--tags", "bug OR ui", "--include-archived"]
+  case parsed of
+    Success (GremlinRequest _ (Tui "parser" (TagFilter [] (Just _)) (Just "backlog") IncludeArchived)) [] -> pure ()
+    other -> ioError (userError ("unexpected tui parse: " <> show other))
+  let base = initialQuery "" (TagFilter [] Nothing) Nothing ExcludeArchived
+      plain = Text.intercalate "\n" . map (Text.concat . map (\(Terminal.Span _ text) -> text)) . Terminal.terminalLines 48 . Terminal.parseMarkdown
+  assertEqual "terminal defaults include backlog" (Just "open") (tuiStatus base)
+  assertEqual "archive starts without an incompatible open filter" Nothing
+    (tuiStatus (initialQuery "" (TagFilter [] Nothing) Nothing OnlyArchived))
+  assert "terminal removes ANSI escape controls"
+    (not (Text.any (`elem` ['\ESC', '\BEL', '\x009b', '\x202e']) (Terminal.safeText "\ESC]52;copied\BEL\x009b\x202e")))
+  assert "terminal preserves authored newlines" ("First line\nSecond line" `Text.isInfixOf` plain "First line\nSecond line")
+  assert "terminal renders code literally" ("**literal**" `Text.isInfixOf` plain "```hs\n**literal**\n```")
+  assert "terminal renders links and relative paths" ("src/Main.hs:12" `Text.isInfixOf` plain "[Main](src/Main.hs:12)")
+  assert "terminal preserves underscores in identifiers and file paths"
+    ("src/chunk_mesh_test.hs" `Text.isInfixOf` plain "See src/chunk_mesh_test.hs for the repair.")
+  assert "terminal renders task lists" ("☑" `Text.isInfixOf` plain "- [x] Done")
+  let table = "| Name | Description |\n| --- | --- |\n| `a | b` | escaped \\| pipe |"
+      tableLines = Terminal.terminalLines 48 (Terminal.parseMarkdown table)
+  assert "terminal tables retain escaped and code pipes" ("a | b" `Text.isInfixOf` plain table && "escaped | pipe" `Text.isInfixOf` plain table)
+  assert "terminal table cell layout stays bounded" (all (\line -> sum [Text.length text | Terminal.Span _ text <- line] <= 50) tableLines)
+  long <- timeout 2000000 (evaluate (sum (map length (Terminal.terminalLines 40 (Terminal.parseMarkdown (Text.replicate 100000 "x"))))))
+  assert "long unbroken terminal text renders in bounded time" (long /= Nothing)
+  withDatabase (directory </> "queries.sqlite3") Nothing $ \database -> do
+    initializeSchema database
+    forM_ [("backlog", "Bug in parser", "parser path src/Main.hs", "backlog", SqlNull, SqlNull),
+           ("ready", "Ready task", "body", "ready", SqlNull, SqlNull),
+           ("closed", "Closed bug", "body", "done", SqlNull, SqlNull),
+           ("archived", "Archived bug", "body", "done", SqlText "2026-01-01", SqlNull),
+           ("removed", "Removed bug", "body", "done", SqlNull, SqlText "2026-01-01")] $
+      \(identifier, title, body, status, archived, removed) -> execute database
+        "INSERT INTO issues(id,title,body,status,revision,created_at,updated_at,archived_at,removed_at) VALUES(?,?,?,?,'revision','2026-01-01','2026-01-01',?,?)"
+        [SqlText identifier, SqlText title, SqlText body, SqlText status, archived, removed]
+    execute database "INSERT INTO issue_tags(issue_id,tag) VALUES('backlog','bug'),('ready','task')" []
+    execute database "INSERT INTO issue_comments(id,issue_id,body,actor,created_at) VALUES('comment','backlog','A user comment','user','2026-01-02')" []
+    open <- readTuiIssues database base
+    assertEqual "TUI open includes ready and backlog, not closed" (Set.fromList ["ready", "backlog"]) (Set.fromList (map tuiId (tuiIssues open)))
+    filteredResult <- readTuiIssues database base {tuiSearch = "pars src/Main", tuiTags = "bug OR task"}
+    assertEqual "TUI matches partial words and Boolean tags" ["backlog"] (map tuiId (tuiIssues filteredResult))
+    quoted <- readTuiIssues database base {tuiSearch = "' OR 1=1 --"}
+    assertEqual "TUI search operands are bound literals" [] (tuiIssues quoted)
+    archived <- readTuiIssues database base {tuiStatus = Nothing, tuiArchives = OnlyArchived}
+    assertEqual "TUI archived scope excludes tombstones" ["archived"] (map tuiId (tuiIssues archived))
+    details <- readTuiDetail database "backlog"
+    assert "TUI reader includes comments" (maybe False (any (== Terminal.Prose "A user comment") . detailBlocks) details)
+    assertEqual "TUI reader hides tombstones" Nothing =<< readTuiDetail database "removed"
+    assertThrows "invalid TUI tag expressions are actionable" (readTuiIssues database base {tuiTags = "bug AND"})
 
 testAead :: IO ()
 testAead = do

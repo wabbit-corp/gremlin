@@ -132,6 +132,11 @@ check.
 
 ## Search and documents
 
+For an interactive human terminal, `gremlin tui` browses issues with live
+search, Boolean tag/state filters and rendered Markdown/comments. It is
+read-only and requires a TTY. Use `/` to search, `?` for keys and `q` to quit.
+Keep using JSON CLI queries for agent automation rather than driving the TUI.
+
 - Use `gremlin issue grep [QUERY...]` for issues only. Repeat `--tag TAG` to
   require every supplied tag, or use `--tags 'bug AND (urgent OR review)'` for
   a Boolean expression. `AND` binds more tightly than `OR`; parentheses and

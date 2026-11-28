@@ -46,6 +46,10 @@ gremlinCommand = mustCommand "gremlin" "Encrypted repository-local issue trackin
                 ])
           <*> nonNegativeInt "port" "Loopback port for a newly started daemon; zero chooses an available port." 0
           <*> switch "no-open" "Do not open the system browser.")
+    , leaf "tui" "Browse and search issues in an interactive, read-only terminal UI."
+        (Tui . Text.unwords <$> arguments "query" (Just "Optional initial search words.") Normal
+          <*> tagFilter <*> optionalStatus "Initial workflow filter; defaults to open (including backlog)."
+          <*> archiveSelection)
     , issueCommand
     , tagCommand
     , docCommand
