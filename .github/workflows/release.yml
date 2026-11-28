@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Static Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libsqlcipher-dev \
+            libsodium-dev \
+            libssl-dev \
+            libgmp-dev \
+            pkg-config \
+            openssh-client
+
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install sqlcipher libsodium gmp pkg-config
+
+      - name: Setup Haskell
+        id: setup-haskell
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.14.1'
+          cabal-version: '3.16'
+
+      - name: Cache Cabal store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.setup-haskell.outputs.cabal-store }}
+          key: release-cabal-${{ runner.os }}-${{ runner.arch }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-${{ hashFiles('cabal.project', '**/*.cabal') }}
+          restore-keys: |
+            release-cabal-${{ runner.os }}-${{ runner.arch }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-
+
+      - name: Update Cabal index
+        run: cabal update
+
+      - name: Run test suites
+        run: cabal test all --test-show-details=direct
+
+      - name: Build static release binary
+        run: ./scripts/build-static.sh dist/gremlin
+
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          PKG_DIR="release/gremlin-${VERSION}-${TARGET}"
+          mkdir -p "$PKG_DIR/skills/gremlin"
+          cp dist/gremlin "$PKG_DIR/gremlin"
+          cp LICENSE README.md "$PKG_DIR/"
+          cp skills/gremlin/SKILL.md "$PKG_DIR/skills/gremlin/"
+
+          ARCHIVE="release/gremlin-${VERSION}-${TARGET}.tar.gz"
+          tar -czf "$ARCHIVE" -C release "gremlin-${VERSION}-${TARGET}"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd release && sha256sum "gremlin-${VERSION}-${TARGET}.tar.gz" > "gremlin-${VERSION}-${TARGET}.tar.gz.sha256")
+          else
+            (cd release && shasum -a 256 "gremlin-${VERSION}-${TARGET}.tar.gz" > "gremlin-${VERSION}-${TARGET}.tar.gz.sha256")
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gremlin-${{ matrix.target }}
+          path: |
+            release/*.tar.gz
+            release/*.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          rm -f artifacts/*.sha256
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            artifacts/*.tar.gz \
+            artifacts/SHA256SUMS.txt \
+            --title "Gremlin ${GITHUB_REF_NAME}" \
+            --generate-notes

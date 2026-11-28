@@ -1,6 +1,6 @@
 packages:
   .
-  ../../kappa-haskell/libraries/wabbit-cli
+  vendor/wabbit-cli
 
 tests: True
 documentation: False

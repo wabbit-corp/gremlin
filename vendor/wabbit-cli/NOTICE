@@ -1,0 +1,8 @@
+wabbit-cli is an idiomatic Haskell port of wabbit-cli.
+
+Upstream project: one.wabbit:wabbit-cli
+Upstream revision: 88988937065e8576c6e7d01749ac41790641f0aa
+Copyright (c) 2026 Wabbit Consulting Corporation.
+
+The library and its adapted conformance suite are licensed under the MIT
+License; see LICENSE.
