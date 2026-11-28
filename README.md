@@ -67,9 +67,9 @@ How Gremlin compares with similar local-first, Git-native issue trackers and age
 
 | Capability | **Gremlin** | **Beads (`bd`)** | **Grite** | **clu** | **git-bug** | **Radicle** | **Fossil** |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Canonical storage** | Git refs (`refs/gremlin/*`) | Tracked JSONL / Dolt + SQLite | Git refs (event log) | Local SQLite (`.clu/`) | Git refs (immutable DAG) | Git refs (`refs/cobs`) | Single SQLite repo DB |
-| **Keeps Git worktree clean** | Yes (`.git/info/exclude`) | Partial (tracks `.beads/` in tree) | Yes (refs + local cache) | Partial (local-only `.clu/`) | Yes | Yes | N/A (replaces Git) |
-| **Local query index** | SQLCipher (rebuildable FTS5) | SQLite / Dolt | Disposable projection | SQLite | Bleve / local cache | Local COB cache | SQLite |
+| **Canonical storage** | Git refs (`refs/gremlin/*`) | Dolt SQL DB (`refs/dolt/*`) | Git refs (event log) | Local SQLite (`.clu/`) | Git refs (immutable DAG) | Git refs (`refs/cobs`) | Single SQLite repo DB |
+| **Keeps Git worktree clean** | Yes (`.git/info/exclude`) | Yes (ignored `.beads/` + `refs/dolt/*`) | Yes (refs + local cache) | Partial (local-only `.clu/`) | Yes | Yes | N/A (replaces Git) |
+| **Local query index** | SQLCipher (rebuildable FTS5) | Dolt (embedded / server) | Disposable projection | SQLite | Bleve / local cache | Local COB cache | SQLite |
 | **Payload encryption (at rest & remote)** | **Yes** (XChaCha20-Poly1305 + key envelopes) | No (repo/FS ACLs) | No (plaintext refs) | No (local only) | No (needs `git-remote-gcrypt`) | Public default; private add-ons | No (repo ACLs) |
 | **Signing, trust & key rotation** | **Yes** (mandatory Ed25519, rotation, anchors) | No | Actor attribution | No | Optional GPG/SSH | **Yes** (Ed25519 DIDs & delegates) | Optional PGP |
 | **Dependency graph & ready queue** | **Yes** (`ready`, impact sort, `health` / `why`) | **Yes** (`bd ready`, rich link types) | **Yes** | **Yes** (`clu ready`, auto-unblock) | No (labels only) | No (labels only) | No (custom fields) |
@@ -80,7 +80,7 @@ How Gremlin compares with similar local-first, Git-native issue trackers and age
 | **Agent-friendly CLI & schema** | `--json`, `json-lines`, `schema` | `--json` + harness setup | `--json` | `--json` | `--format json` | CLI + JSON | CLI / SQL / HTTP |
 | **Terminal UI (TUI)** | Read-only Brick TUI (`gremlin tui`) | Community / external | No | No | **Interactive** view + edit | Community TUI | No |
 | **Web UI** | Live multi-repo view + comment/reject | External / optional | No | No | **Full** GraphQL UI + code | **Full** Explorer / Garden | **Full** built-in web UI |
-| **Sync & external bridges** | Explicit `gremlin sync` via Git remotes | Git / **Dolt 3-way SQL** sync | Git refs sync | Local-only (no sync) | Git refs + **GH / GL / Jira bridges** | **P2P gossip** node (`rad sync`) | `fossil sync` (HTTP/SSH) |
+| **Sync & external bridges** | Explicit `gremlin sync` via Git remotes | **Dolt 3-way SQL** sync (`refs/dolt/*`) | Git refs sync | Local-only (no sync) | Git refs + **GH / GL / Jira bridges** | **P2P gossip** node (`rad sync`) | `fossil sync` (HTTP/SSH) |
 | **Language & license** | Haskell · AGPL-3.0 | Go · MIT | Rust · MIT/Apache | Rust · MIT | Go · GPL-3.0 | Rust · MIT/Apache | C · BSD-2 |
 
 </details>
