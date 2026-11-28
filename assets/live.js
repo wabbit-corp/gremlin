@@ -29,11 +29,84 @@
     switcher.open = false;
     if (focusSummary) switcher.querySelector('summary').focus();
   }
+  function setNavOpen(open) {
+    document.body.classList.toggle('nav-open', open);
+    const btn = document.querySelector('.nav-toggle-btn');
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const toggle = document.getElementById('nav-toggle');
+    if (toggle) toggle.checked = open;
+  }
+  function setKbdModal(open) {
+    const modal = document.getElementById('kbd-modal');
+    if (!modal) return;
+    modal.hidden = !open;
+    if (open) modal.querySelector('.kbd-close')?.focus();
+  }
+  let kbdIndex = -1;
+  function moveCardFocus(delta) {
+    const cards = [...document.querySelectorAll('#main .issue-card')];
+    if (!cards.length) return;
+    for (const c of cards) c.classList.remove('kbd-focus');
+    kbdIndex = kbdIndex < 0 ? (delta > 0 ? 0 : cards.length - 1)
+      : (kbdIndex + delta + cards.length) % cards.length;
+    const card = cards[kbdIndex];
+    card.classList.add('kbd-focus');
+    card.scrollIntoView({block: 'nearest'});
+  }
+  const isTypingTarget = target =>
+    target && (target.matches('input, textarea, select') || target.isContentEditable);
+
   document.addEventListener('click', event => {
+    if (event.target.closest('.nav-toggle-btn')) {
+      setNavOpen(!document.body.classList.contains('nav-open'));
+      return;
+    }
+    if (event.target.closest('.kbd-help-btn')) {
+      const modal = document.getElementById('kbd-modal');
+      setKbdModal(modal ? modal.hidden : false);
+      return;
+    }
+    if (event.target.closest('.kbd-close') || event.target.id === 'kbd-modal') {
+      setKbdModal(false);
+      return;
+    }
     if (!event.target.closest('.repo-switcher')) closeSwitcher(false);
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeSwitcher(true);
+    if (event.key === 'Escape') {
+      const modal = document.getElementById('kbd-modal');
+      if (modal && !modal.hidden) { setKbdModal(false); return; }
+      if (document.body.classList.contains('nav-open')) { setNavOpen(false); return; }
+      closeSwitcher(true);
+      if (document.activeElement?.matches('#list-filter-q')) document.activeElement.blur();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey || isTypingTarget(event.target)) return;
+    if (event.key === '?') {
+      event.preventDefault();
+      const modal = document.getElementById('kbd-modal');
+      setKbdModal(modal ? modal.hidden : false);
+    } else if (event.key === '/') {
+      const search = document.getElementById('list-filter-q');
+      if (search) { event.preventDefault(); search.focus(); search.select(); }
+    } else if (event.key === 'j') {
+      if (document.querySelector('#main .issue-card')) { event.preventDefault(); moveCardFocus(1); }
+    } else if (event.key === 'k') {
+      if (document.querySelector('#main .issue-card')) { event.preventDefault(); moveCardFocus(-1); }
+    } else if (event.key === 'Enter') {
+      const focusedCard = document.querySelector('#main .issue-card.kbd-focus h3 a');
+      if (focusedCard) { event.preventDefault(); focusedCard.click(); }
+    } else if (event.key === 'c') {
+      const comment = document.getElementById('comment-body');
+      if (comment) { event.preventDefault(); comment.focus(); }
+    } else if (event.key === 'n') {
+      const newBtn = document.querySelector('.new-issue-btn');
+      if (newBtn) { event.preventDefault(); newBtn.click(); }
+      else {
+        const repo = metadata.dataset.repository;
+        location.href = repo ? '/new?repo=' + encodeURIComponent(repo) : '/new';
+      }
+    }
   });
 
   // Selection cookies are shared by tabs. Pin each page, link and form to
@@ -45,7 +118,8 @@
       if (href.startsWith('#')) continue;
       const url = new URL(href, base);
       if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/file' ||
-          url.pathname === '/docs' || /^\/(issue|doc)\//.test(url.pathname))) {
+          url.pathname === '/docs' || url.pathname === '/decisions' || url.pathname === '/health' ||
+          url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc)\//.test(url.pathname))) {
         url.searchParams.set('repo', repository);
         link.setAttribute('href', url.pathname + url.search + url.hash);
       }
@@ -88,6 +162,7 @@
     }
     const keepAttribute = name =>
       (current.matches('details') && name === 'open') ||
+      (current.matches('#kbd-modal') && name === 'hidden') ||
       (current.matches('textarea') && name === 'style') ||
       (current.matches('input[type=hidden][name=action_id]') && name === 'value');
     const value = editable(current) ? current.value : undefined;

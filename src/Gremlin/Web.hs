@@ -9,6 +9,7 @@ module Gremlin.Web
   , renderMarkdown
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (MVar, forkIO, modifyMVar, modifyMVar_, newMVar, readMVar,
   threadDelay)
 import Control.Exception (IOException, bracket_, finally, throwIO, try)
@@ -22,26 +23,34 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.List (find, groupBy, sortOn)
+import Data.List (find, groupBy, nub, sort, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Ord (Down (..))
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import qualified Data.Text.IO as TextIO
 import qualified Data.Text.Lazy as LazyText
 import qualified Data.Text.Lazy.Builder as Builder
 import Data.Time (UTCTime, defaultTimeLocale, diffUTCTime, formatTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
+import Gremlin.Config (ConfigEntry (..), RepoConfig (..), loadConfigEntries, loadRepoConfig)
 import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event (decodeJsonStrict, rejectUnknownFields)
+import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), HealthReport (..),
+  HealthSummary (..), WaitingOnUser (..), WhyDependency (..), WhyReport (..), analyzeHealth,
+  computeUnblocksCounts, explainWhy, loadHealthGraphWithLeases, severityText)
 import Gremlin.Identity (Identity (..), encodeBase64Url, gremlinHomeDirectory, loadIdentity)
 import Gremlin.Lease (Lease (..), LeaseCache, activeLeasesCached, claimState, newLeaseCache)
-import Gremlin.Projection (ensureProjection)
-import Gremlin.Repository (Repository (..), discoverRepository, listRefTips)
-import Gremlin.Trust (TrustContext, TrustState (..), deriveDatabaseKey, loadTrust,
-  trustContextState, trustStateVisibility)
-import Gremlin.Types (VisibilityMode (..))
+import Gremlin.Projection (ensureProjection, newEntityId)
+import Gremlin.Repository (Repository (..), discoverRepository, gitText, listRefTips)
+import Gremlin.TagExpression (TagExpression, matchesTagExpression, parseTagExpression)
+import Gremlin.Trust (RepositoryProtocol (..), TrustContext, TrustMember (..), TrustState (..),
+  deriveDatabaseKey, loadTrust, trustContextState, trustStateVisibility)
+import Gremlin.Types (HealthSeverity (..), Role (..), VisibilityMode (..))
 import Gremlin.Watch
 import Gremlin.WebAssets (gremlinIcon, liveJavascript, pagellaBold, pagellaItalic, pagellaRegular,
   themeJavascript)
@@ -81,12 +90,22 @@ data VerifiedLiveState = VerifiedLiveState
 data IssueView = OpenIssues | CurrentIssues | ArchivedIssues | StateIssues !Text !Bool
   deriving stock (Eq)
 
+data IssueSortMode = SortByUpdated | SortByImpact
+  deriving stock (Eq)
+
 data IssueFilters = IssueFilters
   { filterTag :: !(Maybe Text)
   , filterQuery :: !(Maybe Text)
+  , filterSort :: !IssueSortMode
   }
 
-data NavLocation = NavIssues !IssueView | NavDocuments | NavRecord
+data NavLocation
+  = NavIssues !IssueView
+  | NavDecisions
+  | NavHealth
+  | NavDocuments
+  | NavRepo
+  | NavRecord
   deriving stock (Eq)
 
 -- A rejected browser response. The issue page is rendered again with the
@@ -95,6 +114,9 @@ data FormFailure = FormFailure
   { failureAction :: !Text
   , failureActionId :: !Text
   , failureBody :: !Text
+  , failureTitle :: !(Maybe Text)
+  , failureStatus :: !(Maybe Text)
+  , failureTags :: !(Maybe Text)
   , failureMessage :: !Text
   }
 
@@ -527,35 +549,60 @@ selectionCookie identifier = "gremlin_repo=" <> Text.encodeUtf8 identifier <>
 repositoryApplication :: WatchedRepo -> [WatchedRepo] -> Text -> IORef Revisions ->
   WebMutation -> Application
 repositoryApplication selected repos csrfToken revisionRef mutate request respond
+  | requestMethod request == methodPost && rawPathInfo request == "/issues" = do
+      if not (validOrigin request)
+        then respond (plain status403 "Invalid form origin.")
+        else do
+          result <- createIssueWebMutation selected csrfToken mutate request
+          case result of
+            Left failure -> withLiveState selected (\_ refs database leases markdown ->
+              newIssuePage repos csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
+            Right identifier -> respond $ responseLBS status303
+              [(hLocation, Text.encodeUtf8 ("/issue/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
   | requestMethod request == methodPost && "/issue/" `BS.isPrefixOf` rawPathInfo request = do
       if not (validOrigin request)
         then respond (plain status403 "Invalid form origin.")
         else do
           result <- issueWebMutation selected csrfToken mutate request
           case result of
-            Left failure -> withLiveState selected (\database leases markdown ->
-              issuePage repos csrfToken repo database leases markdown revisionRef selectedId
+            Left failure -> withLiveState selected (\_ refs database leases markdown ->
+              issuePage repos csrfToken repo database leases refs markdown revisionRef selectedId
                 (decodeRoutePath 7 request) (Just failure)) >>= respond
-            Right identifier -> respond $ responseLBS status303
-              [(hLocation, Text.encodeUtf8 ("/issue/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
+            Right (identifier, returnTo) ->
+              let dest = case returnTo of
+                    Just "/decisions" -> "/decisions?repo=" <> urlComponent selectedId
+                    _ -> "/issue/" <> identifier <> "?repo=" <> urlComponent selectedId
+              in respond $ responseLBS status303 [(hLocation, Text.encodeUtf8 dest)] ""
   | requestMethod request /= methodGet = respond (plain status405 "Method not allowed.")
+  | rawPathInfo request == "/new" =
+      withLiveState selected (\_ refs database leases markdown ->
+        newIssuePage repos csrfToken repo database leases refs markdown revisionRef selectedId Nothing) >>= respond
+  | rawPathInfo request == "/decisions" =
+      withLiveState selected (\_ refs database leases markdown ->
+        decisionsPage repos csrfToken repo database leases refs markdown revisionRef selectedId) >>= respond
+  | rawPathInfo request == "/health" =
+      withLiveState selected (\_ refs database leases markdown ->
+        healthPage repos repo database leases refs markdown revisionRef selectedId) >>= respond
+  | rawPathInfo request == "/repo" =
+      withLiveState selected (\context refs database leases markdown ->
+        repoPage repos repo context refs database leases markdown revisionRef selectedId) >>= respond
   | rawPathInfo request == "/docs" =
-      withLiveState selected (\database leases markdown ->
-        documentsPage repos repo database leases markdown revisionRef selectedId request) >>= respond
+      withLiveState selected (\_ refs database leases markdown ->
+        documentsPage repos repo database leases refs markdown revisionRef selectedId request) >>= respond
   | rawPathInfo request == "/file" =
-      withLiveState selected (\database leases markdown ->
-        repositoryDocumentPage repos repo database leases markdown revisionRef selectedId (queryText "path" request)) >>= respond
-  | rawPathInfo request == "/" = withLiveState selected (\database leases markdown ->
-      dashboard repos repo database leases markdown revisionRef selectedId request) >>= respond
+      withLiveState selected (\_ refs database leases markdown ->
+        repositoryDocumentPage repos repo database leases refs markdown revisionRef selectedId (queryText "path" request)) >>= respond
+  | rawPathInfo request == "/" = withLiveState selected (\_ refs database leases markdown ->
+      dashboard repos repo database leases refs markdown revisionRef selectedId request) >>= respond
   | "/issue/" `BS.isPrefixOf` rawPathInfo request =
-      withLiveState selected (\database leases markdown ->
-        issuePage repos csrfToken repo database leases markdown revisionRef selectedId
+      withLiveState selected (\_ refs database leases markdown ->
+        issuePage repos csrfToken repo database leases refs markdown revisionRef selectedId
           (decodeRoutePath 7 request) Nothing) >>= respond
   | "/doc/" `BS.isPrefixOf` rawPathInfo request =
-      withLiveState selected (\database leases markdown ->
-        documentPage repos repo database leases markdown revisionRef selectedId (decodeRoutePath 5 request)) >>= respond
-  | otherwise = withLiveState selected (\database leases markdown ->
-      notFoundPage repos repo database leases markdown revisionRef selectedId) >>= respond
+      withLiveState selected (\_ refs database leases markdown ->
+        documentPage repos repo database leases refs markdown revisionRef selectedId (decodeRoutePath 5 request)) >>= respond
+  | otherwise = withLiveState selected (\_ refs database leases markdown ->
+      notFoundPage repos repo database leases refs markdown revisionRef selectedId) >>= respond
  where
   repo = watchedRepository selected
   selectedId = watchedId selected
@@ -566,72 +613,337 @@ validOrigin request = case (lookup hOrigin (requestHeaders request), requestHead
   (Just origin, Just host) -> origin == "http://" <> host
   _ -> False
 
-issueWebMutation :: WatchedRepo -> Text -> WebMutation -> Request ->
+formField :: BS.ByteString -> Query -> Maybe Text
+formField name values = do
+  bytes <- joinMaybe (lookup name values)
+  either (const Nothing) Just (Text.decodeUtf8' bytes)
+ where
+  joinMaybe (Just (Just value)) = Just value
+  joinMaybe _ = Nothing
+
+parseWebTags :: Text -> [Text]
+parseWebTags raw =
+  nub (filter (not . Text.null) (map (Text.toLower . Text.strip) (Text.split (\c -> c == ',' || isSpace c) raw)))
+
+createIssueWebMutation :: WatchedRepo -> Text -> WebMutation -> Request ->
   IO (Either (Status, FormFailure) Text)
+createIssueWebMutation selected csrfToken mutate request = do
+  body <- strictRequestBody request
+  let fields = parseQuery (LBS.toStrict body)
+      issueTitle = Text.strip (fromMaybe "" (formField "title" fields))
+      issueBody = Text.strip (fromMaybe "" (formField "body" fields))
+      rawStatus = Text.strip (fromMaybe "ready" (formField "status" fields))
+      rawTags = Text.strip (fromMaybe "" (formField "tags" fields))
+      suppliedCsrf = formField "csrf" fields
+      failure status message = pure (Left (status, FormFailure
+        { failureAction = "create"
+        , failureActionId = ""
+        , failureBody = issueBody
+        , failureTitle = Just issueTitle
+        , failureStatus = Just rawStatus
+        , failureTags = Just rawTags
+        , failureMessage = message
+        }))
+  if LBS.length body > 65536
+    then failure status413 "Issue submissions are limited to 64 KiB."
+    else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
+      then failure status403 "This form was out of date. Your text is kept below; submit it again."
+      else if Text.null issueTitle
+        then failure status422 "Enter a title for the issue."
+        else if rawStatus `notElem` ["backlog", "ready", "in_progress", "blocked"]
+          then failure status422 "Initial status must be backlog, ready, in_progress, or blocked."
+          else do
+            identifier <- newEntityId
+            now <- timestamp
+            state <- webRepositoryState (watchedRepository selected)
+            let tags = parseWebTags rawTags
+                payloadFields =
+                  [ "operation" .= ("issue.add" :: Text)
+                  , "id" .= identifier
+                  , "title" .= issueTitle
+                  , "body" .= issueBody
+                  , "tags" .= tags
+                  , "anchors" .= webIssueAnchors issueBody
+                  , "created_at" .= now
+                  , "repository_state" .= state
+                  ] <> if rawStatus == "backlog"
+                         then []
+                         else ["schema" .= (2 :: Int), "status" .= rawStatus]
+            applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) (object payloadFields))
+            case applied of
+              Right () -> pure (Right identifier)
+              Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
+                then ioeGetErrorString problem else show problem))
+
+issueWebMutation :: WatchedRepo -> Text -> WebMutation -> Request ->
+  IO (Either (Status, FormFailure) (Text, Maybe Text))
 issueWebMutation selected csrfToken mutate request = do
   body <- strictRequestBody request
   let fields = parseQuery (LBS.toStrict body)
       identifier = Text.decodeUtf8 (BS.drop 7 (rawPathInfo request))
-      commentBody = Text.strip (fromMaybe "" (field "body" fields))
-      action = field "action" fields
-      actionId = Text.strip (fromMaybe "" (field "action_id" fields))
-      suppliedCsrf = field "csrf" fields
+      commentBody = Text.strip (fromMaybe "" (formField "body" fields))
+      action = formField "action" fields
+      actionId = Text.strip (fromMaybe "" (formField "action_id" fields))
+      suppliedCsrf = formField "csrf" fields
+      returnTo = mfilter (`elem` ["/decisions"]) (Text.strip <$> formField "return_to" fields)
       failure status message = pure (Left (status, FormFailure
-        { failureAction = if action == Just "reject" then "reject" else "comment"
+        { failureAction = fromMaybe "comment" action
         , failureActionId = actionId
         , failureBody = commentBody
+        , failureTitle = formField "title" fields
+        , failureStatus = formField "status" fields
+        , failureTags = formField "tags" fields
         , failureMessage = message
         }))
       outdated = "This page was out of date. Your text is kept below; submit it again."
+      runPayload payload = do
+        applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+        case applied of
+          Right () -> pure (Right (identifier, returnTo))
+          Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
+            then ioeGetErrorString problem else show problem))
   if LBS.length body > 65536
     then failure status413 "Responses are limited to 64 KiB."
     else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
-        then failure status403 outdated
-        else if Text.null commentBody
-        then failure status422 "Write a response before submitting."
-        else if not (validActionId actionId)
-        then failure status400 outdated
-        else do
-          issueState <- withLiveState selected $ \database _ _ -> do
-            rows <- query database
-              "SELECT revision,archived_at,removed_at FROM issues WHERE id=?" [SqlText identifier]
-            pure $ case rows of
-              [[SqlText revision, archivedAt, removedAt]] -> Just (revision, archivedAt, removedAt)
-              _ -> Nothing
-          case issueState of
-            Nothing -> failure status404 "This issue no longer exists."
-            Just (_, archivedAt, removedAt)
-              | archivedAt /= SqlNull || removedAt /= SqlNull ->
+      then failure status403 outdated
+      else do
+        issueState <- withLiveState selected $ \_ _ database leases _ -> do
+          rows <- query database
+            "SELECT revision,status,archived_at,removed_at FROM issues WHERE id=?" [SqlText identifier]
+          anchorRows <- query database
+            "SELECT path,snippet FROM issue_anchors WHERE issue_id=? AND predicate='absent'" [SqlText identifier]
+          let claimed = any ((== identifier) . leaseIssue) leases
+          pure $ case rows of
+            [[SqlText revision, SqlText currentStatus, archivedAt, removedAt]] ->
+              Just (revision, currentStatus, archivedAt, removedAt, claimed, anchorRows)
+            _ -> Nothing
+        case issueState of
+          Nothing -> failure status404 "This issue no longer exists."
+          Just (_, _, _, removedAt, _, _)
+            | removedAt /= SqlNull ->
+                failure status409 "Removed issues cannot be changed in the browser."
+          Just (baseRevision, currentStatus, archivedAt, _, claimed, anchorRows) -> do
+            let isArchived = archivedAt /= SqlNull
+            now <- timestamp
+            case action of
+              Just "unarchive" ->
+                if not isArchived
+                  then pure (Right (identifier, returnTo))
+                  else runPayload (object
+                    [ "operation" .= ("issue.unarchive" :: Text)
+                    , "id" .= identifier
+                    , "base_revision" .= baseRevision
+                    , "updated_at" .= now
+                    ])
+              _ | isArchived ->
                   failure status409 "Archived or removed issues cannot be changed in the browser."
-            Just (baseRevision, _, _) -> do
-              now <- timestamp
-              let event = case action of
-                    Just "comment" -> Right (object
+              Just "comment" ->
+                if Text.null commentBody
+                  then failure status422 "Write a response before submitting."
+                  else if not (validActionId actionId)
+                    then failure status400 outdated
+                    else runPayload (object
                       [ "operation" .= ("issue.comment" :: Text), "id" .= identifier
                       , "comment_id" .= actionId, "body" .= commentBody
                       , "origin" .= ("user" :: Text), "created_at" .= now
                       ])
-                    Just "reject" -> Right (object
+              Just "reject" ->
+                if Text.null commentBody
+                  then failure status422 "Write a response before submitting."
+                  else if not (validActionId actionId)
+                    then failure status400 outdated
+                    else runPayload (object
                       [ "operation" .= ("issue.reject" :: Text), "id" .= identifier
                       , "comment_id" .= actionId, "body" .= commentBody
                       , "origin" .= ("user" :: Text), "base_revision" .= baseRevision
                       , "updated_at" .= now
                       ])
-                    _ -> Left "This form was not recognized. Your text is kept below."
-              case event of
-                Left message -> failure status400 message
-                Right payload -> do
-                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
-                  case applied of
-                    Right () -> pure (Right identifier)
-                    Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
-                      then ioeGetErrorString problem else show problem))
+              Just "answer" ->
+                if Text.null commentBody
+                  then failure status422 "Write your answer before marking ready."
+                  else if not (validActionId actionId)
+                    then failure status400 outdated
+                    else do
+                      let commentPayload = object
+                            [ "operation" .= ("issue.comment" :: Text), "id" .= identifier
+                            , "comment_id" .= actionId, "body" .= commentBody
+                            , "origin" .= ("user" :: Text), "created_at" .= now
+                            ]
+                          editPayload = object
+                            [ "operation" .= ("issue.edit" :: Text), "id" .= identifier
+                            , "title" .= (Nothing :: Maybe Text)
+                            , "body" .= (Nothing :: Maybe Text)
+                            , "anchors" .= (Nothing :: Maybe [Value])
+                            , "status" .= ("ready" :: Text)
+                            , "base_revision" .= baseRevision
+                            , "updated_at" .= now
+                            ]
+                      appliedComment <- try (mutate (watchedRepository selected) (watchedIdentity selected) commentPayload)
+                      case appliedComment of
+                        Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
+                          then ioeGetErrorString problem else show problem))
+                        Right () -> runPayload editPayload
+              Just "status" ->
+                case Text.strip <$> formField "status" fields of
+                  Just nextStatus | nextStatus `elem` ["backlog", "ready", "in_progress", "blocked", "cancelled"] ->
+                    if nextStatus == currentStatus
+                      then pure (Right (identifier, returnTo))
+                      else runPayload (object
+                        [ "operation" .= ("issue.edit" :: Text), "id" .= identifier
+                        , "title" .= (Nothing :: Maybe Text)
+                        , "body" .= (Nothing :: Maybe Text)
+                        , "anchors" .= (Nothing :: Maybe [Value])
+                        , "status" .= nextStatus
+                        , "base_revision" .= baseRevision
+                        , "updated_at" .= now
+                        ])
+                  _ -> failure status422 "Unsupported status transition."
+              Just "edit" ->
+                let nextTitle = Text.strip (fromMaybe "" (formField "title" fields))
+                    nextBody = Text.strip (fromMaybe "" (formField "body" fields))
+                in if Text.null nextTitle
+                    then failure status422 "Title cannot be empty."
+                    else runPayload (object
+                      [ "operation" .= ("issue.edit" :: Text), "id" .= identifier
+                      , "title" .= nextTitle
+                      , "body" .= nextBody
+                      , "anchors" .= webIssueAnchors nextBody
+                      , "status" .= (Nothing :: Maybe Text)
+                      , "base_revision" .= baseRevision
+                      , "updated_at" .= now
+                      ])
+              Just "resolve" -> do
+                failures <- checkWebAnchors (watchedRepository selected) anchorRows
+                let forceResolve = formField "force" fields == Just "1"
+                    reason = mfilter (not . Text.null) (Text.strip <$> formField "reason" fields)
+                if not (null failures) && not forceResolve
+                  then failure status409 ("Source snippets still exist: " <> Text.intercalate ", " failures <>
+                    ". Update the source or force resolve with a reason.")
+                  else if forceResolve && maybe True Text.null reason
+                    then failure status422 "Provide a reason when force-resolving with failing source anchors."
+                    else runPayload (object
+                      [ "operation" .= ("issue.resolve" :: Text), "id" .= identifier
+                      , "base_revision" .= baseRevision, "updated_at" .= now
+                      , "force" .= forceResolve, "reason" .= reason
+                      , "failed_anchors" .= failures
+                      ])
+              Just "reopen" ->
+                runPayload (object
+                  [ "operation" .= ("issue.reopen" :: Text), "id" .= identifier
+                  , "base_revision" .= baseRevision, "updated_at" .= now
+                  ])
+              Just "archive" ->
+                if currentStatus `notElem` ["done", "cancelled"]
+                  then failure status409 "Only done or cancelled issues can be archived."
+                  else if claimed
+                    then failure status409 "Claimed issues cannot be archived."
+                    else runPayload (object
+                      [ "operation" .= ("issue.archive" :: Text), "id" .= identifier
+                      , "base_revision" .= baseRevision, "updated_at" .= now
+                      ])
+              Just "tag_add" ->
+                let tags = parseWebTags (fromMaybe "" (formField "tags" fields))
+                in if null tags
+                    then failure status422 "Enter at least one tag to add."
+                    else runPayload (object
+                      [ "operation" .= ("issue.tag" :: Text), "id" .= identifier
+                      , "add" .= True, "tags" .= tags
+                      , "base_revision" .= baseRevision, "updated_at" .= now
+                      ])
+              Just "tag_remove" ->
+                let tags = parseWebTags (fromMaybe "" (formField "tag" fields))
+                in if null tags
+                    then failure status422 "Missing tag name."
+                    else runPayload (object
+                      [ "operation" .= ("issue.tag" :: Text), "id" .= identifier
+                      , "add" .= False, "tags" .= tags
+                      , "base_revision" .= baseRevision, "updated_at" .= now
+                      ])
+              _ -> failure status400 "This form was not recognized. Your text is kept below."
+
+webRepositoryState :: Repository -> IO Value
+webRepositoryState repo = do
+  branch <- optionalGit ["symbolic-ref", "--short", "-q", "HEAD"]
+  commit <- optionalGit ["rev-parse", "--verify", "HEAD"]
+  dirty <- not . Text.null . Text.strip <$>
+    gitText repo ["status", "--porcelain=v1", "--untracked-files=normal"]
+  pure (object
+    [ "format" .= (1 :: Int)
+    , "branch" .= branch
+    , "commit" .= commit
+    , "worktree_dirty" .= dirty
+    ])
  where
-  field name values = do
-    bytes <- joinMaybe (lookup name values)
-    either (const Nothing) Just (Text.decodeUtf8' bytes)
-  joinMaybe (Just (Just value)) = Just value
-  joinMaybe _ = Nothing
+  optionalGit arguments = do
+    result <- try (Text.strip <$> gitText repo arguments) :: IO (Either IOException Text)
+    pure $ case result of
+      Right value | not (Text.null value) -> Just value
+      _ -> Nothing
+
+webIssueAnchors :: Text -> [Value]
+webIssueAnchors body =
+  [ object ["path" .= path, "snippet" .= snippet, "predicate" .= ("absent" :: Text)]
+  | (path, snippet) <- pairs
+  ]
+ where
+  pairs = if null paragraphPairs then wholeBodyPair else paragraphPairs
+  paragraphPairs =
+    [ (path, snippet)
+    | paragraph <- Text.splitOn "\n\n" body
+    , Just path <- [markdownTarget paragraph]
+    , Just snippet <- [passageSnippet paragraph]
+    ]
+  wholeBodyPair = case (markdownTarget body, passageSnippet body) of
+    (Just path, Just snippet) -> [(path, snippet)]
+    _ -> []
+  markdownTarget paragraph = do
+    let (_, afterOpen) = Text.breakOn "](" paragraph
+    if Text.null afterOpen then Nothing else do
+      let target = Text.takeWhile (/= ')') (Text.drop 2 afterOpen)
+      if Text.null target || any (`Text.isPrefixOf` target) ["http://", "https://", "gremlin:/"]
+        then Nothing else Just target
+  passageSnippet paragraph = between "Passage: “" "”" paragraph <|> between "Passage: \"" "\"" paragraph
+  between begin end textValue =
+    let (_, found) = Text.breakOn begin textValue
+        remainder = Text.drop (Text.length begin) found
+        (result, closing) = Text.breakOn end remainder
+    in if Text.null found || Text.null result || Text.null closing then Nothing else Just result
+
+checkWebAnchors :: Repository -> [[SqlValue]] -> IO [Text]
+checkWebAnchors repo rows = fmap concat (traverse check rows)
+ where
+  check [SqlText referencedPath, SqlText snippet] = do
+    present <- isAnchorSnippetPresent repo referencedPath snippet
+    pure [referencedPath | present]
+  check _ = pure []
+
+isAnchorSnippetPresent :: Repository -> Text -> Text -> IO Bool
+isAnchorSnippetPresent repo referencedPath snippet = do
+  let rawPath = stripAnchorLine (Text.takeWhile (/= '#') referencedPath)
+      parts = Text.splitOn "/" (Text.replace "\\" "/" rawPath)
+  if Text.null rawPath || "/" `Text.isPrefixOf` rawPath || "\\" `Text.isPrefixOf` rawPath ||
+      any (`elem` ["", ".", ".."]) parts
+    then pure False
+    else do
+      let absolute = repositoryRoot repo </> Text.unpack rawPath
+      exists <- doesFileExist absolute
+      if not exists
+        then pure False
+        else do
+          root <- canonicalizePath (repositoryRoot repo)
+          resolved <- canonicalizePath absolute
+          let relative = makeRelative root resolved
+          if isAbsolute relative || ".." `elem` Text.splitOn "/" (Text.replace "\\" "/" (Text.pack relative))
+            then pure False
+            else do
+              result <- tryIOError (TextIO.readFile absolute)
+              pure (either (const False) (snippet `Text.isInfixOf`) result)
+ where
+  stripAnchorLine value = case Text.breakOnEnd ":" value of
+    ("", _) -> value
+    (prefix, suffix)
+      | not (Text.null suffix) && Text.all isDigit suffix -> Text.dropEnd 1 prefix
+      | otherwise -> value
 
 noRepositoriesPage :: IORef Revisions -> [WatchedRepo] -> IO Response
 noRepositoriesPage revisionRef repos = do
@@ -801,8 +1113,8 @@ openBrowserWithFallback url = do
 timestamp :: IO Text
 timestamp = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
 
-dashboard :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
-dashboard repos repo database leases markdown revisionRef repositoryId request = do
+dashboard :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
+dashboard repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
   let filters = requestFilters request
       issueView = case queryText "view" request of
@@ -811,31 +1123,111 @@ dashboard repos repo database leases markdown revisionRef repositoryId request =
         Just state | state `elem` workflowStates -> StateIssues state False
         Just value | Just state <- Text.stripPrefix "archived-" value, state `elem` workflowStates -> StateIssues state True
         _ -> OpenIssues
-      (filterSql, filterParameters) = issueFilterSql filters
+      tagExprResult = parseQueryTagExpression (filterQuery filters)
+      sqlFilters = case tagExprResult of
+        Just _ -> filters {filterQuery = Nothing}
+        Nothing -> filters
+      (filterSql, filterParameters) = issueFilterSql sqlFilters
       scope = "FROM issues WHERE removed_at IS NULL AND " <> issueViewSql issueView <> " AND " <> filterSql
       requestedPage = fromMaybe 1 (queryText "page" request >>= readPositivePage)
-  statusRows <- query database ("SELECT status,COUNT(*) " <> scope <> " GROUP BY status") filterParameters
-  let statusCounts = [(status, fromIntegral count) | [SqlText status, SqlInteger count] <- statusRows]
-      total = sum (map snd statusCounts)
-      pageNumber = min requestedPage (max 1 ((total + issueLimit - 1) `div` issueLimit))
-  issues <- query database
-    ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <>
-     ",updated_at DESC,id LIMIT " <> tshow issueLimit <> " OFFSET " <> tshow ((pageNumber - 1) * issueLimit))
-    filterParameters
+  workspace <- loadWorkspace database leases refs markdown filters
   issueTags <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY tag" []
-  workspace <- loadWorkspace database leases markdown filters
+  let tagMap = Map.fromListWith (<>)
+        [(identifier, [tag]) | [SqlText identifier, SqlText tag] <- issueTags]
+      unblocksMap = workspaceUnblocks workspace
+  (issues, finalTotal, finalPage, finalStatusCounts, filterNotice) <- case tagExprResult of
+    Just (Left err) -> pure ([], 0, 1, [], Just err)
+    Just (Right expr) -> do
+      rows <- query database
+        ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <> ",updated_at DESC,id")
+        filterParameters
+      let matched = filter (rowMatchesTagExpr tagMap expr) rows
+          ordered = orderIssues (filterSort filters) unblocksMap matched
+          matchedTotal = length ordered
+          pNum = min requestedPage (max 1 ((matchedTotal + issueLimit - 1) `div` issueLimit))
+          sliced = take issueLimit (drop ((pNum - 1) * issueLimit) ordered)
+          counts = countRowStatuses ordered
+      pure (sliced, matchedTotal, pNum, counts, Nothing)
+    Nothing -> case filterSort filters of
+      SortByImpact -> do
+        rows <- query database
+          ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <> ",updated_at DESC,id")
+          filterParameters
+        let ordered = orderIssues SortByImpact unblocksMap rows
+            matchedTotal = length ordered
+            pNum = min requestedPage (max 1 ((matchedTotal + issueLimit - 1) `div` issueLimit))
+            sliced = take issueLimit (drop ((pNum - 1) * issueLimit) ordered)
+            counts = countRowStatuses ordered
+        pure (sliced, matchedTotal, pNum, counts, Nothing)
+      SortByUpdated -> do
+        statusRows <- query database ("SELECT status,COUNT(*) " <> scope <> " GROUP BY status") filterParameters
+        let counts = [(status, fromIntegral count) | [SqlText status, SqlInteger count] <- statusRows]
+            matchedTotal = sum (map snd counts)
+            pNum = min requestedPage (max 1 ((matchedTotal + issueLimit - 1) `div` issueLimit))
+        rows <- query database
+          ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <>
+           ",updated_at DESC,id LIMIT " <> tshow issueLimit <> " OFFSET " <> tshow ((pNum - 1) * issueLimit))
+          filterParameters
+        pure (rows, matchedTotal, pNum, counts, Nothing)
   let title = viewName issueView <> filterQualifier filters
       hidden = [("view", value) | Just value <- [viewParameter issueView]] <>
-        [("tag", tag) | Just tag <- [filterTag filters]]
+        [("tag", tag) | Just tag <- [filterTag filters]] <>
+        [("sort", "impact") | filterSort filters == SortByImpact]
+      showGroupHeadings = case issueView of
+        StateIssues _ _ -> False
+        _ -> True
+      listHtml = if null issues
+        then issueEmptyState issueView filters
+        else case filterSort filters of
+          SortByImpact -> issueFlatList workspace tagMap issues
+          SortByUpdated -> issueGroups workspace showGroupHeadings tagMap issues
       content =
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>" <> escape title <> "</h1></div>" <>
-        listFilter repositoryId "/" hidden (filterQuery filters) "Filter by title, text, tag or ID" <>
-        resultSummary issueView filters total (length issues) pageNumber <>
-        statusSummary issueView filters statusCounts <>
-        (if null issues then issueEmptyState issueView filters else issueGroups issueTags issues) <>
-        issuePagination issueView filters total pageNumber
+        "<div class='workspace-heading workspace-heading-row'><div><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>" <> escape title <> "</h1></div><a class='btn-primary new-issue-btn' href='/new'>+ New issue</a></div>" <>
+        "<div class='filter-toolbar'>" <>
+        listFilter repositoryId "/" hidden (filterQuery filters) "Filter by text, ID, tag, or tags:(a AND b)" <>
+        sortToggle issueView filters <> "</div>" <>
+        maybe "" (\err -> "<p class='form-error filter-error' role='alert'>Invalid tag expression: " <> escape err <> "</p>") filterNotice <>
+        resultSummary issueView filters finalTotal (length issues) finalPage <>
+        (case issueView of
+          StateIssues _ _ -> ""
+          _ -> statusSummary issueView filters finalStatusCounts) <>
+        listHtml <>
+        issuePagination issueView filters finalTotal finalPage
   pure (html status200 (page revision repositoryId title repos repo workspace (NavIssues issueView) content))
+ where
+  rowMatchesTagExpr tagMap expr = \case
+    [SqlText iid, _, _, _, _] ->
+      matchesTagExpression (Set.fromList (Map.findWithDefault [] iid tagMap)) expr
+    _ -> False
+  orderIssues SortByUpdated _ rows = rows
+  orderIssues SortByImpact unblocks rows =
+    sortOn (\case
+      [SqlText iid, _, _, SqlText st, SqlText upd] ->
+        (Down (Map.findWithDefault 0 iid unblocks), statusRank st, Down upd, iid)
+      _ -> (Down 0, 99, Down "", "")) rows
+  countRowStatuses rows =
+    Map.toList $ Map.fromListWith (+)
+      [(st, 1 :: Int) | [_, _, _, SqlText st, _] <- rows]
+
+parseQueryTagExpression :: Maybe Text -> Maybe (Either Text TagExpression)
+parseQueryTagExpression Nothing = Nothing
+parseQueryTagExpression (Just raw) =
+  let stripped = Text.strip raw
+  in if "tags:" `Text.isPrefixOf` Text.toLower stripped
+       then Just (parseTagExpression (Text.strip (Text.drop 5 stripped)))
+       else Nothing
+
+sortToggle :: IssueView -> IssueFilters -> Text
+sortToggle view filters =
+  "<nav class='sort-toggle' aria-label='Sort issues'>" <>
+  sortLink SortByUpdated "Updated" <> sortLink SortByImpact "Impact" <> "</nav>"
+ where
+  sortLink mode label =
+    let active = filterSort filters == mode
+        href = issuesHref view (filters {filterSort = mode})
+    in "<a href='" <> escape href <> "'" <> (if active then " aria-current='true'" else "") <>
+       ">" <> label <> "</a>"
 
 issueLimit :: Int
 issueLimit = 300
@@ -883,15 +1275,20 @@ issueFilterSql IssueFilters {..} =
   , [tag, tag, needle, needle, needle] )
  where
   tag = maybe SqlNull SqlText filterTag
-  needle = maybe SqlNull (SqlText . Text.toLower) filterQuery
+  needle = case parseQueryTagExpression filterQuery of
+    Just _ -> SqlNull
+    Nothing -> maybe SqlNull (SqlText . Text.toLower) filterQuery
 
 requestFilters :: Request -> IssueFilters
-requestFilters request = IssueFilters (parameter "tag") (parameter "q")
+requestFilters request = IssueFilters (parameter "tag") (parameter "q") sortMode
  where
   parameter name = mfilter (not . Text.null) (Text.strip <$> queryText name request)
+  sortMode = case parameter "sort" of
+    Just "impact" -> SortByImpact
+    _ -> SortByUpdated
 
 noFilters :: IssueFilters
-noFilters = IssueFilters Nothing Nothing
+noFilters = IssueFilters Nothing Nothing SortByUpdated
 
 filtered :: IssueFilters -> Bool
 filtered filters = isJust (filterTag filters) || isJust (filterQuery filters)
@@ -918,7 +1315,9 @@ viewParameter issueView = case issueView of
 issuesHref :: IssueView -> IssueFilters -> Text
 issuesHref issueView IssueFilters {..} = "/" <> queryHref
   ([("view", value) | Just value <- [viewParameter issueView]] <>
-   [("tag", tag) | Just tag <- [filterTag]] <> [("q", needle) | Just needle <- [filterQuery]])
+   [("tag", tag) | Just tag <- [filterTag]] <>
+   [("q", needle) | Just needle <- [filterQuery]] <>
+   [("sort", "impact") | filterSort == SortByImpact])
 
 queryHref :: [(Text, Text)] -> Text
 queryHref [] = ""
@@ -979,12 +1378,13 @@ issueEmptyState issueView filters
       StateIssues state _ -> emptyState False ("No " <> Text.toLower (statusLabel state) <> " issues")
         "Choose Open work or All issues to see other states."
 
-issuePage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions ->
+issuePage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Text -> Maybe (Status, FormFailure) -> IO Response
-issuePage repos csrfToken repo database leases markdown revisionRef repositoryId identifier failure = do
+issuePage repos csrfToken repo database leases refs markdown revisionRef repositoryId identifier failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
   commentAction <- encodeBase64Url <$> randomBytes 16
   rejectAction <- encodeBase64Url <$> randomBytes 16
+  answerAction <- encodeBase64Url <$> randomBytes 16
   rows <- query database
     "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at,removed_at,removal_reason,removal_actor,removal_agent_id FROM issues WHERE id=?"
     [SqlText identifier]
@@ -1004,10 +1404,16 @@ issuePage repos csrfToken repo database leases markdown revisionRef repositoryId
   anchors <- query database
     "SELECT path,snippet,predicate FROM issue_anchors WHERE issue_id=? ORDER BY path,snippet"
     [SqlText identifier]
+  anchorStatuses <- traverse (\case
+    [SqlText p, SqlText s, SqlText predName] -> do
+      present <- if predName == "absent" then isAnchorSnippetPresent repo p s else pure False
+      pure (p, s, predName, present)
+    _ -> pure ("", "", "", False)) anchors
   let claims = filter ((== identifier) . leaseIssue) leases
       pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
-  workspace <- loadWorkspace database leases markdown noFilters
+      failingAnchorCount = length [() | (_, _, "absent", True) <- anchorStatuses]
+  workspace <- loadWorkspace database leases refs markdown noFilters
   let render status title = html status . page revision repositoryId title repos repo workspace NavRecord
   pure $ case rows of
     [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlText removedAt,
@@ -1025,19 +1431,28 @@ issuePage repos csrfToken repo database leases markdown revisionRef repositoryId
       SqlText created, SqlText updated, branch, commit, dirty, archivedAt,
       SqlNull, _, _, _]] ->
         let archived = archivedAt /= SqlNull
+            whyHtml = if archived || status `elem` ["done", "cancelled"]
+              then ""
+              else maybe "" (whyPanel workspace) (explainWhy (workspaceConfig workspace) (workspaceHealthGraph workspace) issueId)
+            unblocksCount = Map.findWithDefault 0 issueId (workspaceUnblocks workspace)
+            unblocksBadge = if unblocksCount > 0
+              then "<span class='status status-impact'>Unblocks " <> tshow unblocksCount <> "</span>"
+              else ""
         in render pageStatus title $
           breadcrumb "/" "Open work" <>
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Issue</p><h1>" <>
-          escape title <> "</h1></div><div class='record-status'>" <> statusBadge status <>
+          escape title <> "</h1></div><div class='record-status'>" <> statusBadge status <> unblocksBadge <>
           (if archived then "<span class='status status-archived'>Archived</span>" else "") <> "</div>" <>
-          tagLinks tags <>
+          editableTagRow csrfToken archived tags <>
           "<p class='record-meta'><code>" <> escape issueId <> "</code><span>Created " <>
           timeElement displayTimestamp created <> "</span><span>Updated " <>
           timeElement displayTimestamp updated <> "</span>" <> renderRepositoryState branch commit dirty <>
           "</p>" <> claimSummary claims <> "</header>" <>
-          "<article class='markdown paper'>" <> renderWorkspaceMarkdown workspace Nothing body <> "</article>" <>
+          whyHtml <>
+          "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article>" <>
+          triageSection csrfToken answerAction title body status archived (not (null claims)) failingAnchorCount formFailure <>
           relationSection outgoing incoming <>
-          (if null anchors then "" else detailSection "Source anchors" (anchorList anchors)) <>
+          (if null anchors then "" else detailSection "Source anchors" (anchorStatusList anchorStatuses)) <>
           commentSection workspace comments <>
           issueActions csrfToken commentAction rejectAction status archived formFailure
     _ -> render status404 "Issue not found" $
@@ -1046,13 +1461,355 @@ issuePage repos csrfToken repo database leases markdown revisionRef repositoryId
         ("No issue with ID <code>" <> escape identifier <> "</code> exists in this repository.") <>
       maybe "" unsentResponse formFailure
 
-documentPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
-documentPage repos repo database leases markdown revisionRef repositoryId identifier = do
+newIssuePage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
+  Text -> Maybe (Status, FormFailure) -> IO Response
+newIssuePage repos csrfToken repo database leases refs markdown revisionRef repositoryId failure = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace database leases refs markdown noFilters
+  let pageStatus = maybe status200 fst failure
+      formFailure = snd <$> failure
+      initialTitle = fromMaybe "" (formFailure >>= failureTitle)
+      initialBody = maybe "" failureBody formFailure
+      initialStatus = fromMaybe "ready" (formFailure >>= failureStatus)
+      initialTags = fromMaybe "" (formFailure >>= failureTags)
+      statusOption value label =
+        "<option value='" <> value <> "'" <> (if initialStatus == value then " selected" else "") <>
+        ">" <> label <> "</option>"
+      content =
+        breadcrumb "/" "Open work" <>
+        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>New issue</h1></div>" <>
+        "<section class='paper create-issue-panel'>" <>
+        maybe "" failureNotice formFailure <>
+        "<form method='post' action='/issues' class='create-issue-form' data-live-key='create-issue-form'>" <>
+        hiddenField "csrf" csrfToken <>
+        "<div class='form-field'><label for='new-issue-title'>Title</label>" <>
+        "<input id='new-issue-title' type='text' name='title' required maxlength='300' value='" <> escape initialTitle <>
+        "' placeholder='Short, specific summary of the issue or decision…'></div>" <>
+        "<div class='form-row'>" <>
+        "<div class='form-field'><label for='new-issue-status'>Initial status</label>" <>
+        "<select id='new-issue-status' name='status'>" <>
+        statusOption "ready" "Ready" <> statusOption "backlog" "Backlog" <>
+        statusOption "blocked" "Blocked" <> statusOption "in_progress" "In progress" <>
+        "</select></div>" <>
+        "<div class='form-field'><label for='new-issue-tags'>Tags</label>" <>
+        "<input id='new-issue-tags' type='text' name='tags' value='" <> escape initialTags <>
+        "' placeholder='e.g. bug, ui, decision'></div></div>" <>
+        "<div class='form-field'><label for='new-issue-body'>Description (Markdown)</label>" <>
+        "<textarea id='new-issue-body' name='body' maxlength='65536' placeholder='Context, acceptance criteria, or links to files…'>\n" <>
+        escape initialBody <> "</textarea></div>" <>
+        "<div class='form-actions'><button type='submit' class='btn-primary'>Create issue</button>" <>
+        "<a class='btn-secondary' href='/'>Cancel</a></div></form></section>"
+  pure (html pageStatus (page revision repositoryId "New issue" repos repo workspace NavRecord content))
+
+decisionsPage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
+decisionsPage repos csrfToken repo database leases refs markdown revisionRef repositoryId = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace database leases refs markdown noFilters
+  let waiting = sortOn (\w -> (Down (length (waitingIssues w)), Down (Map.findWithDefault 0 (waitingDecisionId w) (workspaceUnblocks workspace)), waitingDecisionTitle w))
+        (reportWaitingOnUser (workspaceHealthReport workspace))
+      totalBlocked = summaryIssuesWaitingOnUser (reportSummary (workspaceHealthReport workspace))
+  bodyRows <- query database "SELECT id,body,status,updated_at FROM issues WHERE removed_at IS NULL" []
+  let issueInfo = Map.fromList
+        [(iid, (body, st, upd)) | [SqlText iid, SqlText body, SqlText st, SqlText upd] <- bodyRows]
+  cards <- traverse (renderDecisionCard workspace csrfToken issueInfo) waiting
+  let summaryLine = if null waiting
+        then ""
+        else "<p class='result-summary'>" <> tshow (length waiting) <>
+          (if length waiting == 1 then " decision" else " decisions") <>
+          " waiting on your input · blocking " <> tshow totalBlocked <>
+          (if totalBlocked == 1 then " downstream task" else " downstream tasks") <> "</p>"
+      content =
+        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>Decisions waiting on you</h1></div>" <>
+        summaryLine <>
+        (if null waiting
+          then emptyState True "No pending decisions"
+            "No agents or tasks are currently blocked on a human decision."
+          else "<div class='decision-list'>" <> mconcat cards <> "</div>")
+  pure (html status200 (page revision repositoryId "Decisions" repos repo workspace NavDecisions content))
+ where
+  renderDecisionCard workspace csrf issueInfo WaitingOnUser {..} = do
+    actionId <- encodeBase64Url <$> randomBytes 16
+    let (body, st, upd) = Map.findWithDefault ("", "blocked", "") waitingDecisionId issueInfo
+        unblocks = Map.findWithDefault (length waitingIssues) waitingDecisionId (workspaceUnblocks workspace)
+        waitingLinks = foldMap (\wid ->
+          let wTitle = Map.findWithDefault (Text.take 8 wid) wid (workspaceIssueTitles workspace)
+              (_, wStatus, _) = Map.findWithDefault ("", "ready", "") wid issueInfo
+          in "<li><a href='/issue/" <> escape wid <> "'>" <> statusBadge wStatus <> "<span>" <>
+             escape wTitle <> "</span><code>" <> escape (Text.take 8 wid) <> "</code></a></li>") waitingIssues
+    pure $
+      "<article class='decision-card' data-live-key='decision:" <> escape waitingDecisionId <> "'>" <>
+      "<header class='decision-header'><div class='decision-heading'>" <> statusBadge st <>
+      "<span class='status status-impact'>Unblocks " <> tshow unblocks <> "</span>" <>
+      "<h2><a href='/issue/" <> escape waitingDecisionId <> "'>" <> escape waitingDecisionTitle <> "</a></h2></div>" <>
+      "<div class='decision-meta'><code>" <> escape (Text.take 8 waitingDecisionId) <> "</code>" <>
+      (if Text.null upd then "" else timeElement displayDate upd) <> "</div></header>" <>
+      (if Text.null (Text.strip body) then "" else "<div class='decision-body markdown'>" <> renderWorkspaceMarkdownAt 2 workspace Nothing body <> "</div>") <>
+      (if null waitingIssues then "" else
+        "<div class='decision-waiting'><h3>Waiting on this decision <b>" <> tshow (length waitingIssues) <>
+        "</b></h3><ul>" <> waitingLinks <> "</ul></div>") <>
+      "<form method='post' action='/issue/" <> escape waitingDecisionId <> "' class='decision-answer-form' data-live-key='decision-form:" <>
+      escape waitingDecisionId <> "'>" <>
+      hiddenField "csrf" csrf <> hiddenField "action_id" actionId <>
+      hiddenField "action" "answer" <> hiddenField "return_to" "/decisions" <>
+      "<label for='answer-" <> escape waitingDecisionId <> "'>Record your decision &amp; mark ready</label>" <>
+      "<textarea id='answer-" <> escape waitingDecisionId <> "' name='body' required maxlength='65536' placeholder='Write your decision so blocked agents can proceed…'></textarea>" <>
+      "<div class='form-actions'><button type='submit' class='btn-primary'>Answer &amp; mark ready</button>" <>
+      "<a class='btn-secondary' href='/issue/" <> escape waitingDecisionId <> "'>Open full issue</a></div></form></article>"
+
+healthPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
+healthPage repos repo database leases refs markdown revisionRef repositoryId = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace database leases refs markdown noFilters
+  let report = workspaceHealthReport workspace
+      summary = reportSummary report
+      graph = workspaceHealthGraph workspace
+      findings = sortOn (\f -> (severityRank (findingSeverity f), findingCode f, findingRoot f)) (reportFindings report)
+      content =
+        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>Dependency health</h1></div>" <>
+        "<div class='health-summary'>" <>
+        metricCard (if summaryErrors summary > 0 then "metric-error" else "") (tshow (summaryErrors summary)) "Errors" <>
+        metricCard (if summaryWarnings summary > 0 then "metric-warn" else "") (tshow (summaryWarnings summary)) "Warnings" <>
+        metricLinkCard "/decisions" (if summaryDecisionsWaitingOnUser summary > 0 then "metric-warn" else "")
+          (tshow (summaryDecisionsWaitingOnUser summary)) ("Decisions waiting (" <> tshow (summaryIssuesWaitingOnUser summary) <> " tasks)") <>
+        metricCard "" (tshow (healthGraphActiveLeases graph)) ("Active claims (" <> tshow (healthGraphTotalLeaseRefs graph) <> " refs)") <>
+        "</div>" <>
+        (if null findings
+          then emptyState True "Dependency graph is healthy"
+            "No cycles, deadlocks, orphaned claims, or invalid dependency links detected."
+          else "<section class='finding-list' aria-label='Health findings'>" <>
+            foldMap (renderFinding workspace) findings <> "</section>")
+  pure (html status200 (page revision repositoryId "Dependency health" repos repo workspace NavHealth content))
+ where
+  severityRank SeverityError = 0 :: Int
+  severityRank SeverityWarning = 1
+  metricCard cls val label =
+    "<div class='health-metric " <> cls <> "'><strong>" <> escape val <> "</strong><span>" <> escape label <> "</span></div>"
+  metricLinkCard href cls val label =
+    "<a class='health-metric " <> cls <> "' href='" <> href <> "'><strong>" <> escape val <> "</strong><span>" <> escape label <> "</span></a>"
+  renderFinding workspace HealthFinding {..} =
+    let sevCls = case findingSeverity of
+          SeverityError -> "sev-error"
+          SeverityWarning -> "sev-warn"
+        rootLink = case Map.lookup findingRoot (workspaceIssueTitles workspace) of
+          Just t -> "<a class='finding-root' href='/issue/" <> escape findingRoot <> "'><strong>" <>
+            escape t <> "</strong> <code>" <> escape (Text.take 8 findingRoot) <> "</code></a>"
+          Nothing -> case findingRootTitle of
+            Just t -> "<span class='finding-root'><strong>" <> escape t <> "</strong> <code>" <> escape (Text.take 8 findingRoot) <> "</code></span>"
+            Nothing -> "<span class='finding-root'><code>" <> escape findingRoot <> "</code></span>"
+        waitingHtml = if null findingWaiting then "" else
+          "<div class='finding-waiting'><span>Affected tasks:</span> " <>
+          Text.intercalate " · " (map (\wid ->
+            "<a href='/issue/" <> escape wid <> "'>" <>
+            escape (Map.findWithDefault (Text.take 8 wid) wid (workspaceIssueTitles workspace)) <> "</a>") findingWaiting) <>
+          "</div>"
+        hintHtml = maybe "" (\h -> "<p class='finding-hint'><strong>Hint:</strong> " <> escape h <> "</p>") findingHint
+    in "<article class='finding-card " <> sevCls <> "'><header><span class='sev-badge " <> sevCls <> "'>" <>
+       escape (severityText findingSeverity) <> "</span><code class='finding-code'>" <> escape findingCode <>
+       "</code></header>" <> rootLink <> "<p class='finding-message'>" <> escape findingMessage <> "</p>" <>
+       waitingHtml <> hintHtml <> "</article>"
+
+repoPage :: [WatchedRepo] -> Repository -> TrustContext -> [(Text, Text)] -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> IO Response
+repoPage repos repo context refs database leases markdown revisionRef repositoryId = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace database leases refs markdown noFilters
+  configEntries <- loadConfigEntries database
+  let state = trustContextState context
+      proto = trustStateProtocol state
+      members = sortOn (\m -> (roleSort (trustMemberRole m), trustMemberFingerprint m))
+        (Map.elems (trustStateMembers state))
+      visibilityText = case trustStateVisibility state of
+        Private -> "Private (encrypted SQLCipher cache + XChaCha20-Poly1305 refs)"
+        Public -> "Public (signed plaintext refs)"
+      countPrefix prefix = length (filter ((prefix `Text.isPrefixOf`) . fst) refs)
+      memberRow TrustMember {..} =
+        "<tr><td><code>" <> escape trustMemberFingerprint <> "</code></td><td><span class='status " <>
+        (if trustMemberRole == RoleAdmin then "status-in-progress" else "status-backlog") <> "'>" <>
+        (if trustMemberRole == RoleAdmin then "Admin" else "Member") <> "</span></td><td><code>" <>
+        escape (Text.take 24 trustMemberPublicKey) <> "…</code></td></tr>"
+      configRow ConfigEntry {..} =
+        "<tr><td><code>" <> escape configEntryKey <> "</code></td><td><code>" <>
+        escape (Text.decodeUtf8 (LBS.toStrict (encode configEntryValue))) <> "</code></td><td><code>" <>
+        escape (Text.decodeUtf8 (LBS.toStrict (encode configEntryDefault))) <> "</code></td><td>" <>
+        (if configEntryOverridden then "<span class='status status-blocked'>Overridden</span>"
+          else "<span class='status status-backlog'>Default</span>") <> "</td></tr>"
+      content =
+        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>Repository &amp; trust</h1></div>" <>
+        "<section class='detail-section repo-overview'><h2>Trust &amp; protocol</h2><dl class='kv-grid'>" <>
+        kv "Repository ID" ("<code>" <> escape (trustStateRepository state) <> "</code>") <>
+        kv "Checkout path" ("<code>" <> escape (Text.pack (repositoryRoot repo)) <> "</code>") <>
+        kv "Visibility" (escape visibilityText) <>
+        kv "Trust epoch" (tshow (trustStateEpoch state)) <>
+        kv "Roles enforced" (if trustStateRolesEnabled state then "Yes" else "No") <>
+        kv "Protocol" ("Gen " <> tshow (protocolGeneration proto) <> " (min reader " <>
+          tshow (protocolMinimumReader proto) <> ", min writer " <> tshow (protocolMinimumWriter proto) <> ")") <>
+        "</dl></section>" <>
+        "<section class='detail-section'><h2>Git ref inventory</h2><div class='health-summary'>" <>
+        refStat (countPrefix "refs/gremlin/events/") "Replica event logs" <>
+        refStat (countPrefix "refs/gremlin/trust/") "Trust refs" <>
+        refStat (countPrefix "refs/gremlin/leases/") "Lease refs" <>
+        refStat (countPrefix "refs/gremlin/secrets/") "Encrypted secrets" <>
+        refStat (countPrefix "refs/gremlin/snapshots/") "Snapshots" <>
+        "</div></section>" <>
+        "<section class='detail-section'><h2>Trusted identities<b>" <> tshow (length members) <>
+        "</b></h2><div class='table-scroll'><table class='data-table'><thead><tr><th>Fingerprint</th><th>Role</th><th>Ed25519 public key</th></tr></thead><tbody>" <>
+        foldMap memberRow members <> "</tbody></table></div></section>" <>
+        "<section class='detail-section'><h2>Repository configuration<b>" <> tshow (length configEntries) <>
+        "</b></h2><div class='table-scroll'><table class='data-table'><thead><tr><th>Key</th><th>Effective</th><th>Default</th><th>Source</th></tr></thead><tbody>" <>
+        foldMap configRow configEntries <> "</tbody></table></div></section>"
+  pure (html status200 (page revision repositoryId "Repository & trust" repos repo workspace NavRepo content))
+ where
+  roleSort RoleAdmin = 0 :: Int
+  roleSort RoleMember = 1
+  kv label val = "<div><dt>" <> label <> "</dt><dd>" <> val <> "</dd></div>"
+  refStat count label =
+    "<div class='health-metric'><strong>" <> tshow count <> "</strong><span>" <> label <> "</span></div>"
+
+whyPanel :: Workspace -> WhyReport -> Text
+whyPanel workspace WhyReport {..}
+  | whyReady =
+      "<section class='why-panel why-ready' data-live-key='why-panel'>" <>
+      "<span class='why-icon' aria-hidden='true'>✓</span><div><strong>Ready to work</strong>" <>
+      "<span>All prerequisites are satisfied.</span></div></section>"
+  | otherwise =
+      "<section class='why-panel why-blocked' data-live-key='why-panel'>" <>
+      "<header><h2>Why isn’t this ready?</h2></header>" <>
+      (if null whyReasons then "" else
+        "<ul class='why-reasons'>" <> foldMap (\r -> "<li>" <> escape r <> "</li>") whyReasons <> "</ul>") <>
+      (if null whyUnsatisfiedDeps then "" else
+        "<div class='why-deps'><h3>Unsatisfied prerequisites <b>" <> tshow (length whyUnsatisfiedDeps) <> "</b></h3><ul>" <>
+        foldMap depItem whyUnsatisfiedDeps <> "</ul></div>") <>
+      (if null whySelfFindings then "" else
+        "<div class='why-findings'><h3>Health findings</h3><ul>" <>
+        foldMap (\f -> "<li><code>" <> escape (findingCode f) <> "</code> " <> escape (findingMessage f) <> "</li>") whySelfFindings <>
+        "</ul></div>") <>
+      "</section>"
+ where
+  depItem WhyDependency {..} =
+    let titleText = fromMaybe (Map.findWithDefault (Text.take 8 whyDepId) whyDepId (workspaceIssueTitles workspace)) whyDepTitle
+        statusHtml = maybe "" statusBadge whyDepStatus
+        claimHtml = maybe "" (\l -> " <span class='card-chip chip-claim'><span class='claim-dot'></span>" <> escape (leaseAgentId l) <> "</span>") whyDepClaim
+        waitingNote = if null whyDepWaitingOnUser then "" else " <span class='card-chip chip-warn'>Waiting on user</span>"
+    in "<li><a href='/issue/" <> escape whyDepId <> "'>" <> statusHtml <> "<span>" <> escape titleText <>
+       "</span></a>" <> claimHtml <> waitingNote <> "</li>"
+
+editableTagRow :: Text -> Bool -> [[SqlValue]] -> Text
+editableTagRow csrf archived rows =
+  "<div class='tag-row record-tags'>" <>
+  foldMap renderTag rows <>
+  (if archived then "" else
+    "<form method='post' class='inline-tag-add' data-live-key='tag-add-form'>" <>
+    hiddenField "csrf" csrf <> hiddenField "action" "tag_add" <>
+    "<label class='visually-hidden' for='inline-tag-input'>Add tag</label>" <>
+    "<input id='inline-tag-input' type='text' name='tags' placeholder='+ tag' autocomplete='off' size='8'>" <>
+    "<button type='submit' aria-label='Add tag'>Add</button></form>") <>
+  "</div>"
+ where
+  renderTag [SqlText tag]
+    | archived = tagPill tag
+    | otherwise =
+        "<span class='tag-pill-group'>" <> tagPill tag <>
+        "<form method='post' class='tag-remove-form'>" <> hiddenField "csrf" csrf <>
+        hiddenField "action" "tag_remove" <> hiddenField "tag" tag <>
+        "<button type='submit' class='tag-remove-btn' title='Remove tag " <> escape tag <>
+        "' aria-label='Remove tag " <> escape tag <> "'>×</button></form></span>"
+  renderTag _ = ""
+
+triageSection :: Text -> Text -> Text -> Text -> Text -> Bool -> Bool -> Int -> Maybe FormFailure -> Text
+triageSection csrf answerAction title body status archived claimed failingAnchors failure
+  | archived =
+      "<section class='detail-section triage-section' data-live-key='triage-section'><h2>Triage</h2>" <>
+      maybe "" failureNotice (mfilter ((== "unarchive") . failureAction) failure) <>
+      "<div class='triage-bar'><form method='post'>" <> hiddenField "csrf" csrf <>
+      hiddenField "action" "unarchive" <>
+      "<button type='submit' class='btn-secondary'>Unarchive issue</button></form></div></section>"
+  | otherwise =
+      "<section class='detail-section triage-section' data-live-key='triage-section'><h2>Triage</h2>" <>
+      maybe "" failureNotice (mfilter (\f -> failureAction f `elem` ["status", "resolve", "reopen", "archive", "tag_add", "tag_remove"]) failure) <>
+      (if status == "blocked"
+        then "<div class='answer-callout'>" <>
+          maybe "" failureNotice (mfilter ((== "answer") . failureAction) failure) <>
+          "<form method='post' class='answer-form' data-live-key='answer-form'>" <>
+          hiddenField "csrf" csrf <> hiddenField "action_id" (actionId "answer" answerAction) <>
+          hiddenField "action" "answer" <>
+          "<label for='answer-body'>Answer &amp; unblock (records a user comment and marks Ready)</label>" <>
+          "<textarea id='answer-body' name='body' required maxlength='65536' placeholder='Record your decision or guidance to unblock this issue…'>" <>
+          draft "answer" <> "</textarea>" <>
+          "<button type='submit' class='btn-primary'>Answer &amp; mark ready</button></form></div>"
+        else "") <>
+      "<div class='triage-bar'>" <>
+      foldMap statusBtn transitions <>
+      (if terminal
+        then "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "reopen" <>
+             "<button type='submit' class='btn-secondary'>Reopen (Ready)</button></form>" <>
+             (if claimed then "<span class='triage-note'>Release active claim before archiving.</span>"
+               else "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "archive" <>
+                    "<button type='submit' class='btn-secondary'>Archive</button></form>")
+        else if failingAnchors == 0
+          then "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "resolve" <>
+               "<button type='submit' class='btn-resolve'>✓ Resolve (Done)</button></form>"
+          else "<details class='force-resolve-disclosure'" <>
+               (if failedAction == Just "resolve" then " open" else "") <>
+               "><summary class='btn-resolve-warn'>Resolve (" <> tshow failingAnchors <> " anchor still present)…</summary>" <>
+               "<form method='post' class='force-resolve-form'>" <> hiddenField "csrf" csrf <>
+               hiddenField "action" "resolve" <> hiddenField "force" "1" <>
+               "<label for='force-resolve-reason'>Reason for resolving while source anchor snippets still exist</label>" <>
+               "<input id='force-resolve-reason' type='text' name='reason' required placeholder='Explain why this is complete…'>" <>
+               "<button type='submit' class='btn-resolve'>Force resolve (Done)</button></form></details>") <>
+      "</div>" <>
+      "<details class='edit-disclosure' data-live-key='edit-disclosure'" <>
+      (if failedAction == Just "edit" then " open" else "") <> "><summary>Edit title &amp; description…</summary>" <>
+      maybe "" failureNotice (mfilter ((== "edit") . failureAction) failure) <>
+      "<form method='post' class='edit-issue-form' data-live-key='edit-issue-form'>" <>
+      hiddenField "csrf" csrf <> hiddenField "action" "edit" <>
+      "<label for='edit-title'>Title</label>" <>
+      "<input id='edit-title' type='text' name='title' required maxlength='300' value='" <>
+      escape (fromMaybe title (mfilter ((== "edit") . failureAction) failure >>= failureTitle)) <> "'>" <>
+      "<label for='edit-body'>Description (Markdown)</label>" <>
+      "<textarea id='edit-body' name='body' maxlength='65536'>\n" <>
+      escape (maybe body failureBody (mfilter ((== "edit") . failureAction) failure)) <> "</textarea>" <>
+      "<button type='submit' class='btn-primary'>Save changes</button></form></details></section>"
+ where
+  terminal = status `elem` ["done", "cancelled"]
+  failedAction = failureAction <$> failure
+  transitions = case status of
+    "backlog" -> [("ready", "Move to Ready"), ("blocked", "Mark Blocked")]
+    "ready" -> [("backlog", "Move to Backlog"), ("blocked", "Mark Blocked")]
+    "in_progress" -> [("ready", "Move to Ready"), ("blocked", "Mark Blocked")]
+    "blocked" -> [("ready", "Mark Ready"), ("backlog", "Move to Backlog")]
+    _ -> []
+  statusBtn (nextSt, label) =
+    "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "status" <>
+    hiddenField "status" nextSt <> "<button type='submit' class='btn-secondary'>" <> label <> "</button></form>"
+  actionId action fresh = case failure of
+    Just FormFailure {..} | failureAction == action && validActionId failureActionId -> failureActionId
+    _ -> fresh
+  draft action = case failure of
+    Just FormFailure {..} | failureAction == action -> "\n" <> escape failureBody
+    _ -> ""
+
+anchorStatusList :: [(Text, Text, Text, Bool)] -> Text
+anchorStatusList rows = "<div class='anchor-list'>" <> foldMap anchor rows <> "</div>"
+ where
+  anchor (path, snippet, predicate, stillPresent) =
+    let pill = if predicate == "absent"
+          then if stillPresent
+            then "<span class='anchor-state anchor-fail'>● Still present</span>"
+            else "<span class='anchor-state anchor-ok'>✓ Absent (satisfied)</span>"
+          else "<span>must be " <> escape predicate <> "</span>"
+    in "<article><header><code>" <> escape path <> "</code>" <> pill <> "</header><pre>" <>
+       escape snippet <> "</pre></article>"
+
+documentPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
+documentPage repos repo database leases refs markdown revisionRef repositoryId identifier = do
   revision <- pageRevision revisionRef (Just repositoryId)
   rows <- query database
     "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE id=?"
     [SqlText identifier]
-  workspace <- loadWorkspace database leases markdown noFilters
+  workspace <- loadWorkspace database leases refs markdown noFilters
   let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
   pure $ case rows of
     [[SqlText _, SqlText path, SqlText title, SqlText content, SqlText updated]] ->
@@ -1062,16 +1819,16 @@ documentPage repos repo database leases markdown revisionRef repositoryId identi
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Project memory</p><h1>" <>
           escape displayTitle <> "</h1></div><p class='record-meta'><code>" <> escape path <>
           "</code><span>Updated " <> timeElement displayTimestamp updated <> "</span></p></header>" <>
-          "<article class='markdown paper'>" <> renderWorkspaceMarkdown workspace (Just path) content <>
+          "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace (Just path) content <>
           "</article>"
     _ -> render status404 "Document not found" $
       breadcrumb "/docs" "Documents" <>
       emptyState False "Document not found" "It may have been removed or moved to another path."
 
-repositoryDocumentPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
-repositoryDocumentPage repos repo database leases markdown revisionRef repositoryId requestedPath = do
+repositoryDocumentPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
+repositoryDocumentPage repos repo database leases refs markdown revisionRef repositoryId requestedPath = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases markdown noFilters
+  workspace <- loadWorkspace database leases refs markdown noFilters
   let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
       missing status heading message = render status heading $
         breadcrumb "/docs" "Documents" <> emptyState False heading message
@@ -1084,15 +1841,15 @@ repositoryDocumentPage repos repo database leases markdown revisionRef repositor
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Repository file</p><h1>" <>
           escape (lastPathPart path) <> "</h1></div><p class='record-meta'><code>" <> escape path <>
           "</code></p></header><article class='markdown paper'>" <>
-          renderWorkspaceMarkdown workspace (Just path) content <> "</article>"
+          renderWorkspaceMarkdownAt 1 workspace (Just path) content <> "</article>"
         Left message -> missing status422 "File cannot be shown" (escape message)
     _ -> pure (missing status404 "File not found"
       "Only tracked or unignored Markdown files in this checkout can be shown.")
 
-documentsPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
-documentsPage repos repo database leases markdown revisionRef repositoryId request = do
+documentsPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
+documentsPage repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases markdown noFilters
+  workspace <- loadWorkspace database leases refs markdown noFilters
   let needle = filterQuery (requestFilters request)
       matches row = case (needle, row) of
         (Nothing, _) -> True
@@ -1123,10 +1880,10 @@ documentsPage repos repo database leases markdown revisionRef repositoryId reque
               files "/file?path=")
   pure (html status200 (page revision repositoryId title repos repo workspace NavDocuments content))
 
-notFoundPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> IO Response
-notFoundPage repos repo database leases markdown revisionRef repositoryId = do
+notFoundPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
+notFoundPage repos repo database leases refs markdown revisionRef repositoryId = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases markdown noFilters
+  workspace <- loadWorkspace database leases refs markdown noFilters
   pure $ html status404 $ page revision repositoryId "Page not found" repos repo workspace NavRecord $
     breadcrumb "/" "Open work" <> emptyState False "Page not found" "This address is not part of the Gremlin workspace."
 
@@ -1141,26 +1898,67 @@ data Workspace = Workspace
   , workspaceTotalIssues :: !Int
   , workspaceArchivedIssues :: !Int
   , workspaceBacklogIssues :: !Int
+  , workspaceConfig :: !RepoConfig
+  , workspaceHealthGraph :: !HealthGraph
+  , workspaceHealthReport :: !HealthReport
+  , workspaceUnblocks :: !(Map.Map Text Int)
+  , workspaceBlockerCounts :: !(Map.Map Text Int)
+  , workspaceCommentCounts :: !(Map.Map Text Int)
   }
 
 -- Navigation counts honor the dashboard's filters so they match its listing.
-loadWorkspace :: Database -> [Lease] -> [Text] -> IssueFilters -> IO Workspace
-loadWorkspace database leases repositoryMarkdown filters = do
+loadWorkspace :: Database -> [Lease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
+loadWorkspace database leases refs repositoryMarkdown filters = do
   documents <- query database
     "SELECT id,path,COALESCE(title,'') FROM documents ORDER BY path" []
   tagCounts <- query database
     "SELECT t.tag,COUNT(*) FROM issue_tags t JOIN issues i ON i.id=t.issue_id WHERE i.removed_at IS NULL AND i.archived_at IS NULL AND i.status NOT IN ('done','cancelled') GROUP BY t.tag ORDER BY COUNT(*) DESC,t.tag" []
   activeIssueRows <- query database "SELECT id,title FROM issues WHERE removed_at IS NULL" []
-  let issueTitles = Map.fromList [(identifier, title) | [SqlText identifier, SqlText title] <- activeIssueRows]
+  commentCountRows <- query database "SELECT issue_id,COUNT(*) FROM issue_comments GROUP BY issue_id" []
+  cfg <- loadRepoConfig database
+  let totalLeaseRefs = length (filter (("refs/gremlin/leases/" `Text.isPrefixOf`) . fst) refs)
+  graph <- loadHealthGraphWithLeases database leases totalLeaseRefs
+  let report = analyzeHealth cfg graph
+      unblocks = computeUnblocksCounts graph
+      isDoneDep targetId = case Map.lookup targetId (healthGraphIssues graph) of
+        Just target -> not (healthIssueRemoved target) && healthIssueStatus target == "done"
+        Nothing -> False
+      blockerCounts = Map.fromList
+        [ (iid, count)
+        | (iid, issue) <- Map.toList (healthGraphIssues graph)
+        , not (healthIssueRemoved issue)
+        , healthIssueStatus issue `notElem` ["done", "cancelled"]
+        , let count = length (filter (not . isDoneDep) (healthIssueDependsOn issue))
+        , count > 0
+        ]
+      commentCounts = Map.fromList
+        [(iid, fromIntegral count) | [SqlText iid, SqlInteger count] <- commentCountRows]
+      issueTitles = Map.fromList [(identifier, title) | [SqlText identifier, SqlText title] <- activeIssueRows]
       claims = filter ((`Map.member` issueTitles) . leaseIssue) leases
       (filterSql, filterParameters) = issueFilterSql filters
-  counts <- query database
-    ("SELECT SUM(CASE WHEN archived_at IS NULL AND status NOT IN ('done','cancelled') THEN 1 ELSE 0 END)," <>
-     "SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END)," <>
-     "SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END)," <>
-     "SUM(CASE WHEN archived_at IS NULL AND status='backlog' THEN 1 ELSE 0 END) FROM issues WHERE removed_at IS NULL AND " <>
-     filterSql) filterParameters
-  let (openCount, totalCount, archivedCount, backlogCount) = case counts of
+  (openCount, totalCount, archivedCount, backlogCount) <- case parseQueryTagExpression (filterQuery filters) of
+    Just (Left _) -> pure (0, 0, 0, 0)
+    Just (Right expr) -> do
+      let matchingIssues =
+            [ issue
+            | issue <- Map.elems (healthGraphIssues graph)
+            , not (healthIssueRemoved issue)
+            , maybe True (`Set.member` healthIssueTags issue) (filterTag filters)
+            , matchesTagExpression (healthIssueTags issue) expr
+            ]
+          openC = length [() | i <- matchingIssues, not (healthIssueArchived i), healthIssueStatus i `notElem` ["done", "cancelled"]]
+          totalC = length [() | i <- matchingIssues, not (healthIssueArchived i)]
+          archC = length [() | i <- matchingIssues, healthIssueArchived i]
+          backC = length [() | i <- matchingIssues, not (healthIssueArchived i), healthIssueStatus i == "backlog"]
+      pure (openC, totalC, archC, backC)
+    Nothing -> do
+      counts <- query database
+        ("SELECT SUM(CASE WHEN archived_at IS NULL AND status NOT IN ('done','cancelled') THEN 1 ELSE 0 END)," <>
+         "SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END)," <>
+         "SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END)," <>
+         "SUM(CASE WHEN archived_at IS NULL AND status='backlog' THEN 1 ELSE 0 END) FROM issues WHERE removed_at IS NULL AND " <>
+         filterSql) filterParameters
+      pure $ case counts of
         [[openValue, totalValue, archivedValue, backlogValue]] ->
           (sqlCount openValue, sqlCount totalValue, sqlCount archivedValue, sqlCount backlogValue)
         _ -> (0, 0, 0, 0)
@@ -1175,6 +1973,12 @@ loadWorkspace database leases repositoryMarkdown filters = do
     , workspaceTotalIssues = totalCount
     , workspaceArchivedIssues = archivedCount
     , workspaceBacklogIssues = backlogCount
+    , workspaceConfig = cfg
+    , workspaceHealthGraph = graph
+    , workspaceHealthReport = report
+    , workspaceUnblocks = unblocks
+    , workspaceBlockerCounts = blockerCounts
+    , workspaceCommentCounts = commentCounts
     }
  where
   sqlCount (SqlInteger value) = fromIntegral value
@@ -1243,22 +2047,39 @@ page revision repositoryId title repos repo workspace location content =
   "</style><script src='/live.js' data-revision='" <> escape revision <>
   "' data-repository='" <> escape repositoryId <>
   "' defer></script></head><body><a class='skip-link' href='#main'>Skip to workspace</a>" <>
-  -- The narrow-screen navigation drawer works without JavaScript.
-  "<input type='checkbox' id='nav-toggle' class='nav-toggle' aria-label='Show navigation' aria-controls='sidebar'>" <>
+  -- The narrow-screen navigation drawer works without JavaScript via the checkbox,
+  -- while live.js wires the accessible button in topbar.
+  "<input type='checkbox' id='nav-toggle' class='nav-toggle' aria-hidden='true' tabindex='-1'>" <>
   topbar repos repo <> "<div class='app-layout'>" <>
   sidebar workspace location <> "<main id='main' class='workspace'>" <> content <>
-  "</main></div></body></html>"
+  "</main></div>" <> keyboardHelpDialog <> "</body></html>"
+
+keyboardHelpDialog :: Text
+keyboardHelpDialog =
+  "<div class='kbd-modal' id='kbd-modal' role='dialog' aria-modal='true' aria-labelledby='kbd-modal-title' hidden>" <>
+  "<div class='kbd-modal-card'><header><h2 id='kbd-modal-title'>Keyboard shortcuts</h2>" <>
+  "<button type='button' class='kbd-close' aria-label='Close keyboard shortcuts'>×</button></header>" <>
+  "<dl class='kbd-list'>" <>
+  "<div><dt><kbd>/</kbd></dt><dd>Focus filter input</dd></div>" <>
+  "<div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Move selection down / up in issue list</dd></div>" <>
+  "<div><dt><kbd>Enter</kbd></dt><dd>Open selected issue</dd></div>" <>
+  "<div><dt><kbd>n</kbd></dt><dd>Create a new issue</dd></div>" <>
+  "<div><dt><kbd>c</kbd></dt><dd>Focus comment box on an issue</dd></div>" <>
+  "<div><dt><kbd>?</kbd></dt><dd>Toggle this help dialog</dd></div>" <>
+  "<div><dt><kbd>Esc</kbd></dt><dd>Close dialogs, menus, or blur search</dd></div>" <>
+  "</dl></div></div>"
 
 topbar :: [WatchedRepo] -> Repository -> Text
 topbar repos repo =
-  "<header class='topbar'><a class='brand' href='/'><span class='brand-mark'>" <>
+  "<header class='topbar'><a class='brand' href='/' aria-label='Gremlin home'><span class='brand-mark'>" <>
   "<img src='/assets/gremlin-icon.png?v=2' alt=''></span>" <>
   "<span><strong>Gremlin</strong><small>" <> escape (repositoryName repo) <> "</small></span></a>" <>
   repositorySwitcher repos repo <>
-  "<div class='topbar-actions'><label class='nav-toggle-label' for='nav-toggle' aria-hidden='true'>" <>
-  "<span>☰</span>Menu</label><button class='theme-toggle' type='button' " <>
-  "aria-label='Use dark theme' title='Use dark theme'>☾</button>" <>
-  "<p class='live-indicator'><span></span><span class='live-label'>Local live view</span></p></div></header>"
+  "<div class='topbar-actions'><button type='button' class='nav-toggle-btn' aria-controls='sidebar' aria-expanded='false'>" <>
+  "<span aria-hidden='true'>☰</span>Menu</button>" <>
+  "<button class='kbd-help-btn' type='button' aria-label='Keyboard shortcuts' title='Keyboard shortcuts (?)'>?</button>" <>
+  "<button class='theme-toggle' type='button' aria-label='Use dark theme' title='Use dark theme'>☾</button>" <>
+  "<p class='live-indicator' aria-label='Local live view'><span></span><span class='live-label'>Local live view</span></p></div></header>"
 
 repositorySwitcher :: [WatchedRepo] -> Repository -> Text
 repositorySwitcher repos current =
@@ -1281,53 +2102,92 @@ sidebar :: Workspace -> NavLocation -> Text
 sidebar workspace location =
   "<aside class='sidebar' id='sidebar' aria-label='Repository navigation'>" <>
   "<nav class='primary-nav' aria-label='Views'>" <>
-  navLink (NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (workspaceOpenIssues workspace) <>
-  navLink (NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (workspaceBacklogIssues workspace) <>
-  navLink (NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (workspaceTotalIssues workspace) <>
-  navLink (NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (workspaceArchivedIssues workspace) <>
+  navLink (NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (tshow (workspaceOpenIssues workspace)) "" <>
+  navLink NavDecisions "/decisions" "Decisions" (tshow decisionCount) (if decisionCount > 0 then " nav-badge-warn" else "") <>
+  navLink (NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (tshow (workspaceBacklogIssues workspace)) "" <>
+  navLink (NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (tshow (workspaceTotalIssues workspace)) "" <>
+  navLink (NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (tshow (workspaceArchivedIssues workspace)) "" <>
+  navLink NavHealth "/health" "Health" healthBadgeText healthBadgeClass <>
   navLink NavDocuments "/docs" "Documents"
-    (length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace)) <> "</nav>" <>
+    (tshow (length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace))) "" <>
+  navLink NavRepo "/repo" "Repo & trust" "" "" <> "</nav>" <>
   "<section class='side-section claims'><div class='side-heading'><h2>Active claims</h2><span>" <>
   tshow (length (workspaceClaims workspace)) <> "</span></div>" <> compactClaims workspace <> "</section>" <>
   "<section class='side-section'><div class='side-heading'><h2>Open work by tag</h2>" <>
-  maybe "" (const ("<a href='" <> escape (issuesHref currentView filters {filterTag = Nothing}) <>
+  maybe "" (const ("<a href='" <> escape (issuesHref OpenIssues filters {filterTag = Nothing}) <>
     "'>clear</a>")) (filterTag filters) <> "</div>" <>
-  tagCloud currentView filters (workspaceTagCounts workspace) <> "</section></aside>"
+  tagCloud OpenIssues filters (workspaceTagCounts workspace) <> "</section></aside>"
  where
   filters = workspaceFilters workspace
-  currentView = case location of
-    NavIssues issueView -> issueView
-    _ -> OpenIssues
-  navLink target href label count =
+  summary = reportSummary (workspaceHealthReport workspace)
+  decisionCount = summaryDecisionsWaitingOnUser summary
+  healthIssuesCount = summaryErrors summary + summaryWarnings summary
+  healthBadgeText = if healthIssuesCount == 0 then "✓" else tshow healthIssuesCount
+  healthBadgeClass
+    | summaryErrors summary > 0 = " nav-badge-error"
+    | summaryWarnings summary > 0 = " nav-badge-warn"
+    | otherwise = " nav-badge-ok"
+  navLink target href label badgeText badgeClass =
     "<a class='nav-link' href='" <> escape href <> "'" <>
     (if location == target then " aria-current='page'" else "") <> "><span>" <> label <>
-    "</span><b>" <> tshow count <> "</b></a>"
+    "</span>" <> (if Text.null badgeText then "" else "<b class='" <> Text.strip badgeClass <> "'>" <> badgeText <> "</b>") <> "</a>"
 
-issueGroups :: [[SqlValue]] -> [[SqlValue]] -> Text
-issueGroups tagRows rows = foldMap issueGroup (groupBy (\left right -> rowStatus left == rowStatus right) rows)
+issueGroups :: Workspace -> Bool -> Map.Map Text [Text] -> [[SqlValue]] -> Text
+issueGroups workspace showHeading byIssue rows =
+  foldMap issueGroup (groupBy (\left right -> rowStatus left == rowStatus right) rows)
  where
-  byIssue = Map.fromListWith (<>)
-    [(identifier, [tag]) | [SqlText identifier, SqlText tag] <- tagRows]
   rowStatus = \case
     [_, _, _, SqlText status, _] -> status
     _ -> ""
   issueGroup [] = ""
   issueGroup members@(first : _) =
     let status = rowStatus first
+        headingHtml = if showHeading
+          then "<h2><i class='status-dot status-" <> statusClass status <> "'></i>" <>
+               escape (statusLabel status) <> "<b>" <> tshow (length members) <> "</b></h2>"
+          else ""
     in "<section class='status-group' id='status-" <> statusClass status <> "' data-live-key='group:" <>
-       statusClass status <> "'><h2><i class='status-dot status-" <> statusClass status <> "'></i>" <>
-       escape (statusLabel status) <> "<b>" <> tshow (length members) <> "</b></h2><div class='issue-list'>" <>
-       foldMap (issueCard byIssue) members <> "</div></section>"
+       statusClass status <> "'>" <> headingHtml <> "<div class='issue-list'>" <>
+       foldMap (issueCard workspace byIssue) members <> "</div></section>"
 
-issueCard :: Map.Map Text [Text] -> [SqlValue] -> Text
-issueCard byIssue [SqlText identifier, SqlText title, SqlText body, SqlText status, SqlText updated] =
-  "<article class='issue-card' data-live-key='issue:" <> escape identifier <> "'><div class='issue-card-main'>" <>
-  "<div class='issue-card-heading'>" <> statusBadge status <> "<h3><a href='/issue/" <> escape identifier <>
-  "'>" <> escape title <> "</a></h3></div><p>" <> escape (summarize (markdownPlainText body)) <>
-  "</p><div class='tag-row'>" <> foldMap tagPill (Map.findWithDefault [] identifier byIssue) <>
-  "</div></div><div class='issue-card-meta'><code>" <> escape (Text.take 8 identifier) <> "</code>" <>
-  timeElement displayDate updated <> "</div></article>"
-issueCard _ _ = ""
+issueFlatList :: Workspace -> Map.Map Text [Text] -> [[SqlValue]] -> Text
+issueFlatList workspace byIssue rows =
+  "<section class='status-group' id='status-impact' data-live-key='group:impact'><div class='issue-list'>" <>
+  foldMap (issueCard workspace byIssue) rows <> "</div></section>"
+
+issueCard :: Workspace -> Map.Map Text [Text] -> [SqlValue] -> Text
+issueCard workspace byIssue [SqlText identifier, SqlText title, SqlText body, SqlText status, SqlText updated] =
+  let sortedTags = sort (Map.findWithDefault [] identifier byIssue)
+      allLeases = workspaceClaims workspace
+      issueLeases = filter ((== identifier) . leaseIssue) allLeases
+      claimChips = foldMap (\lease ->
+        let contested = claimState allLeases lease /= "active"
+            cls = if contested then "card-chip chip-contested" else "card-chip chip-claim"
+        in "<span class='" <> cls <> "'><span class='claim-dot'></span>" <> escape (leaseAgentId lease) <>
+           (if contested then " · " <> escape (claimState allLeases lease) else "") <> "</span>") issueLeases
+      blockerCount = Map.findWithDefault 0 identifier (workspaceBlockerCounts workspace)
+      blockerChip = if blockerCount > 0 && status `notElem` ["done", "cancelled"]
+        then "<span class='card-chip chip-blocked'>Blocked by " <> tshow blockerCount <> "</span>"
+        else ""
+      unblocksCount = Map.findWithDefault 0 identifier (workspaceUnblocks workspace)
+      impactChip = if unblocksCount > 0
+        then "<span class='card-chip chip-impact'>Unblocks " <> tshow unblocksCount <> "</span>"
+        else ""
+      commentCount = Map.findWithDefault 0 identifier (workspaceCommentCounts workspace)
+      commentChip = if commentCount > 0
+        then "<span class='card-chip chip-comments'>" <> tshow commentCount <>
+             (if commentCount == 1 then " comment" else " comments") <> "</span>"
+        else ""
+      signals = claimChips <> blockerChip <> impactChip <> commentChip
+      tagHtml = foldMap tagPill sortedTags
+      footerHtml = if Text.null signals && Text.null tagHtml then "" else
+        "<div class='tag-row'>" <> signals <> tagHtml <> "</div>"
+  in "<article class='issue-card' data-live-key='issue:" <> escape identifier <> "'><div class='issue-card-main'>" <>
+     "<div class='issue-card-heading'>" <> statusBadge status <> "<h3><a href='/issue/" <> escape identifier <>
+     "'>" <> escape title <> "</a></h3></div><p>" <> escape (summarize (markdownPlainText body)) <>
+     "</p>" <> footerHtml <> "</div><div class='issue-card-meta'><code>" <> escape (Text.take 8 identifier) <> "</code>" <>
+     timeElement displayDate updated <> "</div></article>"
+issueCard _ _ _ = ""
 
 summarize :: Text -> Text
 summarize compact =
@@ -1372,11 +2232,6 @@ tagCloud issueView filters rows =
        "'><span>" <> escape name <> "</span><b>" <> tshow count <> "</b></a>"
   tag _ = ""
 
-tagLinks :: [[SqlValue]] -> Text
-tagLinks [] = ""
-tagLinks rows = "<div class='tag-row record-tags'>" <>
-  foldMap (\case [SqlText tag] -> tagPill tag; _ -> "") rows <> "</div>"
-
 tagPill :: Text -> Text
 tagPill tag = "<a class='tag-pill' href='/?tag=" <> urlComponent tag <> "'>" <> escape tag <> "</a>"
 
@@ -1418,11 +2273,11 @@ renderRepositoryState branch commit dirty
 issueActions :: Text -> Text -> Text -> Text -> Bool -> Maybe FormFailure -> Text
 issueActions csrf commentAction rejectAction status archived failure
   | archived = "<section class='issue-actions' data-live-key='issue-actions'><h2>Archived issue</h2>" <>
-      "<p>Unarchive this issue from the CLI before adding responses.</p>" <>
-      maybe "" unsentResponse failure <> "</section>"
+      "<p>Unarchive this issue above before adding responses.</p>" <>
+      maybe "" unsentResponse (mfilter (\f -> failureAction f `elem` ["comment", "reject"]) failure) <> "</section>"
   | otherwise =
       "<section class='issue-actions' data-live-key='issue-actions'><h2>Respond</h2>" <>
-      maybe "" failureNotice (mfilter ((/= "reject") . failureAction) failure) <>
+      maybe "" failureNotice (mfilter ((== "comment") . failureAction) failure) <>
       "<form method='post' data-live-key='comment-form'>" <> hiddenField "csrf" csrf <>
       hiddenField "action_id" (actionId "comment" commentAction) <> hiddenField "action" "comment" <>
       "<label for='comment-body'>Add a comment</label>" <>
@@ -1487,7 +2342,7 @@ commentList workspace rows = "<div class='comment-list'>" <> foldMap comment row
   comment [SqlText identifier, SqlText body, SqlText actor, agentId, SqlText created] =
     "<article class='comment' data-live-key='comment:" <> escape identifier <> "'><header><strong>" <>
     escape (displayActor actor agentId) <> "</strong>" <> timeElement displayTimestamp created <>
-    "</header><div class='markdown'>" <> renderWorkspaceMarkdown workspace Nothing body <> "</div></article>"
+    "</header><div class='markdown'>" <> renderWorkspaceMarkdownAt 2 workspace Nothing body <> "</div></article>"
   comment _ = ""
   displayActor actor agentId
     | actor == "user" = "User"
@@ -1532,14 +2387,6 @@ relationLabel outgoingDirection kind = case (kind, outgoingDirection) of
   ("references", False) -> (6, "Referenced by")
   (_, True) -> (7, kind)
   (_, False) -> (8, kind <> " (incoming)")
-
-anchorList :: [[SqlValue]] -> Text
-anchorList rows = "<div class='anchor-list'>" <> foldMap anchor rows <> "</div>"
- where
-  anchor [SqlText path, SqlText snippet, SqlText predicate] =
-    "<article><header><code>" <> escape path <> "</code><span>must be " <>
-    escape predicate <> "</span></header><pre>" <> escape snippet <> "</pre></article>"
-  anchor _ = ""
 
 breadcrumb :: Text -> Text -> Text
 breadcrumb href label = "<nav class='breadcrumb'><a href='" <> href <> "'>← " <> escape label <> "</a></nav>"
@@ -1650,18 +2497,21 @@ data MarkdownListMarker = MarkdownListMarker
 
 data TableAlignment = AlignDefault | AlignLeft | AlignCenter | AlignRight
 
-renderWorkspaceMarkdown :: Workspace -> Maybe Text -> Text -> Text
-renderWorkspaceMarkdown workspace basePath =
-  renderMarkdownWith (workspaceMarkdownLink workspace basePath)
+renderWorkspaceMarkdownAt :: Int -> Workspace -> Maybe Text -> Text -> Text
+renderWorkspaceMarkdownAt headingOffset workspace basePath =
+  renderMarkdownWithOffset headingOffset (workspaceMarkdownLink workspace basePath)
 
 renderMarkdownWith :: MarkdownLinkResolver -> Text -> Text
-renderMarkdownWith resolve input = LazyText.toStrict . Builder.toLazyText $
-  renderBlocks resolve (Text.lines input)
+renderMarkdownWith = renderMarkdownWithOffset 0
 
-renderBlocks :: MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderBlocks _ [] = mempty
-renderBlocks resolve (line : rest)
-  | Text.null (Text.strip line) = renderBlocks resolve rest
+renderMarkdownWithOffset :: Int -> MarkdownLinkResolver -> Text -> Text
+renderMarkdownWithOffset headingOffset resolve input = LazyText.toStrict . Builder.toLazyText $
+  renderBlocks headingOffset resolve (Text.lines input)
+
+renderBlocks :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
+renderBlocks _ _ [] = mempty
+renderBlocks offset resolve (line : rest)
+  | Text.null (Text.strip line) = renderBlocks offset resolve rest
   | Just fence <- markdownFence line =
       let (codeLines, remaining) = break (closesFence fence) rest
           afterFence = case remaining of [] -> []; _ : more -> more
@@ -1671,40 +2521,40 @@ renderBlocks resolve (line : rest)
             textBuilder " data-language='" <> escapedBuilder language <> textBuilder "'"
       in textBuilder "<pre><code" <> languageAttr <> textBuilder ">" <>
          escapedBuilder (Text.intercalate "\n" codeLines) <>
-         textBuilder "</code></pre>" <> renderBlocks resolve afterFence
+         textBuilder "</code></pre>" <> renderBlocks offset resolve afterFence
   | Just (level, heading) <- markdownHeading line =
-      headingBuilder resolve level heading <> renderBlocks resolve rest
+      headingBuilder resolve (min 6 (level + offset)) heading <> renderBlocks offset resolve rest
   | next : more <- rest
   , not (startsBlock line)
   , Just level <- markdownSetext next =
-      headingBuilder resolve level (Text.strip line) <> renderBlocks resolve more
+      headingBuilder resolve (min 6 (level + offset)) (Text.strip line) <> renderBlocks offset resolve more
   | delimiter : more <- rest
   , Just headings <- markdownTableRow line
   , Just alignments <- markdownTableDelimiter delimiter
   , length headings == length alignments =
       let (bodyLines, remaining) = span (maybe False (const True) . markdownTableRow) more
           bodyRows = [cells | Just cells <- map markdownTableRow bodyLines]
-      in renderTable resolve headings alignments bodyRows <> renderBlocks resolve remaining
-  | isRule line = textBuilder "<hr>" <> renderBlocks resolve rest
+      in renderTable resolve headings alignments bodyRows <> renderBlocks offset resolve remaining
+  | isRule line = textBuilder "<hr>" <> renderBlocks offset resolve rest
   | isBlockquote line =
       let (quoted, remaining) = span isBlockquote (line : rest)
-      in textBuilder "<blockquote>" <> renderBlocks resolve (map unquoteLine quoted) <>
-         textBuilder "</blockquote>" <> renderBlocks resolve remaining
+      in textBuilder "<blockquote>" <> renderBlocks offset resolve (map unquoteLine quoted) <>
+         textBuilder "</blockquote>" <> renderBlocks offset resolve remaining
   | Just marker <- markdownListMarker line
   , listIndent marker <= 3 =
       let (items, remaining) = collectListItems marker rest
-      in renderList resolve marker items <> renderBlocks resolve remaining
+      in renderList offset resolve marker items <> renderBlocks offset resolve remaining
   | isIndentedCode line =
       let (codeLines, remaining) = span
             (\candidate -> Text.null (Text.strip candidate) || isIndentedCode candidate)
             (line : rest)
       in textBuilder "<pre><code>" <>
          escapedBuilder (Text.intercalate "\n" (map dropCodeIndent codeLines)) <>
-         textBuilder "</code></pre>" <> renderBlocks resolve remaining
+         textBuilder "</code></pre>" <> renderBlocks offset resolve remaining
   | otherwise =
       let (paragraph, remaining) = span (not . startsBlock) (line : rest)
       in textBuilder "<p>" <> renderInlineBuilder resolve True (paragraphText paragraph) <>
-         textBuilder "</p>" <> renderBlocks resolve remaining
+         textBuilder "</p>" <> renderBlocks offset resolve remaining
 
 headingBuilder :: MarkdownLinkResolver -> Int -> Text -> Builder.Builder
 headingBuilder resolve level heading =
@@ -1911,22 +2761,22 @@ collectListItems first = go [listBody first] (listContentIndent first) []
             go (Text.drop contentIndent line : current) contentIndent completed rest
         | otherwise -> (reverse (reverse current : completed), remaining)
 
-renderList :: MarkdownLinkResolver -> MarkdownListMarker -> [[Text]] -> Builder.Builder
-renderList resolve marker items =
+renderList :: Int -> MarkdownLinkResolver -> MarkdownListMarker -> [[Text]] -> Builder.Builder
+renderList offset resolve marker items =
   let (opening, closing) = case listKind marker of
         UnorderedList -> (textBuilder "<ul>", textBuilder "</ul>")
         OrderedList ->
           let startAttr = if listStart marker == 1 then mempty else
                 textBuilder " start='" <> textBuilder (tshow (listStart marker)) <> textBuilder "'"
           in (textBuilder "<ol" <> startAttr <> textBuilder ">", textBuilder "</ol>")
-  in opening <> foldMap (renderListItem resolve) items <> closing
+  in opening <> foldMap (renderListItem offset resolve) items <> closing
 
-renderListItem :: MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderListItem resolve rawLines =
+renderListItem :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
+renderListItem offset resolve rawLines =
   let lines' = dropTrailingBlank rawLines
       contents = case lines' of
         [one] -> renderTaskOrInline resolve one
-        _ -> renderBlocks resolve lines'
+        _ -> renderBlocks offset resolve lines'
   in textBuilder "<li>" <> contents <> textBuilder "</li>"
 
 renderTaskOrInline :: MarkdownLinkResolver -> Text -> Builder.Builder
@@ -2257,7 +3107,7 @@ browserRevision watched = do
   encodeBase64Url <$> sha256 (Text.encodeUtf8 (Text.intercalate "\NUL"
     (map (uncurry (<>)) refTips <> fileStamps)))
 
-withLiveState :: WatchedRepo -> (Database -> [Lease] -> [Text] -> IO a) -> IO a
+withLiveState :: WatchedRepo -> (TrustContext -> [(Text, Text)] -> Database -> [Lease] -> [Text] -> IO a) -> IO a
 withLiveState watched action = do
   let repo = watchedRepository watched
       identity = watchedIdentity watched
@@ -2283,7 +3133,7 @@ withLiveState watched action = do
     withLiveStateDatabase repo context $ \_ database -> do
       leases <- activeLeasesCached (watchedLeaseCache watched) repo context
       markdown <- cachedMarkdownInventory (watchedFiles watched) (repositoryMarkdownFiles repo)
-      action database leases markdown
+      action context refs database leases markdown
 
 withLiveStateDatabase :: Repository -> TrustContext ->
   (TrustContext -> Database -> IO a) -> IO a
@@ -2358,23 +3208,31 @@ styles = Text.unlines
   , "@font-face{font-family:'Pagella';src:url('/assets/pagella-regular.woff2?v=3') format('woff2');font-style:normal;font-weight:400;font-display:swap}"
   , "@font-face{font-family:'Pagella';src:url('/assets/pagella-bold.woff2?v=3') format('woff2');font-style:normal;font-weight:700;font-display:swap}"
   , "@font-face{font-family:'Pagella';src:url('/assets/pagella-italic.woff2?v=3') format('woff2');font-style:italic;font-weight:400;font-display:swap}"
-  , ":root,:root[data-theme='light']{color-scheme:light;--paper:#f6f1e7;--paper-deep:#eee6d7;--surface:#fffdf8;--ink:#231f20;--muted:#6d655f;--faint:#948b82;--rule:#d7cdbc;--accent:#8f2d24;--accent-soft:#ead7d0;--focus:#126b83;--green:#2e6a4f;--amber:#8b5b12;--blue:#315d83;--topbar-fill:color-mix(in srgb,var(--paper) 92%,transparent);--mark-fill:var(--accent);--mark-ink:#fff;--mark-shadow:none;--live-halo:#45a06f22;--nav-hover:var(--surface);--tag-active-border:var(--accent);--tag-active-bg:var(--accent-soft);--tag-active-ink:var(--accent);--selected-shadow:0 1px 2px #30180d18;--card-shadow:0 2px 10px #49311a08;--card-hover-border:#b9aa93;--card-hover-shadow:0 7px 24px #49311a10;--tag-hover-bg:var(--accent-soft);--tag-hover-ink:var(--accent);--status-progress-bg:#dce8f2;--status-progress-ink:var(--blue);--status-ready-bg:#dfece3;--status-ready-ink:var(--green);--status-blocked-bg:#f3e4c9;--status-blocked-ink:var(--amber);--status-backlog-bg:#e8e3dc;--status-backlog-ink:var(--muted);--status-done-bg:#e1e7df;--status-done-ink:#4f6553;--status-cancelled-bg:#eee1df;--status-cancelled-ink:#80544d;--empty-bg:#dfece3;--empty-ink:var(--green);--quote-rule:var(--accent);--sans:Inter,'Helvetica Neue',Arial,sans-serif;--serif:'Pagella',Palatino,'Book Antiqua',Georgia,serif;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}"
+  , ":root,:root[data-theme='light']{color-scheme:light;--paper:#f6f1e7;--paper-deep:#eee6d7;--surface:#fffdf8;--ink:#231f20;--muted:#6d655f;--faint:#736c65;--rule:#d7cdbc;--accent:#8f2d24;--accent-soft:#ead7d0;--focus:#126b83;--green:#2e6a4f;--amber:#8b5b12;--blue:#315d83;--topbar-fill:color-mix(in srgb,var(--paper) 92%,transparent);--mark-fill:var(--accent);--mark-ink:#fff;--mark-shadow:none;--live-halo:#45a06f22;--nav-hover:var(--surface);--tag-active-border:var(--accent);--tag-active-bg:var(--accent-soft);--tag-active-ink:var(--accent);--selected-shadow:0 1px 2px #30180d18;--card-shadow:0 2px 10px #49311a08;--card-hover-border:#b9aa93;--card-hover-shadow:0 7px 24px #49311a10;--tag-hover-bg:var(--accent-soft);--tag-hover-ink:var(--accent);--status-progress-bg:#dce8f2;--status-progress-ink:var(--blue);--status-ready-bg:#dfece3;--status-ready-ink:var(--green);--status-blocked-bg:#f3e4c9;--status-blocked-ink:var(--amber);--status-backlog-bg:#e8e3dc;--status-backlog-ink:var(--muted);--status-done-bg:#e1e7df;--status-done-ink:#4f6553;--status-cancelled-bg:#eee1df;--status-cancelled-ink:#80544d;--empty-bg:#dfece3;--empty-ink:var(--green);--quote-rule:var(--accent);--sans:Inter,'Helvetica Neue',Arial,sans-serif;--serif:'Pagella',Palatino,'Book Antiqua',Georgia,serif;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}"
   , "*{box-sizing:border-box}html{background:var(--paper);scroll-behavior:smooth}body{margin:0;color:var(--ink);font:16px/1.5 var(--sans);text-rendering:optimizeLegibility}a{color:inherit}.skip-link{position:fixed;z-index:100;left:1rem;top:.5rem;transform:translateY(-160%);background:var(--ink);color:var(--paper);padding:.6rem 1rem}.skip-link:focus{transform:none}:focus-visible{outline:3px solid var(--focus);outline-offset:3px}"
-  , ".topbar{position:sticky;top:0;z-index:20;height:68px;display:grid;grid-template-columns:280px minmax(0,1fr) auto;align-items:center;gap:1.5rem;padding:0 1.5rem;border-bottom:1px solid var(--rule);background:var(--topbar-fill);backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:.7rem;text-decoration:none}.brand-mark{display:grid;place-items:center;width:44px;height:44px;background:transparent}.brand-mark img{display:block;width:44px;height:44px;object-fit:contain}.brand strong,.brand small{display:block}.brand strong{font:700 1rem var(--serif);letter-spacing:.01em}.brand small{max-width:190px;color:var(--muted);font-size:.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.repo-path{margin:0;color:var(--muted);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.topbar-actions{display:flex;align-items:center;gap:.8rem}.theme-toggle{display:grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--rule);border-radius:50%;background:var(--surface);color:var(--muted);font:1rem/1 var(--sans);cursor:pointer}.theme-toggle:hover{border-color:var(--amber);color:var(--amber)}.live-indicator{display:flex;align-items:center;gap:.45rem;margin:0;color:var(--muted);font-size:.78rem}.live-indicator span{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px var(--live-halo)}.nav-toggle,.nav-toggle-label{display:none}"
+  , ".topbar{position:sticky;top:0;z-index:20;height:68px;display:grid;grid-template-columns:280px minmax(0,1fr) auto;align-items:center;gap:1.5rem;padding:0 1.5rem;border-bottom:1px solid var(--rule);background:var(--topbar-fill);backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:.7rem;text-decoration:none}.brand-mark{display:grid;place-items:center;width:44px;height:44px;background:transparent}.brand-mark img{display:block;width:44px;height:44px;object-fit:contain}.brand strong,.brand small{display:block}.brand strong{font:700 1rem var(--serif);letter-spacing:.01em}.brand small{max-width:190px;color:var(--muted);font-size:.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.repo-path{margin:0;color:var(--muted);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.topbar-actions{display:flex;align-items:center;gap:.65rem}.theme-toggle,.kbd-help-btn{display:grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--rule);border-radius:50%;background:var(--surface);color:var(--muted);font:700 .88rem/1 var(--sans);cursor:pointer}.theme-toggle{font-size:1rem;font-weight:400}.theme-toggle:hover,.kbd-help-btn:hover{border-color:var(--amber);color:var(--amber)}.live-indicator{display:flex;align-items:center;gap:.45rem;margin:0;color:var(--muted);font-size:.78rem}.live-indicator span{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px var(--live-halo)}.nav-toggle,.nav-toggle-btn{display:none}"
   , ".app-layout{display:grid;grid-template-columns:280px minmax(0,1fr);min-height:calc(100vh - 68px)}.sidebar{position:sticky;top:68px;align-self:start;height:calc(100vh - 68px);overflow:auto;padding:1.35rem 1rem 3rem 1.5rem;border-right:1px solid var(--rule);background:var(--paper-deep)}.workspace{min-width:0;width:min(1100px,100%);margin:0 auto;padding:clamp(1.5rem,4vw,4rem)}"
-  , ".primary-nav{display:grid;gap:.25rem}.nav-link{display:flex;justify-content:space-between;align-items:center;padding:.6rem .7rem;border-radius:7px;text-decoration:none;font-weight:650}.nav-link:hover{background:var(--nav-hover)}.nav-link[aria-current='page']{background:var(--surface);box-shadow:inset 3px 0 var(--accent),var(--card-shadow)}.nav-link b,.side-heading span{min-width:1.65rem;padding:.1rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.75rem}.side-section{margin-top:1.75rem}.side-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.65rem}.side-heading h2{margin:0;color:var(--muted);font-size:.75rem;letter-spacing:.11em;text-transform:uppercase}.side-heading a{color:var(--accent);font-size:.75rem}.tag-cloud{display:flex;flex-wrap:wrap;gap:.38rem}.tag-filter{display:inline-flex;gap:.4rem;align-items:center;padding:.28rem .5rem;border:1px solid var(--rule);border-radius:5px;background:color-mix(in srgb,var(--surface) 55%,transparent);text-decoration:none;font-size:.8rem}.tag-filter b{color:var(--muted);font-size:.75rem}.tag-filter:hover,.tag-filter.selected{border-color:var(--tag-active-border);background:var(--tag-active-bg);color:var(--tag-active-ink)}.more-tags{margin-top:.6rem}.more-tags summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.8rem;font-weight:650}.more-tags summary:hover{color:var(--accent)}.more-tags summary b{font-weight:500}.more-tags .tag-cloud{margin-top:.55rem}"
-  , ".document-section{margin-top:2rem}.section-heading{display:flex;align-items:center;gap:.6rem}.section-heading h2{margin:0;font:700 1.35rem var(--serif)}.section-heading span{min-width:1.65rem;padding:.1rem .45rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.75rem}.section-note{margin:.25rem 0 .9rem;color:var(--muted);font-size:.85rem}.document-tree{padding:.75rem 1rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface)}.document-tree ul{list-style:none;margin:0;padding:0 0 0 1rem}.document-tree>ul{padding:0}.document-tree li{margin:.1rem 0}.document-tree summary{cursor:pointer;padding:.25rem 0;color:var(--muted);font-size:.85rem;font-weight:650}.document-tree summary::marker{color:var(--faint)}.document-tree a{display:flex;flex-wrap:wrap;align-items:baseline;gap:.1rem .6rem;padding:.3rem .45rem;border-radius:5px;color:var(--ink);text-decoration:none;font-size:.95rem;overflow-wrap:anywhere}.document-tree a code{color:var(--muted);font:.75rem var(--mono)}.document-tree a:hover{color:var(--accent);background:var(--nav-hover)}.claim-list{list-style:none;margin:0;padding:0}.claim-list li{display:flex;gap:.5rem;align-items:flex-start;margin:.65rem 0}.claim-list a{min-width:0;text-decoration:none}.claim-list strong,.claim-list small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.claim-list strong{font-size:.8rem}.claim-list a:hover strong{color:var(--accent)}.claim-list small{color:var(--muted);font-size:.75rem}.claim-dot{flex:0 0 auto;width:7px;height:7px;margin-top:.35rem;border-radius:50%;background:var(--green)}"
-  , ".workspace-heading{margin-bottom:1.25rem}.eyebrow{margin:0 0 .45rem;color:var(--accent);font-size:.75rem;font-weight:750;letter-spacing:.12em;text-transform:uppercase}.workspace-heading h1,.record-header h1{margin:0;font:700 clamp(2rem,4vw,3.25rem)/1.02 var(--serif);letter-spacing:-.035em;text-wrap:balance;overflow-wrap:anywhere}.list-filter{display:flex;gap:.5rem;margin-bottom:1rem}.list-filter input{flex:1;min-width:0;padding:.6rem .8rem;border:1px solid var(--rule);border-radius:8px;background:var(--surface);color:var(--ink);font:1rem var(--sans)}.list-filter input:focus{border-color:var(--focus)}.list-filter button{padding:.55rem .9rem;border:1px solid var(--rule);border-radius:8px;background:var(--paper-deep);color:var(--ink);font:650 .85rem var(--sans);cursor:pointer}.list-filter button:hover{border-color:var(--card-hover-border)}.result-summary{margin:-.25rem 0 1rem;color:var(--muted);font-size:.85rem}.result-summary a,.empty-state a{color:var(--accent)}.status-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));margin-bottom:.5rem;border-block:1px solid var(--rule)}.status-summary a{display:flex;align-items:baseline;gap:.55rem;padding:.75rem 1rem;border-right:1px solid var(--rule);text-decoration:none}.status-summary a:last-child{border-right:0}.status-summary a:hover{background:var(--nav-hover)}.status-summary strong{font:700 1.55rem var(--serif)}.status-summary span{display:flex;align-items:center;gap:.4rem;color:var(--muted);font-size:.8rem}"
-  , ".status-group{margin-top:1.75rem;scroll-margin-top:84px}.status-group h2{display:flex;align-items:center;gap:.5rem;margin:0 0 .7rem;font:700 1rem var(--sans)}.status-group h2 b,.detail-section>h2 b,.relation-groups dt b{min-width:1.6rem;padding:.05rem .45rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);text-align:center;font-size:.75rem;font-weight:650;letter-spacing:0;text-transform:none}.status-dot{display:inline-block;flex:0 0 auto;width:9px;height:9px;border-radius:50%}.status-dot.status-in-progress{background:var(--status-progress-ink)}.status-dot.status-ready{background:var(--status-ready-ink)}.status-dot.status-blocked{background:var(--status-blocked-ink)}.status-dot.status-backlog{background:var(--status-backlog-ink)}.status-dot.status-done{background:var(--status-done-ink)}.status-dot.status-cancelled,.status-dot.status-unknown{background:var(--status-cancelled-ink)}.issue-list{display:grid;gap:.7rem}.issue-card{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1rem;padding:1.1rem 1.2rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface);box-shadow:var(--card-shadow)}.issue-card:hover{border-color:var(--card-hover-border);box-shadow:var(--card-hover-shadow)}.issue-card-heading{display:flex;align-items:baseline;gap:.65rem}.issue-card h3{margin:0;font:700 1.25rem/1.2 var(--serif);overflow-wrap:anywhere}.issue-card h3 a{text-decoration:none}.issue-card h3 a::after{content:'';position:absolute;inset:0;border-radius:10px}.issue-card h3 a:focus-visible{outline:none}.issue-card:has(h3 a:focus-visible){outline:3px solid var(--focus);outline-offset:3px}.issue-card:hover h3 a{color:var(--accent)}.issue-card p{max-width:76ch;margin:.45rem 0 .7rem;color:var(--muted);font:1rem/1.45 var(--serif);overflow-wrap:anywhere}.issue-card p:empty{display:none}.issue-card-meta{display:flex;flex-direction:column;align-items:end;justify-content:space-between;gap:.5rem;color:var(--faint);font-size:.75rem;white-space:nowrap}.issue-card-meta code{font-family:var(--mono)}.tag-row{display:flex;flex-wrap:wrap;gap:.35rem}.tag-pill{position:relative;z-index:1;padding:.17rem .5rem;border-radius:999px;background:var(--paper-deep);color:var(--muted);text-decoration:none;font-size:.75rem}.tag-pill:hover{background:var(--tag-hover-bg);color:var(--tag-hover-ink)}.status{display:inline-flex;align-items:center;flex:0 0 auto;width:max-content;padding:.12rem .45rem;border-radius:4px;font-size:.75rem;font-weight:700;letter-spacing:.01em;white-space:nowrap}.status-in-progress{background:var(--status-progress-bg);color:var(--status-progress-ink)}.status-ready{background:var(--status-ready-bg);color:var(--status-ready-ink)}.status-blocked{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.status-backlog{background:var(--status-backlog-bg);color:var(--status-backlog-ink)}.status-done{background:var(--status-done-bg);color:var(--status-done-ink)}.status-cancelled{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.status-archived{background:var(--paper-deep);color:var(--muted)}"
-  , ".breadcrumb{margin-bottom:2rem}.breadcrumb a{color:var(--muted);text-decoration:none;font-size:.85rem}.breadcrumb a:hover{color:var(--accent)}.record-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:.75rem 1rem;margin-bottom:1.5rem}.record-title{min-width:0}.record-header h1{font-size:clamp(2rem,4vw,3rem)}.record-status{display:flex;flex-wrap:wrap;justify-content:end;gap:.35rem;margin-top:.3rem}.record-tags,.record-meta,.record-claims{grid-column:1/-1}.record-meta{display:flex;flex-wrap:wrap;gap:.3rem 1.1rem;margin:0;color:var(--muted);font-size:.85rem}.record-meta code{font:.8rem var(--mono);overflow-wrap:anywhere}.record-claims{list-style:none;margin:0;padding:0;font-size:.85rem}.record-claims li{display:flex;align-items:center;gap:.45rem;margin:.2rem 0}.record-claims .claim-dot{margin:0}.paper{padding:clamp(1.4rem,3.5vw,3rem);border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 12px 40px #49311a0b}.detail-section{margin-top:1rem;padding:1.1rem 1.2rem;border:1px solid var(--rule);border-radius:9px;background:color-mix(in srgb,var(--surface) 72%,transparent)}.detail-section>h2{display:flex;align-items:center;gap:.5rem;margin:0 0 .85rem;color:var(--muted);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase}.relation-groups{margin:0}.relation-groups>div+div{margin-top:.9rem}.relation-groups dt{display:flex;align-items:center;gap:.45rem;margin-bottom:.35rem;font-size:.85rem;font-weight:700}.relation-groups dd{margin:0}.relation-groups ul{list-style:none;margin:0;padding:0}.relation-groups a{display:flex;align-items:baseline;gap:.6rem;padding:.35rem .45rem;border-radius:6px;text-decoration:none}.relation-groups a:hover{background:var(--nav-hover)}.relation-groups a span:not(.status){flex:1;min-width:0;font:1rem/1.35 var(--serif);overflow-wrap:anywhere}.relation-groups a:hover span:not(.status){color:var(--accent)}.relation-groups code{color:var(--faint);font:.75rem var(--mono)}"
-  , ".markdown{font:1.08rem/1.72 var(--serif);overflow-wrap:anywhere}.markdown>:is(p,ul,ol,blockquote,h1,h2,h3,h4,h5,h6){max-width:72ch}.markdown>*:first-child{margin-top:0}.markdown>*:last-child{margin-bottom:0}.markdown h1,.markdown h2,.markdown h3,.markdown h4{font-family:var(--sans);line-height:1.16;letter-spacing:-.025em;scroll-margin-top:90px}.markdown h1{font-size:2rem}.markdown h2{margin:2.2rem 0 .8rem;padding-top:.4rem;border-top:1px solid var(--rule);font-size:1.48rem}.markdown h3{margin:1.7rem 0 .6rem;font-size:1.16rem}.markdown p{margin:.85rem 0}.markdown ul,.markdown ol{padding-left:1.35rem}.markdown li{margin:.3rem 0}.markdown blockquote{margin:1.3rem 0;padding:.1rem 0 .1rem 1.1rem;border-left:3px solid var(--quote-rule);color:var(--muted)}.markdown pre{overflow:auto;margin:1.15rem 0;padding:1rem 1.1rem;border:1px solid var(--rule);border-radius:7px;background:var(--paper-deep);font:13px/1.55 var(--mono);tab-size:2}.markdown code{font:.82em var(--mono)}.markdown p code,.markdown li code{padding:.08em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep)}.markdown a{color:var(--accent);text-underline-offset:.14em}.markdown hr{margin:2rem 0;border:0;border-top:1px solid var(--rule)}.markdown img{display:block;max-width:100%;height:auto;margin:1rem auto;border-radius:6px}.markdown .image-reference{color:var(--muted);font-style:italic}.table-scroll{max-width:100%;overflow-x:auto;margin:1.25rem 0;border:1px solid var(--rule);border-radius:7px}.markdown table{width:100%;border-collapse:collapse;overflow-wrap:normal;background:var(--surface);font:.82rem/1.45 var(--sans)}.markdown th,.markdown td{min-width:7rem;padding:.58rem .7rem;border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.markdown th:last-child,.markdown td:last-child{border-right:0}.markdown tbody tr:last-child td{border-bottom:0}.markdown th{background:var(--paper-deep);font-weight:750}.markdown .align-center{text-align:center}.markdown .align-right{text-align:right}.source-link{border-bottom:1px dotted var(--rule)}.source-link code{color:var(--muted)}.comment-list{display:grid;gap:.65rem}.comment{padding:.85rem 1rem;border-left:3px solid var(--rule);background:var(--surface)}.comment .markdown{font-size:.95rem}.comment header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .75rem;margin-bottom:.35rem}.comment header strong{font:700 .8rem var(--mono)}.comment header time{color:var(--muted);font-size:.8rem}.anchor-list{display:grid;gap:.7rem}.anchor-list article{padding:.8rem;border:1px solid var(--rule);background:var(--surface)}.anchor-list header{display:flex;justify-content:space-between;gap:1rem;color:var(--muted);font-size:.75rem}.anchor-list pre{overflow:auto;white-space:pre-wrap;font:12px/1.45 var(--mono)}"
+  , ".primary-nav{display:grid;gap:.2rem}.nav-link{display:flex;justify-content:space-between;align-items:center;padding:.55rem .7rem;border-radius:7px;text-decoration:none;font-weight:650;font-size:.94rem}.nav-link:hover{background:var(--nav-hover)}.nav-link[aria-current='page']{background:var(--surface);box-shadow:inset 3px 0 var(--accent),var(--card-shadow)}.nav-link b,.side-heading span{min-width:1.65rem;padding:.1rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.75rem}.nav-link b.nav-badge-warn{border-color:color-mix(in srgb,var(--status-blocked-ink) 45%,transparent);background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.nav-link b.nav-badge-error{border-color:color-mix(in srgb,var(--status-cancelled-ink) 45%,transparent);background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.nav-link b.nav-badge-ok{border-color:color-mix(in srgb,var(--status-ready-ink) 40%,transparent);background:var(--status-ready-bg);color:var(--status-ready-ink)}.side-section{margin-top:1.75rem}.side-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.65rem}.side-heading h2{margin:0;color:var(--muted);font-size:.75rem;letter-spacing:.11em;text-transform:uppercase}.side-heading a{color:var(--accent);font-size:.75rem}.tag-cloud{display:flex;flex-wrap:wrap;gap:.38rem}.tag-filter{display:inline-flex;gap:.4rem;align-items:center;padding:.28rem .5rem;border:1px solid var(--rule);border-radius:5px;background:color-mix(in srgb,var(--surface) 55%,transparent);text-decoration:none;font-size:.8rem}.tag-filter b{color:var(--muted);font-size:.75rem}.tag-filter:hover,.tag-filter.selected{border-color:var(--tag-active-border);background:var(--tag-active-bg);color:var(--tag-active-ink)}.more-tags{margin-top:.6rem}.more-tags summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.8rem;font-weight:650}.more-tags summary:hover{color:var(--accent)}.more-tags summary b{font-weight:500}.more-tags .tag-cloud{margin-top:.55rem}"
+  , ".document-section{margin-top:2rem}.section-heading{display:flex;align-items:center;gap:.6rem}.section-heading h2{margin:0;font:700 1.35rem var(--serif)}.section-heading span{min-width:1.65rem;padding:.1rem .45rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.75rem}.section-note{margin:.25rem 0 .9rem;color:var(--muted);font-size:.85rem}.document-tree{padding:.75rem 1rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface)}.document-tree ul{list-style:none;margin:0;padding:0 0 0 1rem}.document-tree>ul{padding:0}.document-tree li{margin:.1rem 0}.document-tree summary{cursor:pointer;padding:.25rem 0;color:var(--muted);font-size:.85rem;font-weight:650}.document-tree summary::marker{color:var(--faint)}.document-tree a{display:flex;flex-wrap:wrap;align-items:baseline;gap:.1rem .55rem;padding:.3rem .45rem;border-radius:5px;color:var(--ink);text-decoration:none;font-size:.95rem;overflow-wrap:anywhere}.document-tree li.file>a::before{content:'▤';color:var(--faint);font-size:.82rem}.document-tree a code{color:var(--muted);font:.75rem var(--mono)}.document-tree a:hover{color:var(--accent);background:var(--nav-hover)}.claim-list{list-style:none;margin:0;padding:0}.claim-list li{display:flex;gap:.5rem;align-items:flex-start;margin:.65rem 0}.claim-list a{min-width:0;text-decoration:none}.claim-list strong,.claim-list small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.claim-list strong{font-size:.8rem}.claim-list a:hover strong{color:var(--accent)}.claim-list small{color:var(--muted);font-size:.75rem}.claim-dot{flex:0 0 auto;width:7px;height:7px;margin-top:.35rem;border-radius:50%;background:var(--green)}"
+  , ".workspace-heading{margin-bottom:1.25rem}.workspace-heading-row{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:1rem}.eyebrow{margin:0 0 .45rem;color:var(--accent);font-size:.75rem;font-weight:750;letter-spacing:.12em;text-transform:uppercase}.workspace-heading h1,.record-header h1{margin:0;font:700 clamp(2rem,4vw,3.25rem)/1.02 var(--serif);letter-spacing:-.035em;text-wrap:balance;overflow-wrap:anywhere}.filter-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem;margin-bottom:1rem}.filter-toolbar .list-filter{flex:1 1 18rem;margin-bottom:0}.list-filter{display:flex;gap:.5rem;margin-bottom:1rem}.list-filter input{flex:1;min-width:0;padding:.6rem .8rem;border:1px solid var(--rule);border-radius:8px;background:var(--surface);color:var(--ink);font:1rem var(--sans)}.list-filter input:focus{border-color:var(--focus)}.list-filter button{padding:.55rem .9rem;border:1px solid var(--rule);border-radius:8px;background:var(--paper-deep);color:var(--ink);font:650 .85rem var(--sans);cursor:pointer}.list-filter button:hover{border-color:var(--card-hover-border)}.sort-toggle{display:inline-flex;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:var(--surface)}.sort-toggle a{padding:.52rem .75rem;color:var(--muted);text-decoration:none;font-size:.82rem;font-weight:650}.sort-toggle a+a{border-left:1px solid var(--rule)}.sort-toggle a:hover{color:var(--ink);background:var(--nav-hover)}.sort-toggle a[aria-current='true']{background:var(--paper-deep);color:var(--ink);box-shadow:inset 0 -2px var(--accent)}.filter-error{margin-bottom:1rem}.result-summary{margin:-.25rem 0 1rem;color:var(--muted);font-size:.85rem}.result-summary a,.empty-state a{color:var(--accent)}.status-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));margin-bottom:.5rem;border-block:1px solid var(--rule)}.status-summary a{display:flex;align-items:baseline;gap:.55rem;padding:.75rem 1rem;border-right:1px solid var(--rule);text-decoration:none}.status-summary a:last-child{border-right:0}.status-summary a:hover{background:var(--nav-hover)}.status-summary strong{font:700 1.55rem var(--serif)}.status-summary span{display:flex;align-items:center;gap:.4rem;color:var(--muted);font-size:.8rem}"
+  , ".btn-primary,.btn-secondary,.btn-resolve,.btn-resolve-warn{display:inline-flex;align-items:center;gap:.35rem;padding:.48rem .85rem;border-radius:7px;font:700 .84rem var(--sans);text-decoration:none;cursor:pointer;white-space:nowrap}.btn-primary{border:1px solid var(--accent);background:var(--accent);color:#fff}.btn-primary:hover{filter:brightness(1.08)}.btn-secondary{border:1px solid var(--rule);background:var(--surface);color:var(--ink)}.btn-secondary:hover{border-color:var(--card-hover-border);background:var(--nav-hover)}.btn-resolve{border:1px solid color-mix(in srgb,var(--status-ready-ink) 55%,transparent);background:var(--status-ready-bg);color:var(--status-ready-ink)}.btn-resolve:hover{filter:brightness(1.06)}.btn-resolve-warn{border:1px solid color-mix(in srgb,var(--status-blocked-ink) 50%,transparent);background:var(--status-blocked-bg);color:var(--status-blocked-ink);list-style:none}.btn-resolve-warn::-webkit-details-marker{display:none}"
+  , ".status-group{margin-top:1.75rem;scroll-margin-top:84px}.status-group h2{display:flex;align-items:center;gap:.5rem;margin:0 0 .7rem;font:700 1rem var(--sans)}.status-group h2 b,.detail-section>h2 b,.relation-groups dt b,.decision-waiting h3 b,.why-deps h3 b{min-width:1.6rem;padding:.05rem .45rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);text-align:center;font-size:.75rem;font-weight:650;letter-spacing:0;text-transform:none}.status-dot{display:inline-block;flex:0 0 auto;width:9px;height:9px;border-radius:50%}.status-dot.status-in-progress{background:var(--status-progress-ink)}.status-dot.status-ready{background:var(--status-ready-ink)}.status-dot.status-blocked{background:var(--status-blocked-ink)}.status-dot.status-backlog{background:var(--status-backlog-ink)}.status-dot.status-done{background:var(--status-done-ink)}.status-dot.status-cancelled,.status-dot.status-unknown{background:var(--status-cancelled-ink)}.issue-list{display:grid;gap:.7rem}.issue-card{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1rem;padding:1.1rem 1.2rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface);box-shadow:var(--card-shadow)}.issue-card:hover,.issue-card.kbd-focus{border-color:var(--card-hover-border);box-shadow:var(--card-hover-shadow)}.issue-card.kbd-focus{outline:2px solid var(--focus);outline-offset:2px}.issue-card-heading{display:flex;align-items:baseline;gap:.65rem}.issue-card h3{margin:0;font:700 1.25rem/1.2 var(--serif);overflow-wrap:anywhere}.issue-card h3 a{text-decoration:none}.issue-card h3 a::after{content:'';position:absolute;inset:0;border-radius:10px}.issue-card h3 a:focus-visible{outline:none}.issue-card:has(h3 a:focus-visible){outline:3px solid var(--focus);outline-offset:3px}.issue-card:hover h3 a{color:var(--accent)}.issue-card p{max-width:76ch;margin:.45rem 0 .7rem;color:var(--muted);font:1rem/1.45 var(--serif);overflow-wrap:anywhere}.issue-card p:empty{display:none}.issue-card-meta{display:flex;flex-direction:column;align-items:end;justify-content:space-between;gap:.5rem;color:var(--faint);font-size:.75rem;white-space:nowrap}.issue-card-meta code{font-family:var(--mono)}.tag-row{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem}.tag-pill{position:relative;z-index:1;padding:.17rem .5rem;border-radius:999px;background:var(--paper-deep);color:var(--muted);text-decoration:none;font-size:.75rem}.tag-pill:hover{background:var(--tag-hover-bg);color:var(--tag-hover-ink)}.card-chip{position:relative;z-index:1;display:inline-flex;align-items:center;gap:.32rem;padding:.15rem .5rem;border-radius:999px;font-size:.73rem;font-weight:650}.card-chip .claim-dot{margin:0;width:6px;height:6px}.chip-claim{background:var(--status-ready-bg);color:var(--status-ready-ink)}.chip-contested{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.chip-contested .claim-dot{background:var(--status-cancelled-ink)}.chip-blocked,.chip-warn{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.chip-impact{background:var(--status-progress-bg);color:var(--status-progress-ink)}.chip-comments{border:1px solid var(--rule);background:transparent;color:var(--muted);font-weight:500}.status{display:inline-flex;align-items:center;flex:0 0 auto;width:max-content;padding:.12rem .45rem;border-radius:4px;font-size:.75rem;font-weight:700;letter-spacing:.01em;white-space:nowrap}.status-in-progress{background:var(--status-progress-bg);color:var(--status-progress-ink)}.status-ready{background:var(--status-ready-bg);color:var(--status-ready-ink)}.status-blocked{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.status-backlog{background:var(--status-backlog-bg);color:var(--status-backlog-ink)}.status-done{background:var(--status-done-bg);color:var(--status-done-ink)}.status-cancelled{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.status-archived{background:var(--paper-deep);color:var(--muted)}.status-impact{background:var(--status-progress-bg);color:var(--status-progress-ink)}"
+  , ".breadcrumb{margin-bottom:2rem}.breadcrumb a{color:var(--muted);text-decoration:none;font-size:.85rem}.breadcrumb a:hover{color:var(--accent)}.record-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:.75rem 1rem;margin-bottom:1.5rem}.record-title{min-width:0}.record-header h1{font-size:clamp(2rem,4vw,3rem)}.record-status{display:flex;flex-wrap:wrap;justify-content:end;gap:.35rem;margin-top:.3rem}.record-tags,.record-meta,.record-claims{grid-column:1/-1}.record-meta{display:flex;flex-wrap:wrap;gap:.3rem 1.1rem;margin:0;color:var(--muted);font-size:.85rem}.record-meta code{font:.8rem var(--mono);overflow-wrap:anywhere}.record-claims{list-style:none;margin:0;padding:0;font-size:.85rem}.record-claims li{display:flex;flex-wrap:wrap;align-items:center;gap:.15rem .45rem;margin:.2rem 0}.record-claims .claim-dot{margin:0}.tag-pill-group{display:inline-flex;align-items:center;border-radius:999px;background:var(--paper-deep)}.tag-pill-group .tag-pill{background:transparent;padding-right:.25rem}.tag-remove-form{display:inline-flex;margin:0}.tag-remove-btn{display:inline-grid;place-items:center;width:1.25rem;height:1.25rem;margin-right:.15rem;padding:0;border:0;border-radius:50%;background:transparent;color:var(--muted);font-size:.85rem;line-height:1;cursor:pointer}.tag-remove-btn:hover{background:var(--accent-soft);color:var(--accent)}.inline-tag-add{display:inline-flex;align-items:center;gap:.25rem}.inline-tag-add input{width:7.5rem;padding:.18rem .45rem;border:1px dashed var(--rule);border-radius:999px;background:transparent;color:var(--ink);font-size:.75rem}.inline-tag-add input:focus{border-style:solid;border-color:var(--focus);background:var(--surface)}.inline-tag-add button{padding:.18rem .5rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);font-size:.73rem;font-weight:650;cursor:pointer}.inline-tag-add button:hover{border-color:var(--accent);color:var(--accent)}.paper{padding:clamp(1.4rem,3.5vw,3rem);border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 12px 40px #49311a0b}.detail-section{margin-top:1rem;padding:1.1rem 1.2rem;border:1px solid var(--rule);border-radius:9px;background:color-mix(in srgb,var(--surface) 72%,transparent)}.detail-section>h2{display:flex;align-items:center;gap:.5rem;margin:0 0 .85rem;color:var(--muted);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase}.relation-groups{margin:0}.relation-groups>div+div{margin-top:.9rem}.relation-groups dt{display:flex;align-items:center;gap:.45rem;margin-bottom:.35rem;font-size:.85rem;font-weight:700}.relation-groups dd{margin:0}.relation-groups ul{list-style:none;margin:0;padding:0}.relation-groups a{display:flex;align-items:baseline;gap:.6rem;padding:.35rem .45rem;border-radius:6px;text-decoration:none}.relation-groups a:hover{background:var(--nav-hover)}.relation-groups a span:not(.status){flex:1;min-width:0;font:1rem/1.35 var(--serif);overflow-wrap:anywhere}.relation-groups a:hover span:not(.status){color:var(--accent)}.relation-groups code{color:var(--faint);font:.75rem var(--mono)}"
+  , ".why-panel{margin-bottom:1rem;padding:.85rem 1.1rem;border:1px solid var(--rule);border-radius:9px}.why-ready{display:flex;align-items:center;gap:.65rem;border-color:color-mix(in srgb,var(--status-ready-ink) 35%,transparent);background:color-mix(in srgb,var(--status-ready-bg) 55%,var(--surface))}.why-ready .why-icon{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--status-ready-bg);color:var(--status-ready-ink);font-weight:700}.why-ready strong{display:block;font-size:.88rem;color:var(--status-ready-ink)}.why-ready span{color:var(--muted);font-size:.82rem}.why-blocked{border-color:color-mix(in srgb,var(--status-blocked-ink) 40%,transparent);background:color-mix(in srgb,var(--status-blocked-bg) 35%,var(--surface))}.why-blocked h2{margin:0 0 .45rem;font-size:.82rem;letter-spacing:.08em;text-transform:uppercase;color:var(--status-blocked-ink)}.why-reasons{margin:0;padding-left:1.2rem;font-size:.9rem}.why-deps,.why-findings{margin-top:.7rem;padding-top:.65rem;border-top:1px solid color-mix(in srgb,var(--rule) 70%,transparent)}.why-deps h3,.why-findings h3{display:flex;align-items:center;gap:.45rem;margin:0 0 .4rem;font-size:.8rem;color:var(--muted)}.why-deps ul,.why-findings ul{list-style:none;margin:0;padding:0;display:grid;gap:.35rem}.why-deps li{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;font-size:.88rem}.why-deps a{display:inline-flex;align-items:center;gap:.45rem;text-decoration:none}.why-deps a:hover span:not(.status){color:var(--accent)}.why-findings li{font-size:.85rem}.why-findings code{font:.78rem var(--mono);color:var(--status-blocked-ink)}"
+  , ".triage-section{display:grid;gap:.85rem}.triage-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}.triage-bar form{margin:0}.triage-note{color:var(--muted);font-size:.82rem}.answer-callout{padding:.9rem 1rem;border:1px solid color-mix(in srgb,var(--status-blocked-ink) 45%,transparent);border-radius:8px;background:color-mix(in srgb,var(--status-blocked-bg) 28%,var(--surface))}.answer-form{display:grid;gap:.55rem}.answer-form label,.edit-issue-form label,.create-issue-form label,.decision-answer-form label,.force-resolve-form label{font-weight:700;font-size:.85rem}.answer-form textarea,.edit-issue-form textarea,.create-issue-form textarea,.decision-answer-form textarea{width:100%;min-height:6rem;resize:vertical;padding:.7rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:1rem/1.45 var(--serif)}.edit-issue-form input[type=text],.create-issue-form input[type=text],.create-issue-form select,.force-resolve-form input[type=text]{width:100%;padding:.58rem .75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:.95rem var(--sans)}.edit-disclosure{padding-top:.75rem;border-top:1px solid var(--rule)}.edit-disclosure summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.85rem;font-weight:650}.edit-disclosure summary:hover{color:var(--accent)}.edit-issue-form,.force-resolve-form{display:grid;gap:.55rem;margin-top:.75rem}.force-resolve-disclosure{width:100%}.force-resolve-form button,.edit-issue-form button,.answer-form button{justify-self:start}.create-issue-panel{max-width:48rem}.create-issue-form{display:grid;gap:1rem}.form-field{display:grid;gap:.35rem}.form-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:1rem}.form-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}"
+  , ".decision-list,.finding-list{display:grid;gap:1rem}.decision-card{display:grid;gap:.9rem;padding:1.25rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface);box-shadow:var(--card-shadow)}.decision-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:.65rem}.decision-heading{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}.decision-heading h2{margin:0;font:700 1.35rem/1.2 var(--serif)}.decision-heading h2 a{text-decoration:none}.decision-heading h2 a:hover{color:var(--accent)}.decision-meta{display:flex;gap:.65rem;color:var(--faint);font-size:.78rem}.decision-meta code{font-family:var(--mono)}.decision-body{padding:.75rem .95rem;border-radius:7px;background:var(--paper-deep);font-size:.95rem}.decision-waiting h3{display:flex;align-items:center;gap:.45rem;margin:0 0 .45rem;color:var(--muted);font-size:.78rem;letter-spacing:.08em;text-transform:uppercase}.decision-waiting ul{list-style:none;margin:0;padding:0;display:grid;gap:.3rem}.decision-waiting a{display:flex;align-items:center;gap:.55rem;padding:.3rem .45rem;border-radius:6px;text-decoration:none}.decision-waiting a:hover{background:var(--nav-hover)}.decision-waiting a span:not(.status){flex:1;font:.95rem var(--serif)}.decision-waiting code{color:var(--faint);font:.75rem var(--mono)}.decision-answer-form{display:grid;gap:.55rem;padding-top:.8rem;border-top:1px solid var(--rule)}"
+  , ".health-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.75rem;margin-bottom:1.5rem}.health-metric{display:grid;gap:.2rem;padding:.9rem 1rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);text-decoration:none}.health-metric strong{font:700 1.75rem/1.05 var(--serif)}.health-metric span{color:var(--muted);font-size:.8rem}.health-metric.metric-error{border-color:color-mix(in srgb,var(--status-cancelled-ink) 50%,transparent);background:color-mix(in srgb,var(--status-cancelled-bg) 35%,var(--surface))}.health-metric.metric-error strong{color:var(--status-cancelled-ink)}.health-metric.metric-warn{border-color:color-mix(in srgb,var(--status-blocked-ink) 50%,transparent);background:color-mix(in srgb,var(--status-blocked-bg) 35%,var(--surface))}.health-metric.metric-warn strong{color:var(--status-blocked-ink)}.finding-card{display:grid;gap:.5rem;padding:1rem 1.15rem;border:1px solid var(--rule);border-left:4px solid var(--rule);border-radius:9px;background:var(--surface)}.finding-card.sev-error{border-left-color:var(--status-cancelled-ink)}.finding-card.sev-warn{border-left-color:var(--status-blocked-ink)}.finding-card header{display:flex;align-items:center;gap:.55rem}.sev-badge{padding:.1rem .45rem;border-radius:4px;font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em}.sev-badge.sev-error{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.sev-badge.sev-warn{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.finding-code{color:var(--muted);font:.8rem var(--mono)}.finding-root{text-decoration:none;font:700 1.1rem var(--serif)}.finding-root:hover strong{color:var(--accent)}.finding-root code{color:var(--faint);font:.76rem var(--mono);font-weight:400}.finding-message{margin:0;color:var(--ink);font-size:.94rem}.finding-waiting{font-size:.84rem;color:var(--muted)}.finding-waiting a{color:var(--accent)}.finding-hint{margin:0;padding:.5rem .7rem;border-radius:6px;background:var(--paper-deep);color:var(--muted);font-size:.84rem}"
+  , ".kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:.75rem 1.25rem;margin:0}.kv-grid dt{color:var(--muted);font-size:.76rem;text-transform:uppercase;letter-spacing:.08em}.kv-grid dd{margin:.2rem 0 0;font-size:.92rem;overflow-wrap:anywhere}.kv-grid code{font:.82rem var(--mono)}.data-table{width:100%;border-collapse:collapse;background:var(--surface);font:.84rem/1.45 var(--sans)}.data-table th,.data-table td{padding:.55rem .7rem;border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.data-table th{background:var(--paper-deep);font-weight:700}.data-table tbody tr:last-child td{border-bottom:0}.data-table code{font:.78rem var(--mono)}"
+  , ".anchor-state{font-weight:700;font-size:.75rem}.anchor-ok{color:var(--status-ready-ink)}.anchor-fail{color:var(--status-blocked-ink)}"
+  , ".kbd-modal{position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:1rem;background:color-mix(in srgb,#000 55%,transparent);backdrop-filter:blur(4px)}.kbd-modal[hidden]{display:none}.kbd-modal-card{width:min(420px,100%);padding:1.25rem;border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 20px 60px #0006}.kbd-modal-card header{display:flex;align-items:center;justify-content:space-between;margin-bottom:.85rem}.kbd-modal-card h2{margin:0;font:700 1.25rem var(--serif)}.kbd-close{width:28px;height:28px;border:1px solid var(--rule);border-radius:50%;background:transparent;color:var(--muted);font-size:1.1rem;cursor:pointer}.kbd-close:hover{border-color:var(--accent);color:var(--accent)}.kbd-list{display:grid;gap:.5rem;margin:0}.kbd-list div{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.3rem 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}.kbd-list div:last-child{border-bottom:0}.kbd-list dd{margin:0;color:var(--muted);font-size:.88rem}.kbd-list kbd{display:inline-block;min-width:1.6rem;padding:.12rem .4rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);text-align:center;font:.78rem var(--mono)}"
+  , ".markdown{font:1.08rem/1.72 var(--serif);overflow-wrap:anywhere}.markdown>:is(p,ul,ol,blockquote,h1,h2,h3,h4,h5,h6){max-width:72ch}.markdown>*:first-child{margin-top:0}.markdown>*:last-child{margin-bottom:0}.markdown h1,.markdown h2,.markdown h3,.markdown h4{font-family:var(--sans);line-height:1.16;letter-spacing:-.025em;scroll-margin-top:90px}.markdown h1{font-size:2rem}.markdown h2{margin:2.2rem 0 .8rem;padding-top:.4rem;border-top:1px solid var(--rule);font-size:1.48rem}.markdown h3{margin:1.7rem 0 .6rem;font-size:1.16rem}.markdown p{margin:.85rem 0}.markdown ul,.markdown ol{padding-left:1.35rem}.markdown li{margin:.3rem 0}.markdown blockquote{margin:1.3rem 0;padding:.1rem 0 .1rem 1.1rem;border-left:3px solid var(--quote-rule);color:var(--muted)}.markdown pre{overflow:auto;margin:1.15rem 0;padding:1rem 1.1rem;border:1px solid var(--rule);border-radius:7px;background:var(--paper-deep);font:13px/1.55 var(--mono);tab-size:2}.markdown code{font:.82em var(--mono)}.markdown p code,.markdown li code{padding:.08em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep)}.markdown a{color:var(--accent);text-underline-offset:.14em}.markdown hr{margin:2rem 0;border:0;border-top:1px solid var(--rule)}.markdown img{display:block;max-width:100%;height:auto;margin:1rem auto;border-radius:6px}.markdown .image-reference{color:var(--muted);font-style:italic}.table-scroll{max-width:100%;overflow-x:auto;margin:1.25rem 0;border:1px solid var(--rule);border-radius:7px}.markdown table{width:100%;border-collapse:collapse;overflow-wrap:normal;background:var(--surface);font:.82rem/1.45 var(--sans)}.markdown th,.markdown td{min-width:7rem;padding:.58rem .7rem;border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.markdown th:last-child,.markdown td:last-child{border-right:0}.markdown tbody tr:last-child td{border-bottom:0}.markdown th{background:var(--paper-deep);font-weight:750}.markdown .align-center{text-align:center}.markdown .align-right{text-align:right}.source-link{display:inline-flex;align-items:baseline;gap:.3rem;padding:.05rem .38rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font-size:.88em}.source-link code{padding:0;border:0;background:transparent;color:var(--muted)}.comment-list{display:grid;gap:.65rem}.comment{padding:.85rem 1rem;border-left:3px solid var(--rule);background:var(--surface)}.comment .markdown{font-size:.95rem}.comment header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .75rem;margin-bottom:.35rem}.comment header strong{font:700 .8rem var(--mono)}.comment header time{color:var(--muted);font-size:.8rem}.anchor-list{display:grid;gap:.7rem}.anchor-list article{padding:.8rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface)}.anchor-list header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1rem;color:var(--muted);font-size:.75rem}.anchor-list pre{overflow:auto;white-space:pre-wrap;font:12px/1.45 var(--mono)}"
   , ".empty{margin:.5rem 0;color:var(--muted);font:italic .95rem var(--serif)}.empty.compact{font-size:.8rem}.empty-state{display:grid;place-items:center;padding:4rem 1rem;border:1px dashed var(--rule);border-radius:10px;text-align:center}.empty-state span{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;background:var(--empty-bg);color:var(--empty-ink);font-size:1.2rem}.empty-state h2{margin:.8rem 0 .2rem;font:700 1.4rem var(--serif)}.empty-state p{margin:0;color:var(--muted)}.empty-state code{font:.85em var(--mono)}"
-  , ".repo-switcher{position:relative;justify-self:start;min-width:0;max-width:100%}.repo-switcher summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:.55rem;align-items:baseline;cursor:pointer;list-style:none}.repo-switcher summary::-webkit-details-marker{display:none}.repo-switcher summary::after{content:'▾';grid-column:3;grid-row:1/3;align-self:center;color:var(--muted);font-size:.8rem}.repo-switcher[open] summary::after{content:'▴'}.repo-switcher summary:hover strong{color:var(--accent)}.repo-switcher summary>span{grid-row:1/3;color:var(--faint);font-size:.75rem;letter-spacing:.08em;text-transform:uppercase}.repo-switcher summary>strong{font:700 .86rem var(--serif)}.repo-switcher summary>small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:absolute;z-index:50;top:calc(100% + .7rem);left:0;display:grid;width:min(520px,70vw);padding:.45rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);box-shadow:0 14px 45px #08050555}.repo-switcher nav a{display:grid;padding:.55rem .65rem;border-radius:6px;text-decoration:none}.repo-switcher nav a:hover{background:var(--paper-deep)}.repo-switcher nav a[aria-current='page']{background:var(--paper-deep);box-shadow:inset 3px 0 var(--accent)}.repo-switcher nav strong{font:.9rem var(--serif)}.repo-switcher nav small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}"
+  , ".repo-switcher{position:relative;justify-self:start;min-width:0;max-width:100%}.repo-switcher summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:.55rem;align-items:baseline;cursor:pointer;list-style:none}.repo-switcher summary::-webkit-details-marker{display:none}.repo-switcher summary::after{content:'▾';grid-column:3;grid-row:1/3;align-self:center;color:var(--muted);font-size:.8rem}.repo-switcher[open] summary::after{content:'▴'}.repo-switcher summary:hover strong{color:var(--accent)}.repo-switcher summary>span{grid-row:1/3;color:var(--faint);font-size:.75rem;letter-spacing:.08em;text-transform:uppercase}.repo-switcher summary>strong{font:700 .86rem var(--serif)}.repo-switcher summary>small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:absolute;z-index:50;top:calc(100% + .7rem);left:0;display:grid;width:min(560px,85vw);padding:.45rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);box-shadow:0 14px 45px #08050555}.repo-switcher nav a{display:grid;padding:.55rem .65rem;border-radius:6px;text-decoration:none}.repo-switcher nav a:hover{background:var(--paper-deep)}.repo-switcher nav a[aria-current='page']{background:var(--paper-deep);box-shadow:inset 3px 0 var(--accent)}.repo-switcher nav strong{font:.9rem var(--serif)}.repo-switcher nav small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}"
   , ".issue-actions{display:grid;gap:1rem;margin-top:1rem;padding:1.2rem;border:1px solid var(--rule);border-radius:9px;background:var(--paper-deep)}.issue-actions>h2{margin:0;color:var(--muted);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase}.issue-actions>p{margin:0}.issue-actions form{display:grid;gap:.55rem}.issue-actions label{font-weight:700;font-size:.85rem}.issue-actions textarea{width:100%;min-height:7rem;resize:vertical;padding:.75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:1rem/1.45 var(--serif)}.issue-actions textarea:focus{border-color:var(--focus)}.issue-actions button{justify-self:start;padding:.48rem .8rem;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#fff;font-weight:700;cursor:pointer}.issue-actions .reject-form button{border-color:var(--rule);background:var(--surface);color:var(--accent)}.issue-actions .reject-form button:hover{border-color:var(--accent);background:var(--accent-soft)}.reject-disclosure{padding-top:.9rem;border-top:1px solid var(--rule)}.reject-disclosure summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.85rem;font-weight:650}.reject-disclosure summary:hover{color:var(--accent)}.reject-disclosure[open] summary{margin-bottom:.75rem}.reject-disclosure .form-error{margin-bottom:.75rem}.form-error{margin:0;padding:.65rem .8rem;border:1px solid var(--accent);border-radius:7px;background:var(--accent-soft);color:var(--ink);font-size:.9rem}.unsent-label{display:block;margin-top:.75rem;font-weight:700;font-size:.85rem}.unsent-response{width:100%;min-height:6rem;margin-top:.4rem;padding:.75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:1rem/1.45 var(--serif)}.empty-daemon{display:grid;place-items:center;min-height:100vh;padding:2rem;text-align:center}.empty-daemon img{width:96px}.empty-daemon h1{margin:.6rem 0 0;font:700 2.2rem var(--serif)}.empty-daemon p{max-width:50ch;margin:.3rem;color:var(--muted)}"
-  , ":root[data-theme='dark']{color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#8e8b84;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#55aaa3;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#213b3b;--status-progress-ink:#83d5cd;--status-ready-bg:#203b32;--status-ready-ink:#7ed0b3;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#273a32;--status-done-ink:#7dc5a9;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#203b32;--empty-ink:#7ed0b3;--quote-rule:var(--amber)}"
-  , "@media(prefers-color-scheme:dark){:root:not([data-theme='light']){color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#8e8b84;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#55aaa3;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#213b3b;--status-progress-ink:#83d5cd;--status-ready-bg:#203b32;--status-ready-ink:#7ed0b3;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#273a32;--status-done-ink:#7dc5a9;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#203b32;--empty-ink:#7ed0b3;--quote-rule:var(--amber)}}"
-  , ":root,:root[data-theme='light']{--faint:#736c65}:root[data-theme='dark']{--faint:#aaa69d}@media(prefers-color-scheme:dark){:root:not([data-theme='light']){--faint:#aaa69d}}"
-  , "@media(max-width:800px){.topbar{grid-template-columns:auto minmax(0,1fr) auto;gap:.75rem;padding:0 1rem}.brand small{display:none}.repo-switcher summary{grid-template-columns:minmax(0,1fr) auto}.repo-switcher summary::after{grid-column:2;grid-row:1}.repo-switcher summary>span,.repo-switcher summary>small{display:none}.repo-switcher summary>strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:fixed;top:68px;right:.75rem;left:.75rem;width:auto}.nav-toggle{display:block;position:absolute;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none}.nav-toggle-label{display:flex;align-items:center;gap:.35rem;padding:.35rem .6rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);font-size:.85rem;font-weight:650;cursor:pointer}.nav-toggle:focus-visible~.topbar .nav-toggle-label{outline:3px solid var(--focus);outline-offset:3px}.nav-toggle:checked~.topbar .nav-toggle-label{border-color:var(--accent);color:var(--accent)}.app-layout{display:block}.sidebar{display:none;position:static;height:auto;padding:1rem;border-right:0;border-bottom:1px solid var(--rule)}.nav-toggle:checked~.app-layout .sidebar{display:block}.side-section{margin-top:1.25rem}.workspace{padding:1.25rem 1rem 3rem}.status-summary{display:flex;flex-wrap:wrap;gap:.4rem;border:0}.status-summary a,.status-summary a:last-child{padding:.35rem .6rem;border:1px solid var(--rule);border-radius:8px;background:var(--surface)}.status-summary strong{font-size:1.1rem}.issue-card{grid-template-columns:minmax(0,1fr);gap:.6rem}.issue-card-heading{flex-direction:column;align-items:start;gap:.4rem}.issue-card-meta{flex-direction:row;justify-content:space-between}.relation-groups code{display:none}.record-header{grid-template-columns:minmax(0,1fr)}.record-status{grid-row:2;justify-content:start;margin:0}.live-indicator{font-size:0}.live-indicator span{margin-right:.2rem}}@media(max-width:480px){.brand>span:last-child{display:none}}"
+  , ":root[data-theme='dark']{color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#aaa69d;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#7db8e8;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#1e3348;--status-progress-ink:#7db8e8;--status-ready-bg:#1d3a30;--status-ready-ink:#6cd1a8;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#272e2c;--status-done-ink:#9aa8a0;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#1d3a30;--empty-ink:#6cd1a8;--quote-rule:var(--amber)}"
+  , "@media(prefers-color-scheme:dark){:root:not([data-theme='light']){color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#aaa69d;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#7db8e8;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#1e3348;--status-progress-ink:#7db8e8;--status-ready-bg:#1d3a30;--status-ready-ink:#6cd1a8;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#272e2c;--status-done-ink:#9aa8a0;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#1d3a30;--empty-ink:#6cd1a8;--quote-rule:var(--amber)}}"
+  , ":root[data-theme='dark'] .theme-toggle,:root[data-theme='dark'] .kbd-help-btn{color:#dcd6ca}@media(prefers-color-scheme:dark){:root:not([data-theme='light']) .theme-toggle,:root:not([data-theme='light']) .kbd-help-btn{color:#dcd6ca}}"
+  , "@media(max-width:800px){.topbar{grid-template-columns:auto minmax(0,1fr) auto;gap:.75rem;padding:0 1rem}.brand small{display:none}.repo-switcher summary{grid-template-columns:minmax(0,1fr) auto}.repo-switcher summary::after{grid-column:2;grid-row:1}.repo-switcher summary>span,.repo-switcher summary>small{display:none}.repo-switcher summary>strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:fixed;top:68px;right:.75rem;left:.75rem;width:auto}.nav-toggle{display:none}.nav-toggle-btn{display:flex;align-items:center;gap:.35rem;padding:.35rem .6rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:650 .85rem var(--sans);cursor:pointer}.nav-toggle-btn[aria-expanded='true']{border-color:var(--accent);color:var(--accent)}.kbd-help-btn{display:none}.app-layout{display:block}.sidebar{display:none;position:static;height:auto;padding:1rem;border-right:0;border-bottom:1px solid var(--rule)}body.nav-open .sidebar,.nav-toggle:checked~.app-layout .sidebar{display:block}.side-section{margin-top:1.25rem}.workspace{padding:1.25rem 1rem 3rem}.status-summary{display:flex;flex-wrap:wrap;gap:.4rem;border:0}.status-summary a,.status-summary a:last-child{padding:.35rem .6rem;border:1px solid var(--rule);border-radius:8px;background:var(--surface)}.status-summary strong{font-size:1.1rem}.issue-card{grid-template-columns:minmax(0,1fr);gap:.6rem}.issue-card-heading{flex-direction:column;align-items:start;gap:.4rem}.issue-card-meta{flex-direction:row;justify-content:space-between}.relation-groups code{display:none}.record-header{grid-template-columns:minmax(0,1fr)}.record-status{grid-row:2;justify-content:start;margin:0}.live-indicator{font-size:0}.live-indicator span{margin-right:.2rem}}@media(max-width:480px){.brand>span:last-child{display:none}}"
   ]
 
 escape :: Text -> Text
