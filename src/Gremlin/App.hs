@@ -16,20 +16,23 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit)
 import Data.Graph (SCC (..), stronglyConnComp)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (find, nub, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as TextIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime,
   getCurrentTime, parseTimeM)
+import Gremlin.Config
 import Gremlin.Crypto (aeadDecrypt, aeadEncrypt, randomBytes, sha256)
 import Gremlin.CLI (gremlinCommand)
 import Gremlin.Database
 import Gremlin.Event (canonicalJson, decodeJsonStrict, decodeSignedDocument, signedDocumentId)
+import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
 import Gremlin.Projection
@@ -74,8 +77,13 @@ import Wabbit.CLI
   , renderHelpAt
   )
 
+data AppEnv = AppEnv
+  { envOptions :: !GlobalOptions
+  , envFormat :: !(IORef MessageFormat)
+  }
+
 data BatchSpec = BatchSpec ![BatchIssue] ![BatchRelation]
-data BatchIssue = BatchIssue !Text !Text !Text ![Text]
+data BatchIssue = BatchIssue !Text !Text !Text !(Maybe Text) ![Text]
 data BatchRelation = BatchRelation !Text !Text !Text
 
 data RollbackAnchor = RollbackAnchor
@@ -117,6 +125,16 @@ data DoctorFailure = DoctorFailure
 
 instance Exception DoctorFailure
 
+data HealthCheckFailure = HealthCheckFailure
+  deriving stock (Show)
+
+instance Exception HealthCheckFailure
+
+data HealthRefused = HealthRefused ![HealthFinding]
+  deriving stock (Show)
+
+instance Exception HealthRefused
+
 instance FromJSON BatchSpec where
   parseJSON = withObject "Gremlin issue batch" $ \value -> do
     rejectUnknownFields "batch" ["version", "issues", "relations"] value
@@ -126,9 +144,9 @@ instance FromJSON BatchSpec where
 
 instance FromJSON BatchIssue where
   parseJSON = withObject "batch issue" $ \value -> do
-    rejectUnknownFields "batch issue" ["name", "title", "body", "tags"] value
+    rejectUnknownFields "batch issue" ["name", "title", "body", "status", "tags"] value
     BatchIssue <$> value .: "name" <*> value .: "title" <*> value .:? "body" .!= ""
-      <*> value .:? "tags" .!= []
+      <*> value .:? "status" <*> value .:? "tags" .!= []
 
 instance FromJSON BatchRelation where
   parseJSON = withObject "batch relation" $ \value -> do
@@ -158,13 +176,18 @@ rejectUnknownFields label allowed value = do
   unless (null unknown) (fail (label <> " contains unknown fields: " <> Text.unpack (Text.intercalate ", " unknown)))
 
 runGremlin :: GremlinRequest -> IO Int
-runGremlin request@(GremlinRequest options _) =
-  (((dispatch request >> pure 0) `catch` \(_ :: DoctorFailure) -> pure 5)
-  `catch` \(failure :: IOException) ->
-    handle (classifyFailure (Text.pack (ioeGetErrorString failure))))
-  `catch` \(failure :: GremlinError) -> handle failure
- where
-  handle failure = emitError options failure >> pure (exitCodeFor failure)
+runGremlin (GremlinRequest options command) = do
+  formatRef <- newIORef (fromMaybe Human (globalMessageFormat options))
+  let env = AppEnv options formatRef
+      handle failure = emitError env failure >> pure (exitCodeFor failure)
+      handleRefused (HealthRefused findings) = emitHealthRefused env findings >> pure 6
+  ((((dispatch env command >> pure 0)
+    `catch` \(_ :: DoctorFailure) -> pure 5)
+    `catch` \(_ :: HealthCheckFailure) -> pure 1)
+    `catch` handleRefused)
+    `catch` \(ioFailure :: IOException) ->
+      handle (classifyFailure (Text.pack (ioeGetErrorString ioFailure)))
+    `catch` \(gremlinFailure :: GremlinError) -> handle gremlinFailure
 
 classifyFailure :: Text -> GremlinError
 classifyFailure message = GremlinError code message hint
@@ -208,21 +231,24 @@ exitCodeFor failure = case gremlinErrorCode failure of
   "claim_contested" -> 5
   _ -> 1
 
-dispatch :: GremlinRequest -> IO ()
-dispatch (GremlinRequest options command) = do
-  when (globalHistorical options && commandMutates command) $
+dispatch :: AppEnv -> GremlinCommand -> IO ()
+dispatch env command = do
+  when (globalHistorical (envOptions env) && commandMutates command) $
     ioError (userError "--historical is read-only and cannot be used with this command")
-  dispatchCommand options command
+  dispatchCommand env command
 
-dispatchCommand :: GlobalOptions -> GremlinCommand -> IO ()
-dispatchCommand options = \case
-  Init public roles -> runInit options public roles
-  Status -> withContext options $ \repo identity context database -> do
+dispatchCommand :: AppEnv -> GremlinCommand -> IO ()
+dispatchCommand env = \case
+  Init public roles -> runInit env public roles
+  Status -> withContext env $ \repo identity context database -> do
     events <- ensureProjection repo context database
-    leases <- activeLeases repo context
+    (leases, totalLeaseRefs) <- activeLeasesWithCount repo context
+    cfg <- loadRepoConfig database
+    let bloat = leaseBloatFinding cfg (HealthGraph Map.empty totalLeaseRefs (length leases))
+        warnings = maybe [] pure bloat
     conflictRows <- query database "SELECT COUNT(*) FROM conflicts" []
     let conflicts = case conflictRows of [[SqlInteger count]] -> count; _ -> 0
-    emit options (object
+    emitWithWarnings env (object
       [ "repository" .= repositoryRoot repo
       , "repository_id" .= trustStateRepository (trustContextState context)
       , "identity" .= publicIdentityFingerprint (identityPublic identity)
@@ -233,73 +259,80 @@ dispatchCommand options = \case
       , "protocol" .= trustStateProtocol (trustContextState context)
       , "events" .= events
       , "active_claims" .= length leases
+      , "lease_refs" .= totalLeaseRefs
       , "conflicts" .= conflicts
       , "claims" .= map (leaseJsonWith leases) leases
-      ])
+      ]) warnings
   Doctor True True -> ioError (userError "doctor --pre-commit and --repair cannot be combined")
-  Doctor _ True -> runDoctorRepair options
-  Doctor preCommit False -> withContext options $ \repo _ context database -> do
+  Doctor _ True -> runDoctorRepair env
+  Doctor preCommit False -> withContext env $ \repo _ context database -> do
     count <- if preCommit
       then ensureProjection repo context database
       else rebuildProjection repo context database
+    (leases, totalLeaseRefs) <- activeLeasesWithCount repo context
+    cfg <- loadRepoConfig database
+    let bloat = leaseBloatFinding cfg (HealthGraph Map.empty totalLeaseRefs (length leases))
+        warnings = maybe [] pure bloat
     conflicts <- query database "SELECT event_id,entity_type,entity_id,operation,detail FROM conflicts ORDER BY event_id" []
     stagedRuntime <- if preCommit
       then filter (not . Text.null) . Text.lines <$>
         gitText repo ["diff", "--cached", "--name-only", "--", ".gremlin"]
       else pure []
     let replicaValid = maybe False validReplicaId (repositoryReplicaId repo)
-    emit options (object
+    emitWithWarnings env (object
       [ "ok" .= (null conflicts && null stagedRuntime && replicaValid)
       , "mode" .= if preCommit then ("pre-commit" :: Text) else "full"
       , "events_verified" .= count
       , "replica_id_valid" .= replicaValid
+      , "lease_refs" .= totalLeaseRefs
       , "conflicts" .= rowsJson ["event_id","entity_type","entity_id","operation","detail"] conflicts
       , "staged_runtime_files" .= stagedRuntime
-      ])
+      ]) warnings
     when (not (null conflicts && null stagedRuntime && replicaValid)) (throwIO DoctorFailure)
-  Cache CacheRebuild -> withRepositoryLock options $ \repo -> do
-    identity <- selectedIdentity options
+  Cache CacheRebuild -> withRepositoryLock env $ \repo -> do
+    identity <- selectedIdentity (envOptions env)
     context <- loadTrust repo identity
-    unless (globalHistorical options) (validateAnchor repo context)
+    unless (globalHistorical (envOptions env)) (validateAnchor repo context)
     count <- rebuildCacheAtomically repo context
-    emit options (object ["rebuilt" .= True, "events" .= count])
-  Sync syncCommand -> runSync options syncCommand
-  Grep terms entityType tagFilterValue archives limit -> withContext options $ \_ _ _context database -> do
+    emit env (object ["rebuilt" .= True, "events" .= count])
+  Config configCommand -> runConfig env configCommand
+  Sync syncCommand -> runSync env syncCommand
+  Grep terms entityType tagFilterValue archives limit -> withContext env $ \_ _ _context database -> do
     results <- search database terms entityType tagFilterValue Nothing archives limit
-    emitRows options ["type", "id", "title", "snippet"] results
+    emitRows env ["type", "id", "title", "snippet"] results
   Serve ServeStop port noOpen -> do
     validateServeControlOptions port noOpen
     stopGremlinDaemon
   Serve ServeRemove port noOpen -> do
     validateServeControlOptions port noOpen
-    discoverRepository (globalRepo options) >>= removeGremlinRepository
+    discoverRepository (globalRepo (envOptions env)) >>= removeGremlinRepository
   Serve ServeAdd port noOpen -> do
-    repo <- discoverRepository (globalRepo options)
+    repo <- discoverRepository (globalRepo (envOptions env))
     trustRefs <- listRefTips repo "refs/gremlin/trust/"
     when (null trustRefs) $
       ioError (userError "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`")
-    identity <- selectedIdentity options
+    identity <- selectedIdentity (envOptions env)
     context <- loadTrust repo identity
-    unless (globalHistorical options) (validateAnchor repo context)
+    unless (globalHistorical (envOptions env)) (validateAnchor repo context)
     ensureUsableCache repo context
     serveGremlin repo identity port noOpen validateAnchor rollbackAnchorRevision
-      (webMutation options)
+      (webMutation (envOptions env))
   Tui searchText tags status archives -> do
     requireTerminal
-    repo <- withContext options (\repository _ _ _ -> pure repository)
+    repo <- withContext env (\repository _ _ _ -> pure repository)
     let backend = TuiBackend
-          { backendIssues = \queryValue -> withContext options (\_ _ _ database -> readTuiIssues database queryValue)
-          , backendDetail = \identifier -> withContext options (\_ _ _ database -> readTuiDetail database identifier)
+          { backendIssues = \queryValue -> withContext env (\_ _ _ database -> readTuiIssues database queryValue)
+          , backendDetail = \identifier -> withContext env (\_ _ _ database -> readTuiDetail database identifier)
           , backendRevision = listRefTips repo "refs/gremlin/"
           }
     runTui (Text.pack (repositoryRoot repo)) (initialQuery searchText tags status archives) backend
-  Issue issueCommand -> runIssue options issueCommand
-  Tag tagCommand -> runTag options tagCommand
-  Doc docCommand -> runDoc options docCommand
-  Secret secretCommand -> runSecret options secretCommand
-  Export format output -> runExport options format output
-  Backup backup -> runBackup options backup
-  Admin admin -> runAdmin options admin
+  Issue issueCommand -> runIssue env issueCommand
+  Tag tagCommand -> runTag env tagCommand
+  Doc docCommand -> runDoc env docCommand
+  Secret secretCommand -> runSecret env secretCommand
+  Export format output -> runExport env format output
+  Backup backup -> runBackup env backup
+  Admin admin -> runAdmin env admin
   Version -> TextIO.putStrLn "gremlin 0.2.0.0"
   Help path -> either (ioError . userError . show) TextIO.putStrLn (renderHelpAt gremlinCommand path)
   Completions shellName -> do
@@ -322,6 +355,10 @@ commandMutates = \case
   Init {} -> True
   Doctor _ repair -> repair
   Cache {} -> True
+  Config command -> case command of
+    ConfigList -> False
+    ConfigGet {} -> False
+    _ -> True
   Sync {} -> True
   Issue command -> issueCommandMutates command
   Tag command -> case command of
@@ -347,6 +384,8 @@ issueCommandMutates = \case
   IssueReady {} -> False
   IssueShow {} -> False
   IssueLint {} -> False
+  IssueHealth {} -> False
+  IssueWhy {} -> False
   IssueGrep {} -> False
   IssueArchive _ _ _ _ dryRun -> not dryRun
   _ -> True
@@ -357,8 +396,9 @@ docCommandMutates = \case
   DocShow {} -> False
   _ -> True
 
-runInit :: GlobalOptions -> Bool -> Bool -> IO ()
-runInit options public roles = withRepositoryLock options $ \repo0 -> do
+runInit :: AppEnv -> Bool -> Bool -> IO ()
+runInit env public roles = withRepositoryLock env $ \repo0 -> do
+  let options = envOptions env
   ensureRuntimeLayout repo0
   existing <- listRefTips repo0 "refs/gremlin/trust/"
   identity <- selectedIdentity options
@@ -369,7 +409,7 @@ runInit options public roles = withRepositoryLock options $ \repo0 -> do
     ensureUsableCache repo context
     advanceGovernanceHead repo context
     writeAnchor repo context
-    emit options (object ["initialized" .= True, "resumed" .= True,
+    emit env (object ["initialized" .= True, "resumed" .= True,
       "repository_id" .= trustStateRepository (trustContextState context),
       "replica_id" .= repositoryReplicaId repo])
   else do
@@ -387,7 +427,7 @@ runInit options public roles = withRepositoryLock options $ \repo0 -> do
       void (rebuildCacheAtomically repo context)
       advanceGovernanceHead repo context
       writeAnchor repo context
-      emit options (object
+      emit env (object
         [ "initialized" .= True
         , "resumed" .= False
         , "repository_id" .= trustStateRepository (trustContextState context)
@@ -395,8 +435,9 @@ runInit options public roles = withRepositoryLock options $ \repo0 -> do
         , "visibility" .= if public then ("public" :: Text) else "private"
         ])) `onException` rollback
 
-runDoctorRepair :: GlobalOptions -> IO ()
-runDoctorRepair options = withRepositoryLock options $ \repo0 -> do
+runDoctorRepair :: AppEnv -> IO ()
+runDoctorRepair env = withRepositoryLock env $ \repo0 -> do
+  let options = envOptions env
   when (globalHistorical options) $
     ioError (userError "doctor --repair cannot be used with --historical")
   trustRefs <- listRefTips repo0 "refs/gremlin/trust/"
@@ -429,7 +470,7 @@ runDoctorRepair options = withRepositoryLock options $ \repo0 -> do
         (if null cacheDebris then [] else ["cache-debris"]) <>
         anchorRepairs <> governanceRepairs <>
         (if daemonRepaired then ["daemon-state"] else [])
-  emit options (object
+  emit env (object
     [ "ok" .= null conflicts
     , "mode" .= ("repair" :: Text)
     , "events_verified" .= count
@@ -528,8 +569,99 @@ quarantineLocalFile path = do
     suffix <- Text.unpack <$> newEntityId
     renameFile path (path <> ".corrupt-" <> suffix)
 
-runSync :: GlobalOptions -> SyncCommand -> IO ()
-runSync options syncCommand = withRepositoryLock options $ \repo0 -> do
+runConfig :: AppEnv -> ConfigCommand -> IO ()
+runConfig env command = case command of
+  ConfigList -> withContext env $ \repo _ context database -> do
+    refresh repo context database
+    entries <- loadConfigEntries database
+    fmt <- readIORef (envFormat env)
+    case fmt of
+      Json -> emit env (Aeson.toJSON (map configEntryJson entries))
+      JsonLines -> forM_ entries (emit env . configEntryJson)
+      _ -> forM_ entries $ \entry ->
+        TextIO.putStrLn $ Text.intercalate "\t"
+          [ configEntryKey entry
+          , Text.decodeUtf8 (canonicalJson (configEntryValue entry))
+          , if configEntryOverridden entry then "overridden" else "default"
+          ]
+  ConfigGet key -> withContext env $ \repo _ context database -> do
+    refresh repo context database
+    _ <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    entries <- loadConfigEntries database
+    entry <- maybe (ioError (userError ("unknown config key: " <> Text.unpack key))) pure
+      (find ((== key) . configEntryKey) entries)
+    emit env (configEntryJson entry)
+  ConfigSet key rawValue -> withMutationIdentity env $ \repo identity context database -> do
+    authorizeAdmin context identity
+    keyVersion <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    parsedVal <- either (ioError . userError . Text.unpack) pure (parseConfigCliValue key rawValue)
+    currentCfg <- loadRepoConfig database
+    _ <- either (ioError . userError . Text.unpack) pure
+      (applyConfigSetting key keyVersion parsedVal currentCfg >>= validateConfigCombination)
+    baseRevision <- loadSettingRevision database key
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId (envOptions env)) repo identity context database (object
+      [ "operation" .= ("config.set" :: Text)
+      , "key" .= key
+      , "key_version" .= keyVersion
+      , "reset" .= False
+      , "value" .= parsedVal
+      , "base_revision" .= baseRevision
+      , "updated_at" .= now
+      ])
+    emit env (object
+      [ "key" .= key
+      , "key_version" .= keyVersion
+      , "value" .= parsedVal
+      , "overridden" .= True
+      ])
+  ConfigUnset key -> withMutationIdentity env $ \repo identity context database -> do
+    authorizeAdmin context identity
+    keyVersion <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    currentCfg <- loadRepoConfig database
+    let defaultVal = configKeyDefaultJson key
+    _ <- either (ioError . userError . Text.unpack) pure
+      (applyConfigSetting key keyVersion defaultVal currentCfg >>= validateConfigCombination)
+    baseRevision <- loadSettingRevision database key
+    if isNothing baseRevision
+      then emit env (object
+        [ "key" .= key
+        , "key_version" .= keyVersion
+        , "value" .= defaultVal
+        , "reset" .= True
+        , "changed" .= False
+        ])
+      else do
+        now <- timestamp
+        _ <- appendAndRefresh (globalAgentId (envOptions env)) repo identity context database (object
+          [ "operation" .= ("config.set" :: Text)
+          , "key" .= key
+          , "key_version" .= keyVersion
+          , "reset" .= True
+          , "value" .= Aeson.Null
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+        emit env (object
+          [ "key" .= key
+          , "key_version" .= keyVersion
+          , "value" .= defaultVal
+          , "reset" .= True
+          , "changed" .= True
+          ])
+ where
+  configEntryJson ConfigEntry {..} = object
+    [ "key" .= configEntryKey
+    , "key_version" .= configEntryVersion
+    , "value" .= configEntryValue
+    , "default" .= configEntryDefault
+    , "overridden" .= configEntryOverridden
+    , "updated_at" .= configEntryUpdatedAt
+    ]
+
+runSync :: AppEnv -> SyncCommand -> IO ()
+runSync env syncCommand = withRepositoryLock env $ \repo0 -> do
+  let options = envOptions env
   _ <- ensureLocalReplica repo0
   identity <- selectedIdentity options
   let verify = do
@@ -584,7 +716,7 @@ runSync options syncCommand = withRepositoryLock options $ \repo0 -> do
       pulled <- pullVerified remote
       pushed <- syncPushRefs repo0 remote
       pure (pulled, pushed)
-  emit options (object ["pulled_refs" .= pulled, "pushed_refs" .= pushed])
+  emit env (object ["pulled_refs" .= pulled, "pushed_refs" .= pushed])
 
 resolveRemote :: Repository -> Text -> IO Text
 resolveRemote repo remote = do
@@ -594,10 +726,14 @@ resolveRemote repo remote = do
     Right value | not (Text.null value) -> value
     _ -> remote
 
-runIssue :: GlobalOptions -> IssueCommand -> IO ()
-runIssue options command = case command of
-  IssueAdd title body bodyFile tags allowCompound reason -> withMutation options $ \repo identity context database -> do
+runIssue :: AppEnv -> IssueCommand -> IO ()
+runIssue env command = case command of
+  IssueAdd title body bodyFile tags statusOpt allowCompound reason -> withMutation env $ \repo identity context database -> do
+    let options = envOptions env
     issueTitle <- maybe (ioError (userError "issue title is required")) pure title
+    forM_ statusOpt validateEditableStatus
+    let initialStatus = fromMaybe "backlog" statusOpt
+        normalizedTags = normalizeTags tags
     rawBody <- readOptionalContent body bodyFile
     issueBody <- normalizeIssueBody repo rawBody
     let compound = looksCompound issueBody
@@ -606,38 +742,64 @@ runIssue options command = case command of
     when (compound && allowCompound && maybe True Text.null reason) $
       ioError (userError "--reason is required with --allow-compound")
     identifier <- newEntityId
+    cfg <- loadRepoConfig database
+    warnings <- evaluatePendingHealth cfg repo context database False
+      (virtAddIssue identifier issueTitle initialStatus normalizedTags)
     now <- timestamp
     state <- repositoryState repo
-    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
-      ["operation" .= ("issue.add" :: Text), "id" .= identifier, "title" .= issueTitle,
-       "body" .= issueBody, "tags" .= normalizeTags tags, "anchors" .= issueAnchors issueBody,
-       "created_at" .= now, "repository_state" .= state])
-    emit options (object ["id" .= identifier, "title" .= issueTitle])
-  IssueBatch path -> withMutationIdentity options $ \repo identity context database -> do
+    let payloadFields =
+          [ "operation" .= ("issue.add" :: Text), "id" .= identifier, "title" .= issueTitle
+          , "body" .= issueBody, "tags" .= normalizedTags, "anchors" .= issueAnchors issueBody
+          , "created_at" .= now, "repository_state" .= state
+          ] <> if initialStatus == "backlog"
+                 then []
+                 else ["schema" .= (2 :: Int), "status" .= initialStatus]
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object payloadFields)
+    emitWithWarnings env (object ["id" .= identifier, "title" .= issueTitle, "status" .= initialStatus]) warnings
+  IssueBatch path force -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    cfg <- loadRepoConfig database
     bytes <- BS.readFile path
     BatchSpec issues relations <- either (ioError . userError) pure (decodeJsonStrict bytes)
-    validateBatch issues relations
+    resolvedRelations <- validateBatch cfg issues relations
     now <- timestamp
     state <- repositoryState repo
     identifiers <- traverse (const newEntityId) issues
-    let names = [name | BatchIssue name _ _ _ <- issues]
+    let names = [name | BatchIssue name _ _ _ _ <- issues]
         identifierMap = Map.fromList (zip names identifiers)
     issueOperations <- traverse (batchIssueValue repo now state identifierMap) issues
-    relationOperations <- traverse (batchRelationValue identifierMap) relations
+    relationOperations <- traverse (batchRelationValue identifierMap) resolvedRelations
+    let virtualTransform graph0 =
+          let withIssues = foldl' (\g (BatchIssue name title _ mStatus tags) ->
+                case Map.lookup name identifierMap of
+                  Just iid -> virtAddIssue iid title (fromMaybe "backlog" mStatus) (normalizeTags tags) g
+                  Nothing -> g) graph0 issues
+          in foldl' (\g (src, kind, dst) ->
+                case (Map.lookup src identifierMap, Map.lookup dst identifierMap, kind) of
+                  (Just sId, Just tId, DependsOn) -> virtLink True sId tId g
+                  (Just sId, Just tId, Blocks) -> virtLink True tId sId g
+                  _ -> g) withIssues resolvedRelations
+    warnings <- evaluatePendingHealth cfg repo context database force virtualTransform
     let items = issueOperations <> relationOperations
     _ <- appendAndRefresh (globalAgentId options) repo identity context database
       (object ["operation" .= ("issue.batch" :: Text), "items" .= items])
-    emit options (object ["created" .= length issues, "relations" .= length relations,
-      "issues" .= object [AesonKey.fromText name .= identifier | (name, identifier) <- Map.toList identifierMap]])
-  IssueList status tagFilterValue archives limit -> withContext options $ \repo _ context database -> do
+    emitWithWarnings env (object ["created" .= length issues, "relations" .= length relations,
+      "issues" .= object [AesonKey.fromText name .= identifier | (name, identifier) <- Map.toList identifierMap]]) warnings
+  IssueList status tagFilterValue archives limit sortMode -> withContext env $ \repo _ context database -> do
     refresh repo context database
-    rows <- listIssues database status tagFilterValue archives False [] limit
-    emitRows options issueListFields rows
-  IssueReady tagFilterValue limit -> withContext options $ \repo _ context database -> do
+    let queryLimit = case sortMode of
+          SortUpdated -> limit
+          SortImpact -> Nothing
+    rows <- listIssues database status tagFilterValue archives False [] queryLimit
+    emitIssues env repo context database sortMode limit rows
+  IssueReady tagFilterValue limit sortMode -> withContext env $ \repo _ context database -> do
     refresh repo context database
-    rows <- readyIssues repo context database tagFilterValue limit
-    emitRows options issueListFields rows
-  IssueShow reference -> withContext options $ \repo _ context database -> do
+    let queryLimit = case sortMode of
+          SortUpdated -> limit
+          SortImpact -> Nothing
+    rows <- readyIssues repo context database tagFilterValue queryLimit
+    emitIssues env repo context database sortMode limit rows
+  IssueShow reference -> withContext env $ \repo _ context database -> do
     refresh repo context database
     identifier <- resolveAnyIssue database reference
     rows <- query database "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at,removed_at,removal_reason,removal_actor,removal_agent_id FROM issues WHERE id=?" [SqlText identifier]
@@ -649,14 +811,20 @@ runIssue options command = case command of
     resolutions <- query database "SELECT event_id,actor,agent_id,forced,COALESCE(reason,''),failed_anchors,created_at FROM issue_resolutions WHERE issue_id=? ORDER BY created_at,event_id" [SqlText identifier]
     conflicts <- query database "SELECT event_id,operation,COALESCE(expected_revision,''),COALESCE(actual_revision,''),detail FROM conflicts WHERE entity_type='issue' AND entity_id=? ORDER BY event_id" [SqlText identifier]
     claims <- filter ((== identifier) . leaseIssue) <$> activeLeases repo context
-    emit options (issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims)
-  IssueEdit reference title body bodyFile status -> withMutationIdentity options $ \repo identity context database -> do
+    emit env (issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims)
+  IssueEdit reference title body bodyFile status force -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     forM_ status validateEditableStatus
     identifier <- resolveIssue database reference
     changedBody <- case (body, bodyFile) of
       (Nothing, Nothing) -> pure Nothing
       _ -> Just <$> (readOptionalContent body bodyFile >>= normalizeIssueBody repo)
     when (all not [isJust title, isJust changedBody, isJust status]) (ioError (userError "no issue fields were changed"))
+    cfg <- loadRepoConfig database
+    warnings <- case status of
+      Nothing -> pure []
+      Just newStatus -> evaluatePendingHealth cfg repo context database force
+        (virtSetStatus identifier newStatus False)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
@@ -668,14 +836,15 @@ runIssue options command = case command of
     statusValue <- case currentStatus of
       [[SqlText value]] -> pure value
       _ -> ioError (userError "invalid issue projection")
-    emit options (object
+    emitWithWarnings env (object
       [ "id" .= identifier
       , "updated" .= True
       , "status" .= statusValue
       , "claim_renewed" .= isJust renewed
       , "claim" .= fmap leaseJson renewed
-      ])
-  IssueComment reference bodyOption file -> withMutationIdentity options $ \repo identity context database -> do
+      ]) warnings
+  IssueComment reference bodyOption file -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     identifier <- resolveIssue database reference
     body <- readRequiredContent bodyOption file
     comment <- newEntityId
@@ -684,14 +853,15 @@ runIssue options command = case command of
       ["operation" .= ("issue.comment" :: Text), "id" .= identifier,
        "comment_id" .= comment, "body" .= body, "created_at" .= now])
     renewed <- renewOwnClaim options repo context identity identifier
-    emit options (object
+    emit env (object
       [ "comment_id" .= comment
       , "issue_id" .= identifier
       , "agent_id" .= globalAgentId options
       , "claim_renewed" .= isJust renewed
       , "claim" .= fmap leaseJson renewed
       ])
-  IssueClaim requested duration -> withLockedContext options $ \repo identity context database -> do
+  IssueClaim requested duration -> withLockedContext env $ \repo identity context database -> do
+    let options = envOptions env
     refresh repo context database
     agent <- requireAgentId options
     identifier <- case requested of
@@ -708,43 +878,81 @@ runIssue options command = case command of
       [[SqlText _]] -> pure ()
       _ -> ioError (userError "invalid issue projection")
     lease <- claimIssue repo context identity agent identifier duration
-    emit options (leaseJson lease)
-  IssueRelease reference -> withLockedContext options $ \repo identity context database -> do
+    emit env (leaseJson lease)
+  IssueRelease reference force -> withLockedContext env $ \repo identity context database -> do
+    let options = envOptions env
     refresh repo context database
     identifier <- resolveIssue database reference
     agent <- requireAgentId options
+    cfg <- loadRepoConfig database
+    let fingerprint = publicIdentityFingerprint (identityPublic identity)
+    warnings <- evaluatePendingHealth cfg repo context database force
+      (virtReleaseClaim identifier fingerprint agent)
     lease <- releaseIssue repo context identity agent identifier
-    emit options (leaseJson lease)
-  IssueTag add reference tags -> issueSimple options reference "issue.tag"
-    ["add" .= add, "tags" .= normalizeTags tags]
-  IssueLink add reference kind target -> withMutationIdentity options $ \repo identity context database -> do
+    emitWithWarnings env (leaseJson lease) warnings
+  IssueTag add reference tags force -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+        normalizedTags = normalizeTags tags
     identifier <- resolveIssue database reference
-    targetId <- resolveIssue database target
-    let (sourceId, normalizedKind, normalizedTarget) = case kind of
-          Blocks -> (targetId, DependsOn, identifier)
-          _ -> (identifier, kind, targetId)
+    cfg <- loadRepoConfig database
+    warnings <- evaluatePendingHealth cfg repo context database force
+      (virtTag add identifier normalizedTags)
+    baseRevision <- entityRevision database "issues" identifier
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      ["operation" .= ("issue.tag" :: Text), "id" .= identifier, "base_revision" .= baseRevision,
+       "updated_at" .= now, "add" .= add, "tags" .= normalizedTags])
+    renewed <- renewOwnClaim options repo context identity identifier
+    emitWithWarnings env (object
+      [ "id" .= identifier
+      , "updated" .= True
+      , "claim_renewed" .= isJust renewed
+      , "claim" .= fmap leaseJson renewed
+      ]) warnings
+  IssueLink add reference rawRelation target force -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    cfg <- loadRepoConfig database
+    kind <- either (ioError . userError . Text.unpack) pure (resolveRelationKind cfg rawRelation)
+    let resolveTarget = if add then resolveIssue database else resolveAnyIssue database
+    (identifier, targetId, sourceId, normalizedKind, normalizedTarget) <- case kind of
+      Blocks -> do
+        srcId <- resolveIssue database target
+        blkId <- resolveTarget reference
+        pure (blkId, srcId, srcId, DependsOn, blkId)
+      _ -> do
+        srcId <- resolveIssue database reference
+        dstId <- resolveTarget target
+        pure (srcId, dstId, srcId, kind, dstId)
     when (add && normalizedKind == DependsOn) $
       validateDependencyAddition database sourceId normalizedTarget
+    warnings <- if normalizedKind == DependsOn
+      then evaluatePendingHealth cfg repo context database force (virtLink add sourceId normalizedTarget)
+      else pure []
     now <- timestamp
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("issue.link" :: Text), "id" .= sourceId, "add" .= add,
        "kind" .= Text.pack (show normalizedKind), "target" .= normalizedTarget, "updated_at" .= now])
-    renewed <- renewOwnClaim options repo context identity identifier
-    emit options (object
+    renewed <- renewOwnClaim options repo context identity sourceId
+    emitWithWarnings env (object
       [ "id" .= identifier
       , "target" .= targetId
       , "updated" .= True
       , "claim_renewed" .= isJust renewed
       , "claim" .= fmap leaseJson renewed
-      ])
+      ]) warnings
   IssueResolve reference force reason -> do
     when (force && maybe True Text.null reason) (ioError (userError "--reason is required with --force"))
-    withMutationIdentity options $ \repo identity context database -> do
+    withMutationIdentity env $ \repo identity context database -> do
+      let options = envOptions env
       identifier <- resolveIssue database reference
       failures <- failingAnchors repo database identifier
       when (not (null failures) && not force) $ ioError (userError
         ("source snippets still exist: " <> Text.unpack (Text.intercalate ", " failures) <>
          "; update the source or use --force --reason ..."))
+      cfg <- loadRepoConfig database
+      -- Resolution only produces warning-level status.done-with-open-prerequisite; never refuse.
+      warnings <- evaluatePendingHealth cfg repo context database True
+        (virtSetStatus identifier "done" False)
       baseRevision <- entityRevision database "issues" identifier
       now <- timestamp
       _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
@@ -753,17 +961,35 @@ runIssue options command = case command of
          "updated_at" .= now, "force" .= force, "reason" .= reason,
          "failed_anchors" .= failures])
       released <- releaseOwnClaim options repo context identity identifier
-      emit options (object
+      emitWithWarnings env (object
         [ "id" .= identifier
         , "status" .= ("done" :: Text)
         , "forced" .= force
         , "claim_released" .= isJust released
         , "claim" .= fmap leaseJson released
-        ])
-  IssueReopen reference -> issueSimple options reference "issue.reopen" []
+        ]) warnings
+  IssueReopen reference force -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    identifier <- resolveIssue database reference
+    cfg <- loadRepoConfig database
+    warnings <- evaluatePendingHealth cfg repo context database force
+      (virtSetStatus identifier "ready" True)
+    baseRevision <- entityRevision database "issues" identifier
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      ["operation" .= ("issue.reopen" :: Text), "id" .= identifier,
+       "base_revision" .= baseRevision, "updated_at" .= now])
+    renewed <- renewOwnClaim options repo context identity identifier
+    emitWithWarnings env (object
+      [ "id" .= identifier
+      , "updated" .= True
+      , "claim_renewed" .= isJust renewed
+      , "claim" .= fmap leaseJson renewed
+      ]) warnings
   IssueArchive archive references status before dryRun ->
-    runIssueArchive options archive references status before dryRun
-  IssueRemove reference reason -> withMutationIdentity options $ \repo identity context database -> do
+    runIssueArchive env archive references status before dryRun
+  IssueRemove reference reason force -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     when (Text.null (Text.strip reason)) (ioError (userError "--reason must not be empty"))
     identifier <- resolveIssue database reference
     rows <- query database "SELECT status,revision FROM issues WHERE id=? AND removed_at IS NULL"
@@ -776,15 +1002,17 @@ runIssue options command = case command of
     leases <- activeLeases repo context
     when (any ((== identifier) . leaseIssue) leases) $
       ioError (userError "a claimed issue cannot be removed; release its claim first")
+    cfg <- loadRepoConfig database
+    warnings <- evaluatePendingHealth cfg repo context database force (virtRemove identifier)
     now <- timestamp
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       [ "operation" .= ("issue.remove" :: Text), "id" .= identifier
       , "base_revision" .= baseRevision, "removed_at" .= now
       , "reason" .= Text.strip reason
       ])
-    emit options (object ["id" .= identifier, "removed" .= True,
-      "removed_at" .= now, "reason" .= Text.strip reason])
-  IssueLint reference -> withContext options $ \repo _ context database -> do
+    emitWithWarnings env (object ["id" .= identifier, "removed" .= True,
+      "removed_at" .= now, "reason" .= Text.strip reason]) warnings
+  IssueLint reference -> withContext env $ \repo _ context database -> do
     refresh repo context database
     identifier <- resolveIssue database reference
     rows <- query database "SELECT body FROM issues WHERE id=?" [SqlText identifier]
@@ -793,7 +1021,7 @@ runIssue options command = case command of
         _ <- normalizeIssueBody repo body
         failures <- failingAnchors repo database identifier
         let compound = looksCompound body
-        emit options (object
+        emit env (object
           [ "id" .= identifier
           , "ok" .= (not compound && null failures)
           , "compound" .= compound
@@ -801,14 +1029,41 @@ runIssue options command = case command of
           , "source_anchor_failures" .= failures
           ])
       _ -> ioError (userError "invalid issue projection")
-  IssueGrep terms tagFilterValue status archives limit -> withContext options $ \repo _ context database -> do
+  IssueHealth tagFilterValue minSeverity archives checkMode -> withContext env $ \repo _ context database -> do
+    refresh repo context database
+    cfg <- loadRepoConfig database
+    graph <- loadHealthGraph repo context database
+    let includeArchived = archives /= ExcludeArchived
+        fullReport = analyzeHealthFiltered cfg (combinedTagExpression tagFilterValue) includeArchived True graph
+        displayReport = filterReportBySeverity minSeverity fullReport
+        checkThreshold = fromMaybe SeverityError minSeverity
+        hasCheckFailure = any ((>= checkThreshold) . findingSeverity) (reportFindings fullReport)
+    fmt <- readIORef (envFormat env)
+    case fmt of
+      Human -> TextIO.putStrLn (renderHealthHuman displayReport)
+      _ -> emit env (healthReportToJson displayReport)
+    when (checkMode && hasCheckFailure) (throwIO HealthCheckFailure)
+  IssueWhy reference -> withContext env $ \repo _ context database -> do
+    refresh repo context database
+    identifier <- resolveAnyIssue database reference
+    cfg <- loadRepoConfig database
+    (leases, totalRefs) <- activeLeasesWithCount repo context
+    graph <- loadHealthGraphWithLeases database leases totalRefs
+    report <- maybe (ioError (userError ("unknown issue: " <> Text.unpack identifier))) pure
+      (explainWhy cfg graph identifier)
+    fmt <- readIORef (envFormat env)
+    case fmt of
+      Human -> TextIO.putStrLn (renderWhyHuman report)
+      _ -> emit env (whyReportToJson leases report)
+  IssueGrep terms tagFilterValue status archives limit -> withContext env $ \repo _ context database -> do
     refresh repo context database
     rows <- search database terms (Just "issue") tagFilterValue status archives limit
-    emitRows options ["type", "id", "title", "snippet"] rows
+    emitRows env ["type", "id", "title", "snippet"] rows
 
-runIssueArchive :: GlobalOptions -> Bool -> [Text] -> Maybe Text -> Maybe Text -> Bool -> IO ()
-runIssueArchive options archive references status before dryRun =
-  (if dryRun then withContext else withMutationIdentity) options $ \repo identity context database -> do
+runIssueArchive :: AppEnv -> Bool -> [Text] -> Maybe Text -> Maybe Text -> Bool -> IO ()
+runIssueArchive env archive references status before dryRun =
+  (if dryRun then withContext else withMutationIdentity) env $ \repo identity context database -> do
+    let options = envOptions env
     when (not archive && (isJust status || isJust before || dryRun)) $
       ioError (userError "unarchive cannot be combined with bulk selectors or --dry-run")
     when (not (null references) && (isJust status || isJust before)) $
@@ -846,7 +1101,7 @@ runIssueArchive options archive references status before dryRun =
       ("claimed issues cannot be archived: " <>
        Text.unpack (Text.intercalate ", " claimed)))
     if dryRun || null candidates
-      then emit options (archiveResult archive dryRun candidates)
+      then emit env (archiveResult archive dryRun candidates)
       else do
         now <- timestamp
         let operation = if archive then ("issue.archive" :: Text) else "issue.unarchive"
@@ -857,7 +1112,7 @@ runIssueArchive options archive references status before dryRun =
               ] | [SqlText identifier, _, _, _, SqlText revision, _] <- candidates]
         _ <- appendAndRefresh (globalAgentId options) repo identity context database
           (object ["operation" .= ("issue.lifecycle.batch" :: Text), "items" .= items])
-        emit options (archiveResult archive False candidates)
+        emit env (archiveResult archive False candidates)
  where
   matchesArchiveState True [_, _, _, SqlNull, _, _] = True
   matchesArchiveState False [_, _, _, SqlText _, _, _] = True
@@ -894,9 +1149,9 @@ parseArchiveCutoff raw = do
       "--before must be an age such as 90d or 12h, a date, or a UTC timestamp")) pure absolute
   pure (Text.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" cutoff))
 
-runTag :: GlobalOptions -> TagCommand -> IO ()
-runTag options command = case command of
-  TagList includeArchived -> withContext options $ \repo _ context database -> do
+runTag :: AppEnv -> TagCommand -> IO ()
+runTag env command = case command of
+  TagList includeArchived -> withContext env $ \repo _ context database -> do
     refresh repo context database
     rows <- query database
       ("WITH tag_counts(tag,issue_count,document_count) AS (" <>
@@ -906,13 +1161,14 @@ runTag options command = case command of
        "SELECT tag,SUM(issue_count),SUM(document_count),SUM(issue_count)+SUM(document_count) " <>
        "FROM tag_counts GROUP BY tag ORDER BY 4 DESC,tag")
       [SqlInteger (if includeArchived then 1 else 0)]
-    emitRows options ["tag", "issues", "documents", "total"] rows
-  TagRename old new includeArchived -> runTagMutation options includeArchived old (Just new)
-  TagRemove tag includeArchived -> runTagMutation options includeArchived tag Nothing
+    emitRows env ["tag", "issues", "documents", "total"] rows
+  TagRename old new includeArchived force -> runTagMutation env includeArchived old (Just new) force
+  TagRemove tag includeArchived force -> runTagMutation env includeArchived tag Nothing force
 
-runTagMutation :: GlobalOptions -> Bool -> Text -> Maybe Text -> IO ()
-runTagMutation options includeArchived old replacement =
-  withMutationIdentity options $ \repo identity context database -> do
+runTagMutation :: AppEnv -> Bool -> Text -> Maybe Text -> Bool -> IO ()
+runTagMutation env includeArchived old replacement force =
+  withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     oldTag <- normalizeOneTag old
     newTag <- traverse normalizeOneTag replacement
     when (newTag == Just oldTag) (ioError (userError "the new tag must differ from the old tag"))
@@ -926,8 +1182,13 @@ runTagMutation options includeArchived old replacement =
     let issueIds = [identifier | [SqlText identifier] <- issueRows]
         documentIds = [identifier | [SqlText identifier] <- documentRows]
         affected = length issueIds + length documentIds
-    if affected == 0 then emit options (tagMutationResult oldTag newTag issueIds documentIds)
+    if affected == 0 then emit env (tagMutationResult oldTag newTag issueIds documentIds)
     else do
+      cfg <- loadRepoConfig database
+      let virtualTransform = case newTag of
+            Just targetTag -> virtTagRename oldTag targetTag issueIds
+            Nothing -> virtTagRemove oldTag issueIds
+      warnings <- evaluatePendingHealth cfg repo context database force virtualTransform
       now <- timestamp
       let operation = maybe ("tag.remove" :: Text) (const "tag.rename") newTag
           replacementField = maybe [] (\tag -> ["replacement" .= tag]) newTag
@@ -936,7 +1197,7 @@ runTagMutation options includeArchived old replacement =
          , "issue_ids" .= issueIds, "document_ids" .= documentIds
          , "updated_at" .= now
          ] <> replacementField))
-      emit options (tagMutationResult oldTag newTag issueIds documentIds)
+      emitWithWarnings env (tagMutationResult oldTag newTag issueIds documentIds) warnings
  where
   tagMutationResult oldTag newTag issueIds documentIds = object
     [ "tag" .= oldTag, "replacement" .= newTag
@@ -952,25 +1213,11 @@ normalizeOneTag value = case normalizeTags [value] of
 uniqueTexts :: [Text] -> [Text]
 uniqueTexts [] = []
 uniqueTexts (value : rest) = value : uniqueTexts (filter (/= value) rest)
-issueSimple :: GlobalOptions -> Text -> Text -> [Pair] -> IO ()
-issueSimple options reference operation fields = withMutationIdentity options $ \repo identity context database -> do
-  identifier <- resolveIssue database reference
-  baseRevision <- entityRevision database "issues" identifier
-  now <- timestamp
-  _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
-    (["operation" .= operation, "id" .= identifier, "base_revision" .= baseRevision,
-      "updated_at" .= now] <> fields))
-  renewed <- renewOwnClaim options repo context identity identifier
-  emit options (object
-    [ "id" .= identifier
-    , "updated" .= True
-    , "claim_renewed" .= isJust renewed
-    , "claim" .= fmap leaseJson renewed
-    ])
 
-runDoc :: GlobalOptions -> DocCommand -> IO ()
-runDoc options command = case command of
-  DocAdd path title file tags -> withMutationIdentity options $ \repo identity context database -> do
+runDoc :: AppEnv -> DocCommand -> IO ()
+runDoc env command = case command of
+  DocAdd path title file tags -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     virtualPath <- normalizeDocPath repo path
     duplicate <- query database "SELECT id FROM documents WHERE path=?" [SqlText (Text.pack virtualPath)]
     unless (null duplicate) (ioError (userError "a document already exists at that virtual path"))
@@ -980,8 +1227,8 @@ runDoc options command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("doc.add" :: Text), "id" .= identifier, "path" .= virtualPath,
        "title" .= title, "content" .= content, "tags" .= normalizeTags tags, "updated_at" .= now])
-    emit options (object ["id" .= identifier, "path" .= virtualPath])
-  DocList tagFilterValue limit -> withContext options $ \repo _ context database -> do
+    emit env (object ["id" .= identifier, "path" .= virtualPath])
+  DocList tagFilterValue limit -> withContext env $ \repo _ context database -> do
     refresh repo context database
     let (tagClause, tagParameters) = entityTagClause "document_tags" "document_id" "d.id"
           (combinedTagExpression tagFilterValue)
@@ -991,13 +1238,14 @@ runDoc options command = case command of
       ("SELECT d.id,d.path,COALESCE(d.title,''),d.updated_at FROM documents d WHERE 1=1" <>
         tagClause <> " ORDER BY d.path" <> limitClause)
       (tagParameters <> limitParameters)
-    emitRows options ["id", "path", "title", "updated_at"] rows
-  DocShow reference -> withContext options $ \repo _ context database -> do
+    emitRows env ["id", "path", "title", "updated_at"] rows
+  DocShow reference -> withContext env $ \repo _ context database -> do
     refresh repo context database
     identifier <- resolveDocument database reference
     query database "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE id=?" [SqlText identifier] >>=
-      emitRows options ["id", "path", "title", "content", "updated_at"]
-  DocEdit reference content file -> withMutationIdentity options $ \repo identity context database -> do
+      emitRows env ["id", "path", "title", "content", "updated_at"]
+  DocEdit reference content file -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     identifier <- resolveDocument database reference
     newContent <- readRequiredContent content file
     baseRevision <- entityRevision database "documents" identifier
@@ -1005,8 +1253,9 @@ runDoc options command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("doc.edit" :: Text), "id" .= identifier, "content" .= newContent,
        "base_revision" .= baseRevision, "updated_at" .= now])
-    emit options (object ["id" .= identifier, "updated" .= True])
-  DocMove reference path -> withMutationIdentity options $ \repo identity context database -> do
+    emit env (object ["id" .= identifier, "updated" .= True])
+  DocMove reference path -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     identifier <- resolveDocument database reference
     virtualPath <- normalizeDocPath repo path
     duplicate <- query database "SELECT id FROM documents WHERE path=? AND id<>?"
@@ -1017,25 +1266,40 @@ runDoc options command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("doc.move" :: Text), "id" .= identifier, "path" .= virtualPath,
        "base_revision" .= baseRevision, "updated_at" .= now])
-    emit options (object ["id" .= identifier, "path" .= virtualPath])
-  DocRemove reference -> docSimple options reference "doc.remove" []
-  DocTag add reference tags -> docSimple options reference "doc.tag" ["add" .= add, "tags" .= normalizeTags tags]
-  DocLink add reference kind target -> docSimple options reference "doc.link"
-    ["add" .= add, "kind" .= Text.pack (show kind), "target" .= target]
+    emit env (object ["id" .= identifier, "path" .= virtualPath])
+  DocRemove reference -> docSimple env reference "doc.remove" []
+  DocTag add reference tags -> docSimple env reference "doc.tag" ["add" .= add, "tags" .= normalizeTags tags]
+  DocLink add reference rawRelation target -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    cfg <- loadRepoConfig database
+    kind <- either (ioError . userError . Text.unpack) pure (resolveRelationKind cfg rawRelation)
+    let normalizedKind = case kind of
+          Blocks -> DependsOn
+          other -> other
+    identifier <- resolveDocument database reference
+    baseRevision <- entityRevision database "documents" identifier
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      [ "operation" .= ("doc.link" :: Text), "id" .= identifier, "base_revision" .= baseRevision
+      , "updated_at" .= now, "add" .= add, "kind" .= Text.pack (show normalizedKind), "target" .= target
+      ])
+    emit env (object ["id" .= identifier, "updated" .= True])
 
-docSimple :: GlobalOptions -> Text -> Text -> [Pair] -> IO ()
-docSimple options reference operation fields = withMutationIdentity options $ \repo identity context database -> do
+docSimple :: AppEnv -> Text -> Text -> [Pair] -> IO ()
+docSimple env reference operation fields = withMutationIdentity env $ \repo identity context database -> do
+  let options = envOptions env
   identifier <- resolveDocument database reference
   baseRevision <- entityRevision database "documents" identifier
   now <- timestamp
   _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
     (["operation" .= operation, "id" .= identifier, "base_revision" .= baseRevision,
       "updated_at" .= now] <> fields))
-  emit options (object ["id" .= identifier, "updated" .= True])
+  emit env (object ["id" .= identifier, "updated" .= True])
 
-runSecret :: GlobalOptions -> SecretCommand -> IO ()
-runSecret options command = case command of
-  SecretSet name value file allowInsecureValue description -> withMutationIdentity options $ \repo identity context database -> do
+runSecret :: AppEnv -> SecretCommand -> IO ()
+runSecret env command = case command of
+  SecretSet name value file allowInsecureValue description -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     when (isJust value && not allowInsecureValue) $
       ioError (userError "--value requires --allow-insecure-value; prefer stdin or --file")
     plaintext <- Text.encodeUtf8 <$> readRequiredContent value file
@@ -1049,9 +1313,9 @@ runSecret options command = case command of
       ["operation" .= ("secret.set" :: Text), "name" .= name, "description" .= description,
        "epoch" .= epoch, "nonce" .= encodeBase64Url nonce, "ciphertext" .= encodeBase64Url ciphertext,
        "cipher_suite" .= ("xchacha20-poly1305-ietf-v1" :: Text)])
-    emit options (object ["name" .= name, "set" .= True])
-  SecretGet name -> withContext options $ \repo _ context database -> do
-    when (globalMessageFormat options `elem` [Json, JsonLines]) $
+    emit env (object ["name" .= name, "set" .= True])
+  SecretGet name -> withContext env $ \repo _ context database -> do
+    when (globalMessageFormat (envOptions env) `elem` [Just Json, Just JsonLines]) $
       ioError (userError "secret get emits raw bytes and cannot be combined with a JSON message format")
     refresh repo context database
     rows <- query database "SELECT epoch,nonce,ciphertext FROM secrets WHERE name=?" [SqlText name]
@@ -1065,75 +1329,77 @@ runSecret options command = case command of
           (ioError (userError "secret authentication failed")) pure
         BS.putStr plaintext
       _ -> ioError (userError ("unknown secret: " <> Text.unpack name))
-  SecretList -> withContext options $ \repo _ context database -> do
+  SecretList -> withContext env $ \repo _ context database -> do
     refresh repo context database
     query database "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" [] >>=
-      emitRows options ["name", "description", "epoch"]
-  SecretRemove name -> withMutationIdentity options $ \repo identity context database -> do
+      emitRows env ["name", "description", "epoch"]
+  SecretRemove name -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
     _ <- appendAndRefresh (globalAgentId options) repo identity context database
       (object ["operation" .= ("secret.remove" :: Text), "name" .= name])
-    emit options (object ["name" .= name, "removed" .= True])
+    emit env (object ["name" .= name, "removed" .= True])
 
-runAdmin :: GlobalOptions -> AdminCommand -> IO ()
-runAdmin options command = case command of
-  AdminList -> withContext options $ \_ _ context _ ->
-    emit options (Aeson.toJSON (map memberJson (Map.elems (trustStateMembers (trustContextState context)))))
-  AdminShow reference -> withContext options $ \_ _ context _ -> do
+runAdmin :: AppEnv -> AdminCommand -> IO ()
+runAdmin env command = case command of
+  AdminList -> withContext env $ \_ _ context _ ->
+    emit env (Aeson.toJSON (map memberJson (Map.elems (trustStateMembers (trustContextState context)))))
+  AdminShow reference -> withContext env $ \_ _ context _ -> do
     member <- resolveMember context reference
-    emit options (memberJson member)
-  AdminTrust path role -> withTrustMutation options (\repo identity context -> do
+    emit env (memberJson member)
+  AdminTrust path role -> withTrustMutation env (\repo identity context -> do
     when (not (trustStateRolesEnabled (trustContextState context)) && isJust role) $
       ioError (userError "--role is only valid after `gremlin admin roles enable`")
     public <- loadPublicIdentity path
     updated <- trustIdentity repo identity context public role
     pure (updated, object ["trusted" .= publicIdentityFingerprint public,
-      "trust" .= trustStateId (trustContextState updated)])) >>= emit options
-  AdminRevoke reference -> withTrustMutation options (\repo identity context -> do
+      "trust" .= trustStateId (trustContextState updated)])) >>= emit env
+  AdminRevoke reference -> withTrustMutation env (\repo identity context -> do
     member <- resolveMember context reference
     updated <- revokeIdentity repo identity context (trustMemberFingerprint member)
     void (rebuildCacheAtomically repo updated)
     pure (updated, object ["revoked" .= trustMemberFingerprint member,
-      "epoch" .= trustStateEpoch (trustContextState updated)])) >>= emit options
-  AdminRotate -> withTrustMutation options (\repo identity context -> do
+      "epoch" .= trustStateEpoch (trustContextState updated)])) >>= emit env
+  AdminRotate -> withTrustMutation env (\repo identity context -> do
     updated <- rotateTrust repo identity context
     void (rebuildCacheAtomically repo updated)
     pure (updated, object ["rotated" .= True,
-      "epoch" .= trustStateEpoch (trustContextState updated)])) >>= emit options
-  AdminRolesEnable -> withTrustMutation options (\repo identity context -> do
+      "epoch" .= trustStateEpoch (trustContextState updated)])) >>= emit env
+  AdminRolesEnable -> withTrustMutation env (\repo identity context -> do
     updated <- enableRoles repo identity context
     pure (updated, object ["roles_enabled" .=
-      trustStateRolesEnabled (trustContextState updated)])) >>= emit options
-  AdminRoleSet reference role -> withTrustMutation options (\repo identity context -> do
+      trustStateRolesEnabled (trustContextState updated)])) >>= emit env
+  AdminRoleSet reference role -> withTrustMutation env (\repo identity context -> do
     member <- resolveMember context reference
     updated <- setMemberRole repo identity context (trustMemberFingerprint member) role
     pure (updated, object ["member" .= trustMemberFingerprint member, "role" .= show role,
-      "trust" .= trustStateId (trustContextState updated)])) >>= emit options
-  AdminGc -> withLockedContext options $ \repo _ context database -> do
+      "trust" .= trustStateId (trustContextState updated)])) >>= emit env
+  AdminGc -> withLockedContext env $ \repo _ context database -> do
     count <- rebuildProjection repo context database
     void (gitText repo ["gc"])
-    emit options (object ["verified_events" .= count, "git_gc" .= True])
-  AdminDeinit dryRun confirmation -> runDeinit options dryRun confirmation
-  AdminAnchorShow -> withRepositoryMode options Shared $ \repo -> do
-    identity <- selectedIdentity options
+    emit env (object ["verified_events" .= count, "git_gc" .= True])
+  AdminDeinit dryRun confirmation -> runDeinit env dryRun confirmation
+  AdminAnchorShow -> withRepositoryMode env Shared $ \repo -> do
+    identity <- selectedIdentity (envOptions env)
     context <- loadTrust repo identity
     stored <- readAnchor repo context
-    emit options (object ["repository_id" .= trustStateRepository (trustContextState context),
+    emit env (object ["repository_id" .= trustStateRepository (trustContextState context),
       "anchored_trust" .= fmap rollbackAnchorTrust stored,
       "anchored_data_frontier" .= maybe [] rollbackAnchorData stored,
       "current_trust" .= trustStateId (trustContextState context)])
-  AdminAnchorAccept expected reason -> withRepositoryLock options $ \repo -> do
-    identity <- selectedIdentity options
+  AdminAnchorAccept expected reason -> withRepositoryLock env $ \repo -> do
+    identity <- selectedIdentity (envOptions env)
     context <- loadTrust repo identity
     stored <- readAnchor repo context
     let expectedValue = if expected == "none" then Nothing else Just expected
     unless (fmap rollbackAnchorTrust stored == expectedValue) $
       ioError (userError "rollback anchor changed; inspect `gremlin admin anchor show` and retry with the exact current value")
     replaceAnchor repo context stored (Just reason)
-    emit options (object ["accepted" .= trustStateId (trustContextState context),
+    emit env (object ["accepted" .= trustStateId (trustContextState context),
       "previous" .= fmap rollbackAnchorTrust stored, "reason" .= reason])
 
-runDeinit :: GlobalOptions -> Bool -> Maybe Text -> IO ()
-runDeinit options dryRun confirmation = do
+runDeinit :: AppEnv -> Bool -> Maybe Text -> IO ()
+runDeinit env dryRun confirmation = do
+  let options = envOptions env
   repo <- discoverRepository (globalRepo options)
   (repositoryId, resuming) <- deinitRepositoryIdentity options repo
   case confirmation of
@@ -1145,7 +1411,7 @@ runDeinit options dryRun confirmation = do
         Text.unpack repositoryId))
   plan <- buildDeinitPlan repo repositoryId
   if dryRun
-    then emit options (deinitPlanJson repo repositoryId True resuming plan)
+    then emit env (deinitPlanJson repo repositoryId True resuming plan)
     else do
       writeDeinitMarker repo repositoryId
       daemonUnregistered <- unregisterGremlinRepositoryIfRunning repo
@@ -1164,7 +1430,7 @@ runDeinit options dryRun confirmation = do
       -- in common state until last makes a killed cleanup safely resumable.
       removePathForcibly (deinitPlanUserState plan)
       removePathForcibly (deinitPlanCommonState plan)
-      emit options (object
+      emit env (object
         [ "deinitialized" .= True
         , "repository_id" .= repositoryId
         , "repository" .= repositoryRoot repo
@@ -1303,8 +1569,8 @@ removeGremlinExclude repo = do
       renameFile temporary path `finally` removeIfPresent temporary
       pure True
 
-runExport :: GlobalOptions -> OutputFormat -> Maybe FilePath -> IO ()
-runExport options format output = withContext options $ \repo _ context database -> do
+runExport :: AppEnv -> OutputFormat -> Maybe FilePath -> IO ()
+runExport env format output = withContext env $ \repo _ context database -> do
   refresh repo context database
   issues <- query database "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at FROM issues WHERE removed_at IS NULL ORDER BY created_at,id" []
   docs <- query database "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents ORDER BY path" []
@@ -1313,29 +1579,38 @@ runExport options format output = withContext options $ \repo _ context database
   let projectionRevision = case projection of
         [[SqlText value]] -> value
         _ -> ""
-  let rendered = case format of
-        OutputJson -> Text.decodeUtf8 (LBS.toStrict (Aeson.encode (object
-          [ "format" .= (1 :: Int)
-          , "repository_id" .= trustStateRepository (trustContextState context)
-          , "trust_head" .= trustStateId (trustContextState context)
-          , "projection_revision" .= projectionRevision
-          , "secret_policy" .= ("metadata-only" :: Text)
-          , "issues" .= rowsJson issueFields issues
-          , "documents" .= rowsJson ["id", "path", "title", "content", "updated_at"] docs
-          , "secret_metadata" .= rowsJson ["name", "description", "epoch"] secrets
-          ]))) <> "\n"
-        OutputMarkdown -> renderMarkdown issues docs secrets
+  rendered <- case format of
+    OutputJson -> do
+      (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, allLeases, impacts) <-
+        loadBulkIssueMetadata repo context database
+      let enrichedIssues =
+            [ enrichIssueJson tagsByIssue outgoingByIssue incomingByIssue claimsByIssue allLeases impacts
+                issueFields row
+            | row <- issues
+            ]
+      pure $ Text.decodeUtf8 (LBS.toStrict (Aeson.encode (object
+        [ "format" .= (1 :: Int)
+        , "repository_id" .= trustStateRepository (trustContextState context)
+        , "trust_head" .= trustStateId (trustContextState context)
+        , "projection_revision" .= projectionRevision
+        , "secret_policy" .= ("metadata-only" :: Text)
+        , "issues" .= enrichedIssues
+        , "documents" .= rowsJson ["id", "path", "title", "content", "updated_at"] docs
+        , "secret_metadata" .= rowsJson ["name", "description", "epoch"] secrets
+        ]))) <> "\n"
+    OutputMarkdown -> pure (renderMarkdown issues docs secrets)
   maybe (TextIO.putStr rendered) (`TextIO.writeFile` rendered) output
 
-runBackup :: GlobalOptions -> BackupCommand -> IO ()
-runBackup options backup = case backup of
-  BackupCreate path -> withRepositoryMode options Shared $ \repo -> do
+runBackup :: AppEnv -> BackupCommand -> IO ()
+runBackup env backup = case backup of
+  BackupCreate path -> withRepositoryMode env Shared $ \repo -> do
       refs <- fmap fst <$> listRefTips repo "refs/gremlin/"
       when (null refs) (ioError (userError "repository has no Gremlin refs"))
       void (gitText repo (["bundle", "create", path] <> map Text.unpack refs))
-      emit options (object ["created" .= path, "refs" .= length refs])
-  BackupVerify path -> verifyBackup options path >>= emit options
-  BackupRestore path -> withRepositoryLock options $ \lockedRepo -> do
+      emit env (object ["created" .= path, "refs" .= length refs])
+  BackupVerify path -> verifyBackup (envOptions env) path >>= emit env
+  BackupRestore path -> withRepositoryLock env $ \lockedRepo -> do
+      let options = envOptions env
       void (verifyBackup options path)
       current <- listRefTips lockedRepo "refs/gremlin/"
       headsText <- gitText lockedRepo ["bundle", "list-heads", path]
@@ -1361,7 +1636,7 @@ runBackup options backup = case backup of
         void (ensureLocalReplica lockedRepo)
         advanceGovernanceHead lockedRepo context
         writeAnchor lockedRepo context) `onException` rollback
-      emit options (object ["restored" .= path, "refs" .= length refs])
+      emit env (object ["restored" .= path, "refs" .= length refs])
 
 verifyBackup :: GlobalOptions -> FilePath -> IO Value
 verifyBackup options path = do
@@ -1402,45 +1677,51 @@ withTemporaryRepository label = bracket create removePathForcibly
     callProcess "git" ["-C", directory, "init", "-q"]
     pure directory
 
-withContext :: GlobalOptions -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
-withContext options action = do
+withContext :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withContext env action = do
+  let options = envOptions env
   repo <- discoverRepository (globalRepo options)
   trustRefs <- listRefTips repo "refs/gremlin/trust/"
   when (null trustRefs) $
     ioError (userError "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`")
   withRepositoryModeAt options Shared repo $ \lockedRepo ->
-    withContextAt options lockedRepo action
+    withContextAt env lockedRepo action
 
-withContextAt :: GlobalOptions -> Repository ->
+withContextAt :: AppEnv -> Repository ->
   (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
-withContextAt options repo action = do
+withContextAt env repo action = do
+  let options = envOptions env
   trustRefs <- listRefTips repo "refs/gremlin/trust/"
   when (null trustRefs) $
     ioError (userError "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`")
   identity <- selectedIdentity options
   context <- loadTrust repo identity
   unless (globalHistorical options) (validateAnchor repo context)
-  withUsableCache repo context (action repo identity context)
+  withUsableCache repo context $ \database -> do
+    cfg <- loadRepoConfig database
+    writeIORef (envFormat env) (fromMaybe (configMessageFormat cfg) (globalMessageFormat options))
+    action repo identity context database
 
-withLockedContext :: GlobalOptions -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
-withLockedContext options action = withRepositoryLock options $ \repo -> do
-  when (globalHistorical options) $
+withLockedContext :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withLockedContext env action = withRepositoryLock env $ \repo -> do
+  when (globalHistorical (envOptions env)) $
     ioError (userError "--historical is read-only and cannot be used with mutations")
   lockedRepo <- ensureLocalReplica repo
-  withContextAt options lockedRepo $ \_ identity context database -> do
+  withContextAt env lockedRepo $ \_ identity context database -> do
     ensureWriterCompatible context
     validateGovernanceForWrite context
     action lockedRepo identity context database
 
-withMutation :: GlobalOptions -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withMutation :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
 withMutation = withMutationIdentity
 
-withMutationIdentity :: GlobalOptions -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withMutationIdentity :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
 withMutationIdentity = withLockedContext
 
-withTrustMutation :: GlobalOptions ->
+withTrustMutation :: AppEnv ->
   (Repository -> Identity -> TrustContext -> IO (TrustContext, a)) -> IO a
-withTrustMutation options action = withRepositoryLock options $ \repo -> do
+withTrustMutation env action = withRepositoryLock env $ \repo -> do
+  let options = envOptions env
   when (globalHistorical options) $
     ioError (userError "--historical is read-only and cannot be used with trust mutations")
   repoWithReplica <- ensureLocalReplica repo
@@ -1469,11 +1750,12 @@ withTrustMutation options action = withRepositoryLock options $ \repo -> do
     removeIfPresent (governancePendingPath path)
     pure result
 
-withRepositoryLock :: GlobalOptions -> (Repository -> IO a) -> IO a
-withRepositoryLock options = withRepositoryMode options Exclusive
+withRepositoryLock :: AppEnv -> (Repository -> IO a) -> IO a
+withRepositoryLock env = withRepositoryMode env Exclusive
 
-withRepositoryMode :: GlobalOptions -> SharedExclusive -> (Repository -> IO a) -> IO a
-withRepositoryMode options mode action = do
+withRepositoryMode :: AppEnv -> SharedExclusive -> (Repository -> IO a) -> IO a
+withRepositoryMode env mode action = do
+  let options = envOptions env
   repo <- discoverRepository (globalRepo options)
   withRepositoryModeAt options mode repo action
 
@@ -1616,7 +1898,9 @@ webMutation options repo identity payload = do
         , globalAgentId = Nothing
         , globalHistorical = False
         }
-  withMutationIdentity webOptions $ \lockedRepo lockedIdentity context database ->
+  formatRef <- newIORef (fromMaybe Human (globalMessageFormat webOptions))
+  let webEnv = AppEnv webOptions formatRef
+  withMutationIdentity webEnv $ \lockedRepo lockedIdentity context database ->
     void $ appendAndRefreshChecked lockedRepo lockedIdentity context database payload $ \eventId -> do
       conflicts <- query database "SELECT detail FROM conflicts WHERE event_id=?" [SqlText eventId]
       unless (null conflicts) $
@@ -1720,7 +2004,7 @@ listIssues database status tagFilterValue archives readyOnly claimed limit = que
     OnlyArchived -> " AND i.archived_at IS NOT NULL"
   sql = "SELECT i.id,i.title,i.status,i.updated_at,i.archived_at FROM issues i" <>
     " WHERE i.removed_at IS NULL" <> statusClause <> archiveClause <> tagClause <> claimClause <>
-    (if readyOnly then " AND NOT EXISTS (SELECT 1 FROM issue_relations r JOIN issues blocker ON blocker.id=r.target_id WHERE r.source_id=i.id AND r.kind='depends-on' AND blocker.status NOT IN ('done','cancelled'))" else "") <>
+    (if readyOnly then " AND NOT EXISTS (SELECT 1 FROM issue_relations r LEFT JOIN issues blocker ON blocker.id=r.target_id WHERE r.source_id=i.id AND r.kind='depends-on' AND (blocker.id IS NULL OR blocker.removed_at IS NOT NULL OR blocker.status<>'done'))" else "") <>
     " ORDER BY i.updated_at,i.id" <> limitClause
   parameters = statusParameters <> tagParameters <> map SqlText claimed <> limitParameters
 
@@ -1728,6 +2012,109 @@ readyIssues :: Repository -> TrustContext -> Database -> TagFilter -> Maybe Int 
 readyIssues repo context database tagFilterValue limit = do
   claimed <- map leaseIssue <$> activeLeases repo context
   listIssues database (Just "ready") tagFilterValue ExcludeArchived True claimed limit
+
+evaluatePendingHealth
+  :: RepoConfig
+  -> Repository
+  -> TrustContext
+  -> Database
+  -> Bool
+  -> (HealthGraph -> HealthGraph)
+  -> IO [HealthFinding]
+evaluatePendingHealth cfg repo context database force transform = case configOnMutation cfg of
+  HealthOff -> pure []
+  mode -> do
+    graphBefore <- loadHealthGraph repo context database
+    let graphAfter = transform graphBefore
+        beforeRep = analyzeHealthFiltered cfg Nothing False False graphBefore
+        afterRep = analyzeHealthFiltered cfg Nothing False False graphAfter
+        newFindings = diffHealthFindings beforeRep afterRep
+        newErrors = filter ((== SeverityError) . findingSeverity) newFindings
+    when (mode == HealthRefuse && not force && not (null newErrors)) $
+      throwIO (HealthRefused newErrors)
+    pure newFindings
+
+loadBulkIssueMetadata
+  :: Repository
+  -> TrustContext
+  -> Database
+  -> IO (Map.Map Text [Text], Map.Map Text [[SqlValue]], Map.Map Text [[SqlValue]], Map.Map Text [Lease], [Lease], Map.Map Text Int)
+loadBulkIssueMetadata repo context database = do
+  tagRows <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY issue_id,tag" []
+  relRows <- query database "SELECT source_id,kind,target_id FROM issue_relations ORDER BY source_id,kind,target_id" []
+  (leases, totalRefs) <- activeLeasesWithCount repo context
+  graph <- loadHealthGraphWithLeases database leases totalRefs
+  let tagsByIssue = Map.fromListWith (<>) [(iid, [tag]) | [SqlText iid, SqlText tag] <- tagRows]
+      outgoingByIssue = Map.fromListWith (<>)
+        [(src, [[SqlText kind, SqlText dst]]) | [SqlText src, SqlText kind, SqlText dst] <- relRows]
+      incomingByIssue = Map.fromListWith (<>)
+        [(dst, [[SqlText kind, SqlText src]]) | [SqlText src, SqlText kind, SqlText dst] <- relRows]
+      claimsByIssue = Map.fromListWith (<>) [(leaseIssue l, [l]) | l <- leases]
+      impacts = computeUnblocksCounts graph
+  pure (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, leases, impacts)
+
+enrichIssueJson
+  :: Map.Map Text [Text]
+  -> Map.Map Text [[SqlValue]]
+  -> Map.Map Text [[SqlValue]]
+  -> Map.Map Text [Lease]
+  -> [Lease]
+  -> Map.Map Text Int
+  -> [Text]
+  -> [SqlValue]
+  -> Value
+enrichIssueJson tagsByIssue outgoingByIssue incomingByIssue claimsByIssue allLeases impacts fields row =
+  let base = [AesonKey.fromText field .= sqlJson value | (field, value) <- zip fields row]
+      iid = case row of (SqlText value : _) -> value; _ -> ""
+      extra =
+        [ "tags" .= Map.findWithDefault [] iid tagsByIssue
+        , "relations" .=
+            (map (relationJson "outgoing" "target_id") (Map.findWithDefault [] iid outgoingByIssue) <>
+             map (relationJson "incoming" "source_id") (Map.findWithDefault [] iid incomingByIssue))
+        , "claims" .= map (leaseJsonWith allLeases) (Map.findWithDefault [] iid claimsByIssue)
+        , "unblocks_count" .= Map.findWithDefault 0 iid impacts
+        ]
+  in object (base <> extra)
+
+emitIssues
+  :: AppEnv
+  -> Repository
+  -> TrustContext
+  -> Database
+  -> IssueSort
+  -> Maybe Int
+  -> [[SqlValue]]
+  -> IO ()
+emitIssues env repo context database sortMode limit rows = do
+  fmt <- readIORef (envFormat env)
+  case (sortMode, fmt) of
+    (SortUpdated, Human) -> emitRows env issueListFields rows
+    (SortUpdated, Short) -> emitRows env issueListFields rows
+    _ -> do
+      (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, allLeases, impacts) <-
+        loadBulkIssueMetadata repo context database
+      let rowId (SqlText iid : _) = iid
+          rowId _ = ""
+          rowUpdated (_ : _ : _ : SqlText updated : _) = updated
+          rowUpdated _ = ""
+          orderedRows = case sortMode of
+            SortUpdated -> rows
+            SortImpact ->
+              let sorted = sortOn (\r -> (Down (Map.findWithDefault 0 (rowId r) impacts), rowUpdated r, rowId r)) rows
+              in maybe sorted (`take` sorted) limit
+      case fmt of
+        Json -> emit env $ Aeson.toJSON
+          [ enrichIssueJson tagsByIssue outgoingByIssue incomingByIssue claimsByIssue allLeases impacts
+              issueListFields row
+          | row <- orderedRows
+          ]
+        JsonLines -> forM_ orderedRows $ \row ->
+          emit env $ enrichIssueJson tagsByIssue outgoingByIssue incomingByIssue claimsByIssue allLeases impacts
+            issueListFields row
+        _ -> emitRows env (issueListFields <> ["unblocks_count"])
+          [ row <> [SqlInteger (fromIntegral (Map.findWithDefault 0 (rowId row) impacts))]
+          | row <- orderedRows
+          ]
 
 -- "open" is a query aggregate, never a stored workflow state.
 issueStatusClause :: Text -> Maybe Text -> (Text, [SqlValue])
@@ -2018,37 +2405,46 @@ validateEditableStatus :: Text -> IO ()
 validateEditableStatus status = unless (status `elem` ["backlog", "ready", "in_progress", "blocked", "cancelled"]) $
   ioError (userError "issue edit status must be backlog, ready, in_progress, blocked, or cancelled; use issue resolve to mark work done")
 
-validateBatch :: [BatchIssue] -> [BatchRelation] -> IO ()
-validateBatch issues relations = do
+validateBatch :: RepoConfig -> [BatchIssue] -> [BatchRelation] -> IO [(Text, RelationKind, Text)]
+validateBatch cfg issues relations = do
   when (null issues) (ioError (userError "batch issues must not be empty"))
-  let names = [name | BatchIssue name _ _ _ <- issues]
   when (any (Text.null . Text.strip) names) (ioError (userError "batch issue names must not be empty"))
-  forM_ issues $ \(BatchIssue _ title _ tags) -> do
+  forM_ issues $ \(BatchIssue _ title _ statusOpt tags) -> do
     when (Text.null (Text.strip title)) (ioError (userError "batch issue titles must not be empty"))
+    forM_ statusOpt validateEditableStatus
     when (any (Text.null . Text.strip) tags) (ioError (userError "batch issue tags must not be empty"))
   unless (length names == Map.size (Map.fromList [(name, ()) | name <- names]))
     (ioError (userError "batch issue names must be unique"))
-  forM_ relations $ \(BatchRelation source kind target) -> do
-    unless (source `elem` names && target `elem` names)
-      (ioError (userError "batch relation refers to an unknown local issue name"))
-    unless (kind `elem` ["blocks", "depends-on", "duplicate-of", "related-to", "references"])
-      (ioError (userError ("unsupported batch relation kind: " <> Text.unpack kind)))
+  resolved <- traverse resolveRel relations
   let dependencies name =
-        [ target | BatchRelation source "depends-on" target <- relations, source == name ] <>
-        [ source | BatchRelation source "blocks" target <- relations, target == name ]
+        [ target | (source, DependsOn, target) <- resolved, source == name ] <>
+        [ source | (source, Blocks, target) <- resolved, target == name ]
       graph = stronglyConnComp [(name, name, dependencies name) | name <- names]
   when (any cyclic graph) (ioError (userError "batch dependency graph contains a cycle"))
+  pure resolved
  where
+  names = [name | BatchIssue name _ _ _ _ <- issues]
+  resolveRel (BatchRelation source rawKind target) = do
+    unless (source `elem` names && target `elem` names)
+      (ioError (userError "batch relation refers to an unknown local issue name"))
+    kind <- either (ioError . userError . Text.unpack) pure (resolveRelationKind cfg rawKind)
+    pure (source, kind, target)
   cyclic (CyclicSCC _) = True
   cyclic (AcyclicSCC _) = False
 
 batchIssueValue :: Repository -> Text -> Value -> Map.Map Text Text -> BatchIssue -> IO Value
-batchIssueValue repo now state identifiers (BatchIssue name title body tags) = do
+batchIssueValue repo now state identifiers (BatchIssue name title body statusOpt tags) = do
   normalized <- normalizeIssueBody repo body
   identifier <- maybe (ioError (userError "invalid batch issue name")) pure (Map.lookup name identifiers)
-  pure (object ["schema" .= (1 :: Int), "operation" .= ("issue.add" :: Text), "id" .= identifier,
-    "title" .= title, "body" .= normalized, "tags" .= normalizeTags tags,
-    "anchors" .= issueAnchors normalized, "created_at" .= now, "repository_state" .= state])
+  let initialStatus = fromMaybe "backlog" statusOpt
+      fields =
+        [ "operation" .= ("issue.add" :: Text), "id" .= identifier
+        , "title" .= title, "body" .= normalized, "tags" .= normalizeTags tags
+        , "anchors" .= issueAnchors normalized, "created_at" .= now, "repository_state" .= state
+        ] <> if initialStatus == "backlog"
+               then ["schema" .= (1 :: Int)]
+               else ["schema" .= (2 :: Int), "status" .= initialStatus]
+  pure (object fields)
 
 repositoryState :: Repository -> IO Value
 repositoryState repo = do
@@ -2069,12 +2465,13 @@ repositoryState repo = do
       Right value | not (Text.null value) -> Just value
       _ -> Nothing
 
-batchRelationValue :: Map.Map Text Text -> BatchRelation -> IO Value
-batchRelationValue identifiers (BatchRelation source kind target) = do
+batchRelationValue :: Map.Map Text Text -> (Text, RelationKind, Text) -> IO Value
+batchRelationValue identifiers (source, kind, target) = do
   sourceId <- lookupName source
   targetId <- lookupName target
-  let (normalizedSource, normalizedKind, normalizedTarget) = if kind == "blocks"
-        then (targetId, "depends-on", sourceId) else (sourceId, kind, targetId)
+  let (normalizedSource, normalizedKind, normalizedTarget) = case kind of
+        Blocks -> (targetId, "depends-on" :: Text, sourceId)
+        other -> (sourceId, Text.pack (show other), targetId)
   pure (object ["schema" .= (1 :: Int), "operation" .= ("issue.link" :: Text), "id" .= normalizedSource,
     "add" .= True, "kind" .= normalizedKind, "target" .= normalizedTarget])
  where
@@ -2135,8 +2532,8 @@ memberJson member = object
   ["fingerprint" .= trustMemberFingerprint member, "public_key" .= trustMemberPublicKey member,
    "role" .= show (trustMemberRole member)]
 
-emit :: GlobalOptions -> Value -> IO ()
-emit options value = case globalMessageFormat options of
+emit :: AppEnv -> Value -> IO ()
+emit env value = readIORef (envFormat env) >>= \case
   Json -> json
   JsonLines -> json
   Short -> TextIO.putStrLn (shortValue value)
@@ -2144,14 +2541,27 @@ emit options value = case globalMessageFormat options of
  where
   json = BS.putStr (LBS.toStrict (Aeson.encode value)) >> TextIO.putStrLn ""
 
-emitRows :: GlobalOptions -> [Text] -> [[SqlValue]] -> IO ()
-emitRows options fields rows = case globalMessageFormat options of
-  Json -> emit options (Aeson.toJSON (rowsJson fields rows))
-  JsonLines -> forM_ (rowsJson fields rows) (emit options)
+emitWithWarnings :: AppEnv -> Value -> [HealthFinding] -> IO ()
+emitWithWarnings env value [] = emit env value
+emitWithWarnings env value warnings = readIORef (envFormat env) >>= \case
+  Json -> emit env (attachWarnings value)
+  JsonLines -> emit env (attachWarnings value)
+  _ -> do
+    emit env value
+    forM_ warnings (TextIO.hPutStrLn stderr . renderMutationWarningHuman)
+ where
+  attachWarnings (Aeson.Object fields) = Aeson.Object
+    (AesonKeyMap.insert "warnings" (Aeson.toJSON (map findingToJson warnings)) fields)
+  attachWarnings other = other
+
+emitRows :: AppEnv -> [Text] -> [[SqlValue]] -> IO ()
+emitRows env fields rows = readIORef (envFormat env) >>= \case
+  Json -> emit env (Aeson.toJSON (rowsJson fields rows))
+  JsonLines -> forM_ (rowsJson fields rows) (emit env)
   _ -> if null rows then TextIO.putStrLn "No results." else forM_ rows (TextIO.putStrLn . Text.intercalate "\t" . map sqlText)
 
-emitError :: GlobalOptions -> GremlinError -> IO ()
-emitError options failure = case globalMessageFormat options of
+emitError :: AppEnv -> GremlinError -> IO ()
+emitError env failure = readIORef (envFormat env) >>= \case
   Json -> json
   JsonLines -> json
   _ -> TextIO.hPutStrLn stderr ("gremlin [" <> gremlinErrorCode failure <> "]: " <>
@@ -2162,6 +2572,24 @@ emitError options failure = case globalMessageFormat options of
     , "message" .= gremlinErrorMessage failure
     , "hint" .= gremlinErrorHint failure
     , "details" .= object []
+    ]))) >> TextIO.hPutStrLn stderr ""
+
+emitHealthRefused :: AppEnv -> [HealthFinding] -> IO ()
+emitHealthRefused env findings = readIORef (envFormat env) >>= \case
+  Json -> json
+  JsonLines -> json
+  _ -> do
+    TextIO.hPutStrLn stderr ("gremlin [dependency_health_refused]: mutation refused because health.on_mutation=refuse detected " <>
+      Text.pack (show (length findings)) <> " new dependency-health error(s).")
+    forM_ findings (TextIO.hPutStrLn stderr . renderMutationWarningHuman)
+    TextIO.hPutStrLn stderr "Hint: Resolve the dependency issue first, or pass --force to proceed anyway."
+ where
+  json = BS.hPutStr stderr (LBS.toStrict (Aeson.encode (object
+    [ "code" .= ("dependency_health_refused" :: Text)
+    , "message" .= ("mutation refused because health.on_mutation=refuse detected " <>
+        Text.pack (show (length findings)) <> " new dependency-health error(s)")
+    , "hint" .= ("Resolve the dependency issue first, or pass --force to proceed anyway." :: Text)
+    , "details" .= object ["findings" .= map findingToJson findings]
     ]))) >> TextIO.hPutStrLn stderr ""
 
 rowsJson :: [Text] -> [[SqlValue]] -> [Value]
@@ -2219,13 +2647,13 @@ issueDetailsJson rows tags comments outgoing incoming anchors resolutions confli
       , "claims" .= map (leaseJsonWith claims) claims
       ]
   _ -> object ["error" .= ("invalid issue projection" :: Text)]
- where
-  relationJson :: Text -> Text -> [SqlValue] -> Value
-  relationJson direction endpoint [SqlText kind, SqlText identifier] = object
-    ["direction" .= direction, "kind" .= kind, AesonKey.fromText endpoint .= identifier]
-  relationJson direction _ values = object
-    ["direction" .= direction, "error" .= ("invalid relation projection" :: Text),
-     "values" .= map sqlJson values]
+
+relationJson :: Text -> Text -> [SqlValue] -> Value
+relationJson direction endpoint [SqlText kind, SqlText identifier] = object
+  ["direction" .= direction, "kind" .= kind, AesonKey.fromText endpoint .= identifier]
+relationJson direction _ values = object
+  ["direction" .= direction, "error" .= ("invalid relation projection" :: Text),
+   "values" .= map sqlJson values]
 
 sqlJson :: SqlValue -> Value
 sqlJson SqlNull = Aeson.Null

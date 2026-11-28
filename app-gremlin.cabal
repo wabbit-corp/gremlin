@@ -4,6 +4,7 @@ version:            0.2.0.0
 synopsis:           Encrypted repository-local issue tracker
 description:        A signed, encrypted issue tracker and working memory stored alongside Git repositories.
 license:            AGPL-3.0-or-later
+license-file:       LICENSE
 author:             Wabbit Consulting Corporation
 maintainer:         wabbit@wabbit.one
 category:           Development
@@ -39,9 +40,11 @@ library
   exposed-modules:
       Gremlin.App
       Gremlin.CLI
+      Gremlin.Config
       Gremlin.Crypto
       Gremlin.Database
       Gremlin.Event
+      Gremlin.Health
       Gremlin.Identity
       Gremlin.Lease
       Gremlin.Projection
@@ -119,4 +122,5 @@ test-suite gremlin-test
       fsnotify,
       process,
       text,
+      time,
       wabbit-cli

@@ -20,13 +20,21 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
+import Gremlin.Config
+  ( applyConfigSetting
+  , configKeyDefaultJson
+  , currentKeyVersion
+  , loadRepoConfig
+  , validateConfigCombination
+  , validateConfigEventValue
+  )
 import Gremlin.Crypto (randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
 import Gremlin.Identity (Identity, encodeBase64Url, loadPublicIdentity)
 import Gremlin.Repository
 import Gremlin.Trust
-import Gremlin.Types (VisibilityMode (..))
+import Gremlin.Types (Role (..), VisibilityMode (..))
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((</>))
 
@@ -112,7 +120,7 @@ rebuildProjectionAt repo context database refRevision tips = do
   frontier <- dataFrontierAt repo tips
   execute database "BEGIN IMMEDIATE" []
   (clearProjection database >> forM_ orderedEvents
-      (applyEvent database suppressedDocumentAdditives suppressedIssueMutations) >>
+      (applyEvent context database suppressedDocumentAdditives suppressedIssueMutations) >>
     writeProjectionMetadata database context refRevision tips frontier (length events) >>
     execute database "COMMIT" [])
     `catchProjection` execute database "ROLLBACK" []
@@ -181,7 +189,7 @@ extendProjection repo context database refRevision currentTips = do
                     suppressedIssues = concurrentIssueMutations ordered
                 frontier <- dataFrontierAt repo currentTips
                 execute database "BEGIN IMMEDIATE" []
-                (forM_ ordered (applyEvent database suppressed suppressedIssues) >>
+                (forM_ ordered (applyEvent context database suppressed suppressedIssues) >>
                   writeProjectionMetadata database context refRevision currentTips frontier
                     (oldCount + length events) >>
                   execute database "COMMIT" [])
@@ -355,12 +363,12 @@ topologicalEventsFrom initiallyApplied events
 catchProjection :: IO a -> IO b -> IO a
 catchProjection action rollback = Exception.onException action (rollback >> pure ())
 
-applyEvent :: Database -> Set.Set Text -> Set.Set (Text, Text) -> DataEvent -> IO ()
-applyEvent database suppressedDocumentAdditives suppressedIssueMutations event = do
+applyEvent :: TrustContext -> Database -> Set.Set Text -> Set.Set (Text, Text) -> DataEvent -> IO ()
+applyEvent context database suppressedDocumentAdditives suppressedIssueMutations event = do
   already <- query database "SELECT 1 FROM applied_events WHERE event_id = ?" [SqlText (dataEventId event)]
   unless (not (null already)) $ do
     operation <- parseRequired "operation" (dataEventPayload event)
-    applyOperation database suppressedDocumentAdditives suppressedIssueMutations event operation
+    applyOperation context database suppressedDocumentAdditives suppressedIssueMutations event operation
       (dataEventPayload event)
     agentId <- parseValue (withObject "event" (.:? "agent_id")) (dataEventPayload event)
     execute database
@@ -369,8 +377,8 @@ applyEvent database suppressedDocumentAdditives suppressedIssueMutations event =
       , maybe SqlNull SqlText (agentId :: Maybe Text), SqlText (dataEventTrust event)
       ]
 
-applyOperation :: Database -> Set.Set Text -> Set.Set (Text, Text) -> DataEvent -> Text -> Value -> IO ()
-applyOperation database suppressedDocumentAdditives suppressedIssueMutations event operation value = do
+applyOperation :: TrustContext -> Database -> Set.Set Text -> Set.Set (Text, Text) -> DataEvent -> Text -> Value -> IO ()
+applyOperation context database suppressedDocumentAdditives suppressedIssueMutations event operation value = do
   validateOperationShape operation value
   case suppressedIdentifier of
    Just identifier | (dataEventId event, identifier) `Set.member` suppressedIssueMutations ->
@@ -384,6 +392,9 @@ applyOperation database suppressedDocumentAdditives suppressedIssueMutations eve
     title <- required "title"
     body <- required "body"
     created <- required "created_at"
+    status <- optionalDefault "status" ("backlog" :: Text)
+    unless (status `elem` editableStatuses) $
+      ioError (userError ("invalid initial issue status: " <> Text.unpack status))
     tags <- optionalDefault "tags" []
     anchors <- optionalDefault "anchors" []
     repositoryState <- optional "repository_state" :: IO (Maybe Value)
@@ -392,8 +403,8 @@ applyOperation database suppressedDocumentAdditives suppressedIssueMutations eve
     existing <- query database "SELECT revision FROM issues WHERE id=?" [SqlText identifier]
     if null existing then do
       execute database
-        "INSERT INTO issues(id,title,body,status,priority,revision,created_at,updated_at,creation_branch,creation_commit,creation_dirty) VALUES (?,?,?,'backlog',NULL,?,?,?,?,?,?)"
-        [ SqlText identifier, SqlText title, SqlText body, SqlText (dataEventId event)
+        "INSERT INTO issues(id,title,body,status,priority,revision,created_at,updated_at,creation_branch,creation_commit,creation_dirty) VALUES (?,?,?,?,NULL,?,?,?,?,?,?)"
+        [ SqlText identifier, SqlText title, SqlText body, SqlText status, SqlText (dataEventId event)
         , SqlText created, SqlText created, maybe SqlNull SqlText creationBranch
         , maybe SqlNull SqlText creationCommit
         , maybe SqlNull (SqlInteger . fromIntegral . fromEnum) creationDirty
@@ -408,14 +419,14 @@ applyOperation database suppressedDocumentAdditives suppressedIssueMutations eve
       nestedOperation <- parseRequired "operation" item
       unless (nestedOperation `elem` ["issue.add", "issue.link"])
         (ioError (userError "batch items must be issue.add or issue.link records"))
-      applyOperation database suppressedDocumentAdditives suppressedIssueMutations event nestedOperation item
+      applyOperation context database suppressedDocumentAdditives suppressedIssueMutations event nestedOperation item
    "issue.lifecycle.batch" -> do
     items <- required "items"
     forM_ (items :: [Value]) $ \item -> do
       nestedOperation <- parseRequired "operation" item
       unless (nestedOperation `elem` ["issue.archive", "issue.unarchive"])
         (ioError (userError "issue lifecycle batch items must archive or unarchive issues"))
-      applyOperation database suppressedDocumentAdditives suppressedIssueMutations event nestedOperation item
+      applyOperation context database suppressedDocumentAdditives suppressedIssueMutations event nestedOperation item
    "issue.edit" -> do
     identifier <- required "id"
     current <- requireIssue identifier
@@ -510,10 +521,10 @@ applyOperation database suppressedDocumentAdditives suppressedIssueMutations eve
     add <- required "add"
     kind <- required "kind"
     target <- required "target"
-    _ <- requireIssue identifier
-    _ <- requireIssue target
     let (sourceId, relationKind, targetId) = if kind == "blocks"
           then (target, "depends-on", identifier) else (identifier, kind, target)
+    _ <- requireIssue sourceId
+    _ <- if add then requireIssue targetId else requireAnyIssue targetId
     validateRelationKind relationKind
     if add then do
       cyclic <- if relationKind == "depends-on" then dependencyCycle sourceId targetId else pure False
@@ -689,6 +700,50 @@ applyOperation database suppressedDocumentAdditives suppressedIssueMutations eve
     forM_ (documentIds :: [Text]) $ \identifier ->
       execute database "DELETE FROM document_tags WHERE document_id=? AND tag=?"
         [SqlText identifier, SqlText tag]
+   "config.set" -> do
+    eventState <- maybe (ioError (userError "config.set refers to an unknown trust state")) pure
+      (Map.lookup (dataEventTrust event) (trustContextStates context))
+    member <- maybe (ioError (userError ("unknown event actor: " <> Text.unpack (dataEventActor event)))) pure
+      (Map.lookup (dataEventActor event) (trustStateMembers eventState))
+    when (trustStateRolesEnabled eventState && trustMemberRole member /= RoleAdmin) $
+      ioError (userError "config.set requires an administrator when roles are enabled")
+    key <- required "key"
+    keyVersion <- required "key_version"
+    reset <- required "reset"
+    rawVal <- optionalDefault "value" Aeson.Null
+    expected <- optional "base_revision"
+    updated <- required "updated_at"
+    supportedVersion <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    unless ((keyVersion :: Int) == supportedVersion) $
+      ioError (userError ("config key '" <> Text.unpack key <> "' (version " <>
+        show keyVersion <> ") requires a newer version of Gremlin"))
+    normalizedValue <- if reset
+      then pure Aeson.Null
+      else either (ioError . userError . Text.unpack) pure
+        (validateConfigEventValue key keyVersion rawVal)
+    existing <- query database "SELECT revision FROM settings WHERE key=?" [SqlText key]
+    let actualRevision = rowRevision existing
+    if actualRevision /= expected
+      then recordConflict "config" key operation expected actualRevision
+        "config setting changed since this mutation was created"
+      else do
+        currentCfg <- loadRepoConfig database
+        let candidateCfg = if reset
+              then applyConfigSetting key keyVersion (configKeyDefaultJson key) currentCfg
+              else applyConfigSetting key keyVersion normalizedValue currentCfg
+        case candidateCfg >>= validateConfigCombination of
+          Left message -> recordConflict "config" key operation expected actualRevision message
+          Right () ->
+            if reset
+              then execute database "DELETE FROM settings WHERE key=?" [SqlText key]
+              else execute database
+                "INSERT INTO settings(key,key_version,value,revision,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET key_version=excluded.key_version,value=excluded.value,revision=excluded.revision,updated_at=excluded.updated_at"
+                [ SqlText key
+                , SqlInteger (fromIntegral keyVersion)
+                , SqlText (TextEncoding.decodeUtf8 (canonicalJson normalizedValue))
+                , SqlText (dataEventId event)
+                , SqlText updated
+                ]
    _ -> ioError (userError ("unsupported event operation: " <> Text.unpack operation))
   suppressedIdentifier
     | operation `elem`
@@ -714,6 +769,11 @@ applyOperation database suppressedDocumentAdditives suppressedIssueMutations eve
   requireIssue identifier = do
     rows <- query database "SELECT title,body FROM issues WHERE id=? AND removed_at IS NULL"
       [SqlText identifier]
+    case rows of
+      [row] -> pure row
+      _ -> ioError (userError ("unknown issue: " <> Text.unpack identifier))
+  requireAnyIssue identifier = do
+    rows <- query database "SELECT title,body FROM issues WHERE id=?" [SqlText identifier]
     case rows of
       [row] -> pure row
       _ -> ioError (userError ("unknown issue: " <> Text.unpack identifier))
@@ -924,37 +984,38 @@ metadataValue database key = query database "SELECT value FROM metadata WHERE ke
 
 validateOperationShape :: Text -> Value -> IO ()
 validateOperationShape operation value = parseValue (withObject "event operation" $ \fields -> do
-  allowed <- maybe (fail ("unsupported event operation: " <> Text.unpack operation)) pure
-    (Map.lookup operation operationFields)
-  rejectUnknownFields ("event operation " <> Text.unpack operation) allowed fields
   schema <- fields .: "schema"
-  unless (schema == (1 :: Int)) (fail ("unsupported schema for " <> Text.unpack operation))) value
+  allowed <- maybe (fail ("unsupported schema " <> show (schema :: Int) <> " for " <> Text.unpack operation)) pure
+    (Map.lookup (operation, schema) operationFields)
+  rejectUnknownFields ("event operation " <> Text.unpack operation) allowed fields) value
 
-operationFields :: Map.Map Text [Text]
+operationFields :: Map.Map (Text, Int) [Text]
 operationFields = Map.fromList
-  [ ("issue.add", common ["id", "title", "body", "tags", "anchors", "created_at", "repository_state"])
-  , ("issue.batch", common ["items"])
-  , ("issue.lifecycle.batch", common ["items"])
-  , ("issue.edit", common ["id", "title", "body", "anchors", "status", "base_revision", "updated_at"])
-  , ("issue.comment", common ["id", "comment_id", "body", "origin", "created_at"])
-  , ("issue.reject", common ["id", "comment_id", "body", "origin", "base_revision", "updated_at"])
-  , ("issue.tag", common ["id", "add", "tags", "base_revision", "updated_at"])
-  , ("issue.link", common ["id", "add", "kind", "target", "updated_at"])
-  , ("issue.resolve", common ["id", "base_revision", "updated_at", "force", "reason", "failed_anchors"])
-  , ("issue.reopen", common ["id", "base_revision", "updated_at"])
-  , ("issue.archive", common ["id", "base_revision", "updated_at"])
-  , ("issue.unarchive", common ["id", "base_revision", "updated_at"])
-  , ("issue.remove", common ["id", "base_revision", "removed_at", "reason"])
-  , ("doc.add", common ["id", "path", "title", "content", "tags", "updated_at"])
-  , ("doc.edit", common ["id", "content", "base_revision", "updated_at"])
-  , ("doc.move", common ["id", "path", "base_revision", "updated_at"])
-  , ("doc.remove", common ["id", "base_revision", "updated_at"])
-  , ("doc.tag", common ["id", "add", "tags", "base_revision", "updated_at"])
-  , ("doc.link", common ["id", "add", "kind", "target", "base_revision", "updated_at"])
-  , ("secret.set", common ["name", "description", "epoch", "nonce", "ciphertext", "cipher_suite"])
-  , ("secret.remove", common ["name"])
-  , ("tag.rename", common ["tag", "replacement", "issue_ids", "document_ids", "updated_at"])
-  , ("tag.remove", common ["tag", "issue_ids", "document_ids", "updated_at"])
+  [ (("issue.add", 1), common ["id", "title", "body", "tags", "anchors", "created_at", "repository_state"])
+  , (("issue.add", 2), common ["id", "title", "body", "status", "tags", "anchors", "created_at", "repository_state"])
+  , (("issue.batch", 1), common ["items"])
+  , (("issue.lifecycle.batch", 1), common ["items"])
+  , (("issue.edit", 1), common ["id", "title", "body", "anchors", "status", "base_revision", "updated_at"])
+  , (("issue.comment", 1), common ["id", "comment_id", "body", "origin", "created_at"])
+  , (("issue.reject", 1), common ["id", "comment_id", "body", "origin", "base_revision", "updated_at"])
+  , (("issue.tag", 1), common ["id", "add", "tags", "base_revision", "updated_at"])
+  , (("issue.link", 1), common ["id", "add", "kind", "target", "updated_at"])
+  , (("issue.resolve", 1), common ["id", "base_revision", "updated_at", "force", "reason", "failed_anchors"])
+  , (("issue.reopen", 1), common ["id", "base_revision", "updated_at"])
+  , (("issue.archive", 1), common ["id", "base_revision", "updated_at"])
+  , (("issue.unarchive", 1), common ["id", "base_revision", "updated_at"])
+  , (("issue.remove", 1), common ["id", "base_revision", "removed_at", "reason"])
+  , (("doc.add", 1), common ["id", "path", "title", "content", "tags", "updated_at"])
+  , (("doc.edit", 1), common ["id", "content", "base_revision", "updated_at"])
+  , (("doc.move", 1), common ["id", "path", "base_revision", "updated_at"])
+  , (("doc.remove", 1), common ["id", "base_revision", "updated_at"])
+  , (("doc.tag", 1), common ["id", "add", "tags", "base_revision", "updated_at"])
+  , (("doc.link", 1), common ["id", "add", "kind", "target", "base_revision", "updated_at"])
+  , (("secret.set", 1), common ["name", "description", "epoch", "nonce", "ciphertext", "cipher_suite"])
+  , (("secret.remove", 1), common ["name"])
+  , (("tag.rename", 1), common ["tag", "replacement", "issue_ids", "document_ids", "updated_at"])
+  , (("tag.remove", 1), common ["tag", "issue_ids", "document_ids", "updated_at"])
+  , (("config.set", 1), common ["key", "key_version", "reset", "value", "base_revision", "updated_at"])
   ]
  where
   common fields = "schema" : "operation" : "agent_id" : fields

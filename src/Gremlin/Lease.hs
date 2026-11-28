@@ -4,6 +4,7 @@ module Gremlin.Lease
   , newLeaseCache
   , activeLeasesCached
   , activeLeases
+  , activeLeasesWithCount
   , claimState
   , claimIssue
   , releaseIssue
@@ -103,10 +104,14 @@ instance FromJSON LeaseWire where
       <*> value .: "counter" <*> value .: "released" <*> value .: "trust"
 
 activeLeases :: Repository -> TrustContext -> IO [Lease]
-activeLeases repo context = do
+activeLeases repo context = fst <$> activeLeasesWithCount repo context
+
+activeLeasesWithCount :: Repository -> TrustContext -> IO ([Lease], Int)
+activeLeasesWithCount repo context = do
   documents <- readRefDocuments repo "refs/gremlin/leases/"
   leases <- forM documents $ \(_refName, _oid, bytes) -> validateLease context bytes
-  liveLeases context leases
+  live <- liveLeases context leases
+  pure (live, length documents)
 
 -- Immutable object IDs are the cache keys. A trust-head change invalidates all
 -- authorization results, and disappeared refs are dropped from the snapshot.

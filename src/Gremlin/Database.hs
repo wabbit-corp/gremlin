@@ -196,7 +196,7 @@ initializeSchema database = do
     [SqlText projectionSchemaId]
 
 projectionSchemaId :: Text
-projectionSchemaId = "gremlin-projection-v5"
+projectionSchemaId = "gremlin-projection-v6"
 
 clearProjection :: Database -> IO ()
 clearProjection database = forM_ clearStatements (\statement -> execute database statement [])
@@ -204,6 +204,7 @@ clearProjection database = forM_ clearStatements (\statement -> execute database
 schemaStatements :: [Text]
 schemaStatements =
   [ "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+  , "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, key_version INTEGER NOT NULL, value TEXT NOT NULL, revision TEXT NOT NULL, updated_at TEXT NOT NULL)"
   , "CREATE TABLE IF NOT EXISTS applied_events (event_id TEXT PRIMARY KEY, actor TEXT NOT NULL, agent_id TEXT, trust_id TEXT NOT NULL)"
   , "CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, priority TEXT, revision TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, creation_branch TEXT, creation_commit TEXT, creation_dirty INTEGER, archived_at TEXT, removed_at TEXT, removal_reason TEXT, removal_actor TEXT, removal_agent_id TEXT)"
   , "CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), body TEXT NOT NULL, actor TEXT NOT NULL, agent_id TEXT, created_at TEXT NOT NULL)"
@@ -218,6 +219,8 @@ schemaStatements =
   , "CREATE TABLE IF NOT EXISTS references_index (source_type TEXT NOT NULL, source_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(source_type, source_id, kind, target))"
   , "CREATE TABLE IF NOT EXISTS conflicts (event_id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, operation TEXT NOT NULL, expected_revision TEXT, actual_revision TEXT, detail TEXT NOT NULL)"
   , "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(entity_type UNINDEXED, entity_id UNINDEXED, title, body)"
+  , "CREATE INDEX IF NOT EXISTS idx_issue_relations_target ON issue_relations(target_id, kind)"
+  , "CREATE INDEX IF NOT EXISTS idx_issue_tags_tag ON issue_tags(tag)"
   ]
 
 clearStatements :: [Text]
@@ -235,6 +238,7 @@ clearStatements =
   , "DELETE FROM issue_comments"
   , "DELETE FROM issues"
   , "DELETE FROM secrets"
+  , "DELETE FROM settings"
   , "DELETE FROM applied_events"
   , "DELETE FROM metadata"
   ]

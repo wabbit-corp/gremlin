@@ -11,13 +11,17 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.Char (digitToInt)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
+import Data.Time (diffUTCTime, getCurrentTime)
+import Gremlin.Config
 import Gremlin.Crypto
 import Gremlin.App (runGremlin)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
 import Gremlin.Database
 import Gremlin.Event
+import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
 import Gremlin.Projection
@@ -34,7 +38,7 @@ import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>), takeDirectory)
-import System.IO (IOMode (WriteMode), hClose, hFlush, stdout, withFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, stdout, withFile)
 import qualified System.FSNotify as FS
 import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
@@ -80,6 +84,9 @@ main = do
     , ("version has no initialization side effects", testVersionIsReadOnly)
     , ("outside-repository diagnostics", testOutsideRepository)
     , ("safe Markdown rendering", testMarkdown)
+    , ("repository config and key versioning", testConfigAndVersioning)
+    , ("dependency health, why, impact, bulk JSON, and mutation checks", testDependencyHealthAndMutations)
+    , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
     ]
   unless (and results) exitFailure
 
@@ -126,12 +133,12 @@ testCliTagFilters = do
   limited <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
     ["issue", "list", "--tag", "bug", "--limit", "25"]
   case limited of
-    Success (GremlinRequest _ (Issue (IssueList Nothing (TagFilter ["bug"] Nothing) ExcludeArchived (Just 25)))) [] -> pure ()
+    Success (GremlinRequest _ (Issue (IssueList Nothing (TagFilter ["bug"] Nothing) ExcludeArchived (Just 25) SortUpdated))) [] -> pure ()
     other -> ioError (userError ("unexpected limited issue-list parse result: " <> show other))
   archived <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
     ["issue", "list", "--archived-only"]
   case archived of
-    Success (GremlinRequest _ (Issue (IssueList Nothing (TagFilter [] Nothing) OnlyArchived Nothing))) [] -> pure ()
+    Success (GremlinRequest _ (Issue (IssueList Nothing (TagFilter [] Nothing) OnlyArchived Nothing SortUpdated))) [] -> pure ()
     other -> ioError (userError ("unexpected archived issue-list parse result: " <> show other))
   archive <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
     ["issue", "archive", "--status", "done", "--before", "90d", "--dry-run"]
@@ -141,7 +148,7 @@ testCliTagFilters = do
   tagRename <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
     ["tag", "rename", "needs-review", "review", "--include-archived"]
   case tagRename of
-    Success (GremlinRequest _ (Tag (TagRename "needs-review" "review" True))) [] -> pure ()
+    Success (GremlinRequest _ (Tag (TagRename "needs-review" "review" True False))) [] -> pure ()
     other -> ioError (userError ("unexpected tag-rename parse result: " <> show other))
   commented <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
     ["issue", "comment", "issue-id", "--message", "reviewed"]
@@ -151,7 +158,7 @@ testCliTagFilters = do
   linked <- parseCommand (defaultParseConfig Map.empty) gremlinCommand
     ["issue", "link", "child", "blocked-by", "parent"]
   case linked of
-    Success (GremlinRequest _ (Issue (IssueLink True "child" DependsOn "parent"))) [] -> pure ()
+    Success (GremlinRequest _ (Issue (IssueLink True "child" "blocked-by" "parent" False))) [] -> pure ()
     other -> ioError (userError ("unexpected blocked-by parse result: " <> show other))
   fromEnvironment <- parseCommand
     (defaultParseConfig (Map.singleton "GREMLIN_REPO" "/tmp/gremlin-repository"))
@@ -187,18 +194,19 @@ testCliConveniences :: IO ()
 testCliConveniences = do
   let emptyTags = TagFilter [] Nothing
       cases =
-        [ (["issue", "ready", "--limit", "1"], Issue (IssueReady emptyTags (Just 1)))
-        , (["issue", "ready"], Issue (IssueReady emptyTags Nothing))
+        [ (["issue", "ready", "--limit", "1"], Issue (IssueReady emptyTags (Just 1) SortUpdated))
+        , (["issue", "ready"], Issue (IssueReady emptyTags Nothing SortUpdated))
+        , (["issue", "ready", "--sort", "impact"], Issue (IssueReady emptyTags Nothing SortImpact))
         , (["issue", "get", "abc"], Issue (IssueShow "abc"))
         , (["issue", "view", "abc"], Issue (IssueShow "abc"))
-        , (["issue", "update", "abc", "--status", "ready"], Issue (IssueEdit "abc" Nothing Nothing Nothing (Just "ready")))
+        , (["issue", "update", "abc", "--status", "ready"], Issue (IssueEdit "abc" Nothing Nothing Nothing (Just "ready") False))
         , (["issue", "create", "--title", "Concern", "--body", "One concern"],
-            Issue (IssueAdd (Just "Concern") (Just "One concern") Nothing [] False Nothing))
+            Issue (IssueAdd (Just "Concern") (Just "One concern") Nothing [] Nothing False Nothing))
         , (["issue", "add", "Concern", "--body", "One concern"],
-            Issue (IssueAdd (Just "Concern") (Just "One concern") Nothing [] False Nothing))
+            Issue (IssueAdd (Just "Concern") (Just "One concern") Nothing [] Nothing False Nothing))
         , (["issue", "comment", "abc", "--body", "Reviewed"], Issue (IssueComment "abc" (Just "Reviewed") Nothing))
         , (["issue", "claim", "abc", "--ttl", "300"], Issue (IssueClaim (Just "abc") 300))
-        , (["issue", "list", "--status", "open"], Issue (IssueList (Just "open") emptyTags ExcludeArchived Nothing))
+        , (["issue", "list", "--status", "open"], Issue (IssueList (Just "open") emptyTags ExcludeArchived Nothing SortUpdated))
         , (["issue", "grep", "--status", "open"], Issue (IssueGrep [] emptyTags (Just "open") ExcludeArchived 50))
         ]
   forM_ cases $ \(args, expected) -> do
@@ -209,7 +217,7 @@ testCliConveniences = do
   forM_ [["--json", "issue", "list"], ["issue", "list", "--json"]] $ \args -> do
     result <- parseCommand (defaultParseConfig Map.empty) gremlinCommand args
     case result of
-      Success (GremlinRequest options _) [] -> assertEqual "JSON flag is global" Json (globalMessageFormat options)
+      Success (GremlinRequest options _) [] -> assertEqual "JSON flag is global" (Just Json) (globalMessageFormat options)
       other -> ioError (userError ("unexpected JSON parse result: " <> show other))
   forM_ [["issue", "ready", "--limit", "0"], ["issue", "edit", "abc", "--status", "open"],
       ["--json", "--message-format", "human", "issue", "list"]] $ \args -> do
@@ -249,16 +257,16 @@ testQueryConveniences = withScratch "query-conveniences" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     callProcess "git" ["-C", directory, "init", "-q"]
     let keyPath = directory </> "identity"
-        options = GlobalOptions (Just directory) (Just keyPath) (Just "query-agent") Json 2 False
+        options = GlobalOptions (Just directory) (Just keyPath) (Just "query-agent") (Just Json) 2 False
         tags = TagFilter [] Nothing
         run = runGremlinJson options
         add title status = do
-          created <- run (Issue (IssueAdd (Just title) (Just "Query fixture") Nothing [] False Nothing))
+          created <- run (Issue (IssueAdd (Just title) (Just "Query fixture") Nothing [] Nothing False Nothing))
           identifier <- jsonText "id" created
           case status of
             "backlog" -> pure ()
             "done" -> void (run (Issue (IssueResolve identifier False Nothing)))
-            _ -> void (run (Issue (IssueEdit identifier Nothing Nothing Nothing (Just status))))
+            _ -> void (run (Issue (IssueEdit identifier Nothing Nothing Nothing (Just status) False)))
           pure identifier
     generateIdentity keyPath
     void (run (Init False False))
@@ -273,24 +281,24 @@ testQueryConveniences = withScratch "query-conveniences" $ \directory ->
     _ <- add "Cancelled" "cancelled"
     archived <- add "Archived" "done"
     removed <- add "Removed" "done"
-    initialQueue <- run (Issue (IssueReady tags Nothing)) >>= jsonRows >>= traverse (jsonText "id")
+    initialQueue <- run (Issue (IssueReady tags Nothing SortUpdated)) >>= jsonRows >>= traverse (jsonText "id")
     (claimed, blockedReady, remaining) <- case initialQueue of
       first : second : rest | length rest == 2 -> pure (first, second, rest)
       _ -> ioError (userError "expected four ready fixture issues")
-    void (run (Issue (IssueLink True blockedReady DependsOn blocker)))
+    void (run (Issue (IssueLink True blockedReady "depends-on" blocker False)))
     void (run (Issue (IssueClaim (Just claimed) 7200)))
     void (run (Issue (IssueArchive True [archived] Nothing Nothing False)))
-    void (run (Issue (IssueRemove removed "Fixture tombstone")))
-    allReady <- run (Issue (IssueReady tags Nothing)) >>= jsonRows
+    void (run (Issue (IssueRemove removed "Fixture tombstone" False)))
+    allReady <- run (Issue (IssueReady tags Nothing SortUpdated)) >>= jsonRows
     assertEqual "omitted ready limit returns all available work" 2 (length allReady)
     availableIds <- traverse (jsonText "id") allReady
     assertEqual "ready query excludes claims and blockers" (Set.fromList remaining) (Set.fromList availableIds)
-    ready <- run (Issue (IssueReady tags (Just 1))) >>= jsonRows
+    ready <- run (Issue (IssueReady tags (Just 1) SortUpdated)) >>= jsonRows
     assertEqual "ready limit applies after claims and blockers" (take 1 availableIds) =<< traverse (jsonText "id") ready
     selected <- run (Issue (IssueClaim Nothing 7200))
     selectedId <- jsonText "issue" selected
     assertEqual "automatic claim uses the same available queue" (take 1 availableIds) [selectedId]
-    forM_ [IssueList (Just "open") tags ExcludeArchived Nothing,
+    forM_ [IssueList (Just "open") tags ExcludeArchived Nothing SortUpdated,
            IssueGrep [] tags (Just "open") ExcludeArchived 50,
            IssueGrep ["fixture"] tags (Just "open") IncludeArchived 50] $ \command -> do
       rows <- run (Issue command) >>= jsonRows
@@ -918,7 +926,7 @@ testDependencies = withScratch "dependencies" $ \directory -> do
     assertEqual "blocks normalizes to inverse depends-on"
       [[SqlText "issue-b", SqlText "depends-on", SqlText "issue-a"]] relations
     ready <- query database
-      "SELECT id FROM issues i WHERE status='ready' AND NOT EXISTS (SELECT 1 FROM issue_relations r JOIN issues blocker ON blocker.id=r.target_id WHERE r.source_id=i.id AND r.kind='depends-on' AND blocker.status NOT IN ('done','cancelled')) ORDER BY id" []
+      "SELECT id FROM issues i WHERE status='ready' AND NOT EXISTS (SELECT 1 FROM issue_relations r LEFT JOIN issues blocker ON blocker.id=r.target_id WHERE r.source_id=i.id AND r.kind='depends-on' AND (blocker.id IS NULL OR blocker.removed_at IS NOT NULL OR blocker.status<>'done')) ORDER BY id" []
     assertEqual "blocked target is absent from ready work" [[SqlText "issue-a"]] ready
     conflicts <- query database "SELECT operation,detail FROM conflicts" []
     assertEqual "reciprocal dependency becomes a conflict"
@@ -1109,10 +1117,10 @@ testCacheCompatibility :: IO ()
 testCacheCompatibility = withScratch "cache-compatibility" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     callProcess "git" ["-C", directory, "init", "-q"]
-    let options = GlobalOptions (Just directory) Nothing Nothing Json 2 False
+    let options = GlobalOptions (Just directory) Nothing Nothing (Just Json) 2 False
     assertEqual "private cache fixture initialization" 0 =<< runGremlin (GremlinRequest options (Init False False))
     assertEqual "cache fixture issue" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueAdd (Just "Existing cache issue") (Just "Original body") Nothing [] False Nothing)))
+      (GremlinRequest options (Issue (IssueAdd (Just "Existing cache issue") (Just "Original body") Nothing [] Nothing False Nothing)))
     repo <- discoverRepository (Just directory)
     identity <- loadIdentity (directory </> "home" </> ".gremlin" </> "keys" </> "id_default")
     context <- loadTrust repo identity
@@ -1121,7 +1129,7 @@ testCacheCompatibility = withScratch "cache-compatibility" $ \directory ->
     withDatabase path (Just key) $ \database -> execute database
       "INSERT INTO metadata(key,value) VALUES ('compatibility_probe','keep')" []
     assertEqual "existing encrypted cache opens unchanged" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing)))
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing SortUpdated)))
     result <- runGremlin (GremlinRequest options (Issue (IssueShow "not-an-issue")))
     assert "invalid action returns a failure" (result /= 0)
     withDatabase path (Just key) $ \database -> do
@@ -1129,7 +1137,7 @@ testCacheCompatibility = withScratch "cache-compatibility" $ \directory ->
         "SELECT value FROM metadata WHERE key='compatibility_probe'" []
     writeFile path "interrupted cache"
     assertEqual "corrupt disposable cache is recovered atomically" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing)))
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing SortUpdated)))
     withDatabase path (Just key) $ \database -> do
       assertEqual "cache repair preserves existing issue data" [[SqlText "Existing cache issue"]] =<< query database
         "SELECT title FROM issues" []
@@ -1140,7 +1148,7 @@ testDoctorRepair = withScratch "doctor-repair" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     let repository = directory </> "repo"
         home = directory </> "home"
-        options = GlobalOptions (Just repository) Nothing Nothing Json 2 False
+        options = GlobalOptions (Just repository) Nothing Nothing (Just Json) 2 False
     createDirectory repository
     callProcess "git" ["-C", repository, "init", "-q"]
     assertEqual "repair fixture initialization" 0 =<<
@@ -1184,7 +1192,7 @@ testCloneGovernance = withScratch "clone-governance" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     let cloneA = directory </> "clone-a"
         cloneB = directory </> "clone-b"
-        options root = GlobalOptions (Just root) Nothing Nothing Json 2 False
+        options root = GlobalOptions (Just root) Nothing Nothing (Just Json) 2 False
     createDirectory cloneA
     createDirectory cloneB
     callProcess "git" ["-C", cloneA, "init", "-q"]
@@ -1196,9 +1204,9 @@ testCloneGovernance = withScratch "clone-governance" $ \directory ->
     assertEqual "second clone local initialization" 0 =<<
       runGremlin (GremlinRequest (options cloneB) (Init True False))
     assertEqual "first clone data mutation" 0 =<< runGremlin
-      (GremlinRequest (options cloneA) (Issue (IssueAdd (Just "From A") (Just "body") Nothing [] False Nothing)))
+      (GremlinRequest (options cloneA) (Issue (IssueAdd (Just "From A") (Just "body") Nothing [] Nothing False Nothing)))
     assertEqual "second clone has an independent rollback anchor" 0 =<< runGremlin
-      (GremlinRequest (options cloneB) (Issue (IssueAdd (Just "From B") (Just "body") Nothing [] False Nothing)))
+      (GremlinRequest (options cloneB) (Issue (IssueAdd (Just "From B") (Just "body") Nothing [] Nothing False Nothing)))
     assertEqual "first clone trust rotation" 0 =<<
       runGremlin (GremlinRequest (options cloneA) (Admin AdminRotate))
     repoB <- discoverRepository (Just cloneB)
@@ -1209,7 +1217,7 @@ testCloneGovernance = withScratch "clone-governance" $ \directory ->
       listRefTips repoB "refs/gremlin/trust/"
     dataBefore <- listRefTips repoB "refs/gremlin/data/"
     assertEqual "stale clone data mutation is rejected" 4 =<< runGremlin
-      (GremlinRequest (options cloneB) (Issue (IssueAdd (Just "Too stale") (Just "body") Nothing [] False Nothing)))
+      (GremlinRequest (options cloneB) (Issue (IssueAdd (Just "Too stale") (Just "body") Nothing [] Nothing False Nothing)))
     assertEqual "rejected stale data mutation leaves refs unchanged" dataBefore =<<
       listRefTips repoB "refs/gremlin/data/"
 
@@ -1219,7 +1227,7 @@ testPartialRestore = withScratch "partial-restore" $ \directory ->
     let source = directory </> "source"
         target = directory </> "target"
         backup = directory </> "backup.bundle"
-        options root = GlobalOptions (Just root) Nothing Nothing Json 2 False
+        options root = GlobalOptions (Just root) Nothing Nothing (Just Json) 2 False
     createDirectory source
     createDirectory target
     callProcess "git" ["-C", source, "init", "-q"]
@@ -1227,7 +1235,7 @@ testPartialRestore = withScratch "partial-restore" $ \directory ->
     assertEqual "backup source initialization" 0 =<<
       runGremlin (GremlinRequest (options source) (Init True False))
     assertEqual "backup source issue" 0 =<< runGremlin
-      (GremlinRequest (options source) (Issue (IssueAdd (Just "Recover me") (Just "body") Nothing [] False Nothing)))
+      (GremlinRequest (options source) (Issue (IssueAdd (Just "Recover me") (Just "body") Nothing [] Nothing False Nothing)))
     assertEqual "backup source creation" 0 =<<
       runGremlin (GremlinRequest (options source) (Backup (BackupCreate backup)))
     heads <- Text.lines . Text.pack <$> readProcess "git" ["-C", target, "bundle", "list-heads", backup] ""
@@ -1254,7 +1262,7 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
       ["-C", directory, "-c", "user.name=Gremlin Test", "-c", "user.email=test@localhost",
        "commit", "-q", "-m", "initial"]
     let keyPath = directory </> "identity"
-        options = GlobalOptions (Just directory) (Just keyPath) (Just "test-agent") Json 2 False
+        options = GlobalOptions (Just directory) (Just keyPath) (Just "test-agent") (Just Json) 2 False
     generateIdentity keyPath
     assertEqual "command initialization" 0 =<< runGremlin (GremlinRequest options (Init False False))
     let unsafeBodies =
@@ -1271,12 +1279,12 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
           ]
     mapM_ (\body -> assertEqual "portable issue path rejection" 6 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Unsafe path")
-        (Just body) Nothing [] False Nothing)))) unsafeBodies
+        (Just body) Nothing [] Nothing False Nothing)))) unsafeBodies
     assertEqual "valid issue creation" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueAdd (Just "Workflow") (Just "body") Nothing [] False Nothing)))
+      (GremlinRequest options (Issue (IssueAdd (Just "Workflow") (Just "body") Nothing [] Nothing False Nothing)))
     assertEqual "source anchor with line and fragment is accepted" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Anchored")
-        (Just "Passage: “Gremlin source canary” [source](README.md:1#overview)") Nothing [] False Nothing)))
+        (Just "Passage: “Gremlin source canary” [source](README.md:1#overview)") Nothing [] Nothing False Nothing)))
     repo <- discoverRepository (Just directory)
     context <- loadTrust repo =<< loadIdentity keyPath
     key <- deriveDatabaseKey context
@@ -1299,10 +1307,10 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
           ]
     mapM_ (\body -> assertEqual "non-path prose is accepted" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Portable prose")
-        (Just body) Nothing [] False Nothing)))) safeBodies
+        (Just body) Nothing [] Nothing False Nothing)))) safeBodies
     assertEqual "observed coordinate and count prose also survives edits" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueEdit identifier Nothing
-        (Just (Text.intercalate "\n" safeBodies)) Nothing Nothing)))
+        (Just (Text.intercalate "\n" safeBodies)) Nothing Nothing False)))
     let structuredReport = Text.unlines
           [ "## Scope"
           , "One coherent review was completed."
@@ -1316,7 +1324,7 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
           ]
     assertEqual "structured single-issue reports are accepted" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Structured report")
-        (Just structuredReport) Nothing ["review", "report"] False Nothing)))
+        (Just structuredReport) Nothing ["review", "report"] Nothing False Nothing)))
     let compoundBody = Text.unlines
           [ "First independent problem — This needs one repair."
           , ""
@@ -1324,15 +1332,15 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
           ]
     assertEqual "compound issue rejection is a validation error" 6 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Compound input")
-        (Just compoundBody) Nothing [] False Nothing)))
+        (Just compoundBody) Nothing [] Nothing False Nothing)))
     assertEqual "tag-filter fixture issue" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueAdd (Just "Urgent bug")
-        (Just "Filter fixture") Nothing ["bug", "urgent"] False Nothing)))
+        (Just "Filter fixture") Nothing ["bug", "urgent"] Nothing False Nothing)))
     let tagExpression = TagAnd (TagName "bug")
           (TagOr (TagName "urgent") (TagName "documentation"))
         tagFilterValue = TagFilter [] (Just tagExpression)
     assertEqual "Boolean tag-filtered issue list executes" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueList Nothing tagFilterValue ExcludeArchived (Just 10))))
+      (GremlinRequest options (Issue (IssueList Nothing tagFilterValue ExcludeArchived (Just 10) SortUpdated)))
     assertEqual "tag-only issue grep executes" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueGrep [] tagFilterValue Nothing ExcludeArchived 10)))
     assertEqual "tag-only global grep executes" 0 =<< runGremlin
@@ -1348,7 +1356,7 @@ testCommandSafety = withScratch "command-safety" $ \directory ->
       (GremlinRequest options (Issue (IssueResolve anchoredIdentifier False Nothing)))
     before <- listRefTips repo "refs/gremlin/data/"
     assertEqual "generic edit cannot bypass resolution" 6 =<< runGremlin
-      (GremlinRequest options (Issue (IssueEdit identifier Nothing Nothing Nothing (Just "done"))))
+      (GremlinRequest options (Issue (IssueEdit identifier Nothing Nothing Nothing (Just "done") False)))
     assertEqual "rejected edit does not move refs" before =<< listRefTips repo "refs/gremlin/data/"
     assertEqual "agent comment records caller provenance" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueComment identifier (Just "Attribution check") Nothing)))
@@ -1398,14 +1406,14 @@ testIssueLifecycle = withScratch "issue-lifecycle" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     callProcess "git" ["-C", directory, "init", "-q"]
     let keyPath = directory </> "identity"
-        options = GlobalOptions (Just directory) (Just keyPath) (Just "lifecycle-agent") Json 2 False
+        options = GlobalOptions (Just directory) (Just keyPath) (Just "lifecycle-agent") (Just Json) 2 False
     generateIdentity keyPath
     assertEqual "lifecycle initialization" 0 =<<
       runGremlin (GremlinRequest options (Init False False))
     let addIssue :: Text.Text -> Text.Text -> IO Text.Text
         addIssue title status = do
           assertEqual ("add lifecycle issue " <> Text.unpack title) 0 =<< runGremlin
-            (GremlinRequest options (Issue (IssueAdd (Just title) (Just "body") Nothing ["stale-tag"] False Nothing)))
+            (GremlinRequest options (Issue (IssueAdd (Just title) (Just "body") Nothing ["stale-tag"] Nothing False Nothing)))
           repo <- discoverRepository (Just directory)
           context <- loadTrust repo =<< loadIdentity keyPath
           key <- deriveDatabaseKey context
@@ -1418,7 +1426,7 @@ testIssueLifecycle = withScratch "issue-lifecycle" $ \directory ->
             "done" -> assertEqual "resolve lifecycle issue" 0 =<< runGremlin
               (GremlinRequest options (Issue (IssueResolve identifier False Nothing)))
             "cancelled" -> assertEqual "cancel lifecycle issue" 0 =<< runGremlin
-              (GremlinRequest options (Issue (IssueEdit identifier Nothing Nothing Nothing (Just "cancelled"))))
+              (GremlinRequest options (Issue (IssueEdit identifier Nothing Nothing Nothing (Just "cancelled") False)))
             "backlog" -> pure ()
             _ -> ioError (userError "unsupported lifecycle test status")
           pure identifier
@@ -1441,11 +1449,11 @@ testIssueLifecycle = withScratch "issue-lifecycle" $ \directory ->
     assertEqual "archive terminal issues" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueArchive True [doneIssue, cancelledIssue] Nothing Nothing False)))
     assertEqual "default archived filtering executes" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing)))
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) ExcludeArchived Nothing SortUpdated)))
     assertEqual "archived-only filtering executes" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) OnlyArchived Nothing)))
+      (GremlinRequest options (Issue (IssueList Nothing (TagFilter [] Nothing) OnlyArchived Nothing SortUpdated)))
     assertEqual "default tag rename excludes archived issues" 0 =<< runGremlin
-      (GremlinRequest options (Tag (TagRename "stale-tag" "current-tag" False)))
+      (GremlinRequest options (Tag (TagRename "stale-tag" "current-tag" False False)))
     repo <- discoverRepository (Just directory)
     context <- loadTrust repo =<< loadIdentity keyPath
     key <- deriveDatabaseKey context
@@ -1460,19 +1468,19 @@ testIssueLifecycle = withScratch "issue-lifecycle" $ \directory ->
       assertEqual "document receives renamed tag" [[SqlText "current-tag"]] =<< query database
         "SELECT tag FROM document_tags" []
     assertEqual "tag rename can include archived issues" 0 =<< runGremlin
-      (GremlinRequest options (Tag (TagRename "stale-tag" "current-tag" True)))
+      (GremlinRequest options (Tag (TagRename "stale-tag" "current-tag" True False)))
     assertEqual "global tag removal" 0 =<< runGremlin
-      (GremlinRequest options (Tag (TagRemove "current-tag" True)))
+      (GremlinRequest options (Tag (TagRemove "current-tag" True False)))
     assertEqual "unarchive one issue" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueArchive False [doneIssue] Nothing Nothing False)))
     assertEqual "reopening implicitly unarchives" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueReopen cancelledIssue)))
+      (GremlinRequest options (Issue (IssueReopen cancelledIssue False)))
     assertEqual "remove a terminal issue" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueRemove doneIssue "duplicate test record")))
+      (GremlinRequest options (Issue (IssueRemove doneIssue "duplicate test record" False)))
     assertEqual "removed issue remains directly inspectable" 0 =<< runGremlin
       (GremlinRequest options (Issue (IssueShow doneIssue)))
     assertEqual "open issues cannot be removed" 6 =<< runGremlin
-      (GremlinRequest options (Issue (IssueRemove openIssue "not terminal")))
+      (GremlinRequest options (Issue (IssueRemove openIssue "not terminal" False)))
     assertEqual "invalid archive age is rejected" 6 =<< runGremlin
       (GremlinRequest options (Issue (IssueArchive True [] Nothing (Just "eventually") True)))
     withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just key) $ \database -> do
@@ -1536,7 +1544,7 @@ testDeinitialization = withScratch "deinitialization" $ \directory ->
         linked = directory </> "linked"
         remote = directory </> "remote.git"
         home = directory </> "home"
-        options path = GlobalOptions (Just path) Nothing Nothing Json 2 False
+        options path = GlobalOptions (Just path) Nothing Nothing (Just Json) 2 False
         identityPathValue = home </> ".gremlin" </> "keys" </> "id_default"
     createDirectory repository
     callProcess "git" ["-C", repository, "init", "-q"]
@@ -1550,7 +1558,7 @@ testDeinitialization = withScratch "deinitialization" $ \directory ->
       runGremlin (GremlinRequest (options repository) (Init False False))
     assertEqual "deinit fixture issue" 0 =<< runGremlin
       (GremlinRequest (options repository)
-        (Issue (IssueAdd (Just "Disposable Gremlin record") (Just "Removed by deinit.") Nothing [] False Nothing)))
+        (Issue (IssueAdd (Just "Disposable Gremlin record") (Just "Removed by deinit.") Nothing [] Nothing False Nothing)))
     callProcess "git" ["init", "--bare", "-q", remote]
     callProcess "git" ["-C", repository, "remote", "add", "origin", remote]
     assertEqual "publish deinit fixture" 0 =<<
@@ -1661,7 +1669,7 @@ testHistoricalMutations :: IO ()
 testHistoricalMutations = withScratch "historical" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     callProcess "git" ["-C", directory, "init", "-q"]
-    let options = GlobalOptions (Just directory) Nothing Nothing Json 1 True
+    let options = GlobalOptions (Just directory) Nothing Nothing (Just Json) 1 True
     assertEqual "historical init is rejected" 6 =<<
       runGremlin (GremlinRequest options (Init True False))
     assertEqual "historical init creates no Gremlin refs" [] =<<
@@ -1686,10 +1694,10 @@ testSyncIsolation = withScratch "sync-isolation" $ \directory ->
     callProcess "git" ["init", "--bare", "-q", remote]
     callProcess "git" ["-C", local, "remote", "add", "origin", remote]
     callProcess "git" ["-C", local, "push", "-q", "origin", "HEAD:refs/heads/main"]
-    let options = GlobalOptions (Just local) (Just keyPath) Nothing Json 2 False
+    let options = GlobalOptions (Just local) (Just keyPath) Nothing (Just Json) 2 False
     assertEqual "sync fixture initialization" 0 =<< runGremlin (GremlinRequest options (Init True False))
     assertEqual "sync fixture issue" 0 =<< runGremlin
-      (GremlinRequest options (Issue (IssueAdd (Just "Synced") (Just "body") Nothing [] False Nothing)))
+      (GremlinRequest options (Issue (IssueAdd (Just "Synced") (Just "body") Nothing [] Nothing False Nothing)))
     assertEqual "initial Gremlin push" 0 =<< runGremlin
       (GremlinRequest options (Sync (SyncPush "origin")))
     let peer = directory </> "peer"
@@ -1725,12 +1733,12 @@ testSyncIsolation = withScratch "sync-isolation" $ \directory ->
 testVersionIsReadOnly :: IO ()
 testVersionIsReadOnly = withScratch "version" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
-    let options = GlobalOptions Nothing Nothing Nothing Human 1 False
+    let options = GlobalOptions Nothing Nothing Nothing (Just Human) 1 False
     assertEqual "version command" 0 =<< runGremlin (GremlinRequest options Version)
     initialized <- doesDirectoryExist (directory </> "home" </> ".gremlin")
     assert "version does not create ~/.gremlin" (not initialized)
     let repository = directory </> "repository"
-        repositoryOptions = GlobalOptions (Just repository) Nothing Nothing Json 1 False
+        repositoryOptions = GlobalOptions (Just repository) Nothing Nothing (Just Json) 1 False
     createDirectory repository
     callProcess "git" ["-C", repository, "init", "-q"]
     assertEqual "uninitialized status code" 3 =<< runGremlin (GremlinRequest repositoryOptions Status)
@@ -1743,7 +1751,7 @@ testOutsideRepository :: IO ()
 testOutsideRepository = withScratch "outside-repository" $ \directory ->
   withTemporaryHome (directory </> "home") $ do
     let outside = directory </> "ordinary-directory"
-        options = GlobalOptions (Just outside) Nothing Nothing Json 1 False
+        options = GlobalOptions (Just outside) Nothing Nothing (Just Json) 1 False
     createDirectory outside
     assertEqual "a non-repository is a repository-selection error" 3 =<<
       runGremlin (GremlinRequest options Status)
@@ -1848,3 +1856,325 @@ assertThrows label action = do
   case result of
     Left (_ :: SomeException) -> pure ()
     Right _ -> ioError (userError (label <> ": expected failure"))
+
+runGremlinCapture :: GlobalOptions -> GremlinCommand -> IO (Int, BS.ByteString, BS.ByteString)
+runGremlinCapture options command = withScratch "capture-output" $ \directory -> do
+  let outPath = directory </> "stdout.bin"
+      errPath = directory </> "stderr.bin"
+  code <- bracket (hDuplicate stdout) hClose $ \origOut ->
+    bracket (hDuplicate stderr) hClose $ \origErr ->
+      withFile outPath WriteMode $ \outH ->
+        withFile errPath WriteMode $ \errH -> do
+          hFlush stdout
+          hFlush stderr
+          hDuplicateTo outH stdout
+          hDuplicateTo errH stderr
+          runGremlin (GremlinRequest options command) `finally` do
+            hFlush stdout
+            hFlush stderr
+            hDuplicateTo origOut stdout
+            hDuplicateTo origErr stderr
+  outBytes <- BS.readFile outPath
+  errBytes <- BS.readFile errPath
+  pure (code, outBytes, errBytes)
+
+jsonField :: Aeson.Key -> Value -> Maybe Value
+jsonField key (Aeson.Object obj) = KeyMap.lookup key obj
+jsonField _ _ = Nothing
+
+testConfigAndVersioning :: IO ()
+testConfigAndVersioning = withScratch "config-versioning" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    let keyPath = directory </> "identity"
+        memberKey = directory </> "member-identity"
+        jsonOpts = GlobalOptions (Just directory) (Just keyPath) (Just "cfg-agent") (Just Json) 2 False
+        defaultOpts = GlobalOptions (Just directory) (Just keyPath) (Just "cfg-agent") Nothing 2 False
+    generateIdentity keyPath
+    generateIdentity memberKey
+    void (runGremlinJson jsonOpts (Init False True))
+    -- Role mode: non-admin cannot change config
+    assertEqual "trust non-admin member" 0 =<< runGremlin
+      (GremlinRequest jsonOpts (Admin (AdminTrust (memberKey <> ".pub") (Just RoleMember))))
+    let memberOpts = jsonOpts {globalIdentity = Just memberKey}
+    assertEqual "non-admin config set rejected" 4 =<< runGremlin
+      (GremlinRequest memberOpts (Config (ConfigSet "output.message_format" "json")))
+    -- Admin sets output.message_format = json
+    _ <- runGremlinJson jsonOpts (Config (ConfigSet "output.message_format" "json"))
+    (codeStatus, statusOut, _) <- runGremlinCapture defaultOpts Status
+    assertEqual "status with repo json default succeeds" 0 codeStatus
+    parsedStatus <- either (ioError . userError) pure (decodeJsonStrict statusOut :: Either String Value)
+    _ <- jsonText "repository_id" parsedStatus
+    -- Secret get still emits raw bytes even when repo default format is json
+    assertEqual "set secret" 0 =<< runGremlin
+      (GremlinRequest jsonOpts (Secret (SecretSet "api_key" (Just "super-secret-value") Nothing True Nothing)))
+    (codeSec, secOut, _) <- runGremlinCapture defaultOpts (Secret (SecretGet "api_key"))
+    assertEqual "secret get ignores repo json default" 0 codeSec
+    assertEqual "secret get emits exact raw bytes" ("super-secret-value" :: BS.ByteString) secOut
+    -- Explicit CLI --json on secret get is still rejected
+    assertEqual "explicit --json secret get rejected" 6 =<< runGremlin
+      (GremlinRequest jsonOpts (Secret (SecretGet "api_key")))
+    -- Decision tag opt-out via 'none' vs unset restoring 'decision'
+    optOut <- runGremlinJson jsonOpts (Config (ConfigSet "health.decision_tag" "none"))
+    assertEqual "decision tag set to null" (Just Aeson.Null) (jsonField "value" optOut)
+    fetchedOptOut <- runGremlinJson jsonOpts (Config (ConfigGet "health.decision_tag"))
+    assertEqual "decision tag reads back as null" (Just Aeson.Null) (jsonField "value" fetchedOptOut)
+    restored <- runGremlinJson jsonOpts (Config (ConfigUnset "health.decision_tag"))
+    assertEqual "unset reverts decision tag to default" (Just (Aeson.String "decision")) (jsonField "value" restored)
+    -- Disjoint alias validation rejects collision
+    assertEqual "conflicting relation alias rejected" 6 =<< runGremlin
+      (GremlinRequest jsonOpts (Config (ConfigSet "relations.depends_on_aliases" "depends-on,blocks")))
+    -- Custom relation alias works in issue batch alongside blocked-by and status
+    _ <- runGremlinJson jsonOpts (Config (ConfigSet "relations.depends_on_aliases" "depends-on,blocked-by,requires"))
+    let batchPath = directory </> "batch.json"
+    LBS.writeFile batchPath (Aeson.encode (object
+      [ "version" .= (1 :: Int)
+      , "issues" .=
+          [ object ["name" .= ("a" :: Text.Text), "title" .= ("Task A" :: Text.Text), "status" .= ("ready" :: Text.Text), "tags" .= (["task"] :: [Text.Text])]
+          , object ["name" .= ("b" :: Text.Text), "title" .= ("Task B" :: Text.Text), "status" .= ("ready" :: Text.Text), "tags" .= (["task"] :: [Text.Text])]
+          , object ["name" .= ("c" :: Text.Text), "title" .= ("Task C" :: Text.Text), "status" .= ("ready" :: Text.Text), "tags" .= (["task"] :: [Text.Text])]
+          ]
+      , "relations" .=
+          [ object ["source" .= ("a" :: Text.Text), "kind" .= ("blocked-by" :: Text.Text), "target" .= ("b" :: Text.Text)]
+          , object ["source" .= ("b" :: Text.Text), "kind" .= ("requires" :: Text.Text), "target" .= ("c" :: Text.Text)]
+          ]
+      ]))
+    batchRes <- runGremlinJson jsonOpts (Issue (IssueBatch batchPath False))
+    assertEqual "batch created 3 issues" (Just (Aeson.Number 3)) (jsonField "created" batchRes)
+    -- Unknown key_version fails closed on replay
+    repo <- discoverRepository (Just directory)
+    identity <- loadIdentity keyPath
+    context <- loadTrust repo identity
+    _ <- appendPayload repo identity context (object
+      [ "operation" .= ("config.set" :: Text.Text)
+      , "key" .= ("health.decision_tag" :: Text.Text)
+      , "key_version" .= (99 :: Int)
+      , "reset" .= False
+      , "value" .= ("future" :: Text.Text)
+      , "base_revision" .= Aeson.Null
+      , "updated_at" .= ("2026-11-28T00:00:00Z" :: Text.Text)
+      ])
+    assertThrows "unknown config key_version fails closed"
+      (withProjection directory repo context "future-config-version" (const (pure ())))
+
+testDependencyHealthAndMutations :: IO ()
+testDependencyHealthAndMutations = withScratch "dep-health" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    callProcess "git" ["-C", directory, "init", "-q"]
+    let keyPath = directory </> "identity"
+        opts = GlobalOptions (Just directory) (Just keyPath) (Just "health-agent") (Just Json) 2 False
+        run = runGremlinJson opts
+        addIssue title status tags = do
+          res <- run (Issue (IssueAdd (Just title) (Just "fixture") Nothing tags (Just status) False Nothing))
+          jsonText "id" res
+    generateIdentity keyPath
+    void (run (Init False False))
+
+    -- 1 & 2: X blocked -> Y backlog unclaimed => dead-end.parked; claim clears; release restores
+    x1 <- addIssue "X1 blocked" "blocked" ["task"]
+    y1 <- addIssue "Y1 parked" "backlog" ["task"]
+    (linkCode, linkOut, linkErr) <- runGremlinCapture opts (Issue (IssueLink True x1 "depends-on" y1 False))
+    assertEqual "link succeeds in warn mode" 0 linkCode
+    assertEqual "JSON mode emits no human stderr warnings" BS.empty linkErr
+    linkVal <- either (ioError . userError) pure (decodeJsonStrict linkOut :: Either String Value)
+    linkWarns <- jsonArray "warnings" linkVal
+    assert "link JSON carries dead-end.parked warning" (any (hasCode "dead-end.parked") linkWarns)
+
+    h1 <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    h1Findings <- jsonArray "findings" h1
+    assert "health reports dead-end.parked on Y1" (any (\f -> hasCode "dead-end.parked" f && hasRoot y1 f) h1Findings)
+
+    -- Claim Y1 => finding disappears
+    void (run (Issue (IssueClaim (Just y1) 7200)))
+    h1Claimed <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    h1ClaimedFindings <- jsonArray "findings" h1Claimed
+    assert "claiming parked Y1 clears dead-end.parked" (not (any (hasRoot y1) h1ClaimedFindings))
+
+    -- Release Y1 => finding returns and release emits warning
+    (relCode, relOut, _) <- runGremlinCapture opts (Issue (IssueRelease y1 False))
+    assertEqual "release succeeds in warn mode" 0 relCode
+    relVal <- either (ioError . userError) pure (decodeJsonStrict relOut :: Either String Value)
+    relWarns <- jsonArray "warnings" relVal
+    assert "release of parked prereq warns dead-end.parked" (any (hasCode "dead-end.parked") relWarns)
+
+    -- 3: X ready -> Z ready -> Y cancelled => dead-end.cancelled + path X->Z->Y, and X NOT in issue ready!
+    x3 <- addIssue "X3 ready" "ready" ["task"]
+    z3 <- addIssue "Z3 ready" "ready" ["task"]
+    y3 <- addIssue "Y3 cancelled" "cancelled" ["task"]
+    void (run (Issue (IssueLink True x3 "depends-on" z3 False)))
+    void (run (Issue (IssueLink True z3 "depends-on" y3 False)))
+    readyNow <- run (Issue (IssueReady (TagFilter [] Nothing) Nothing SortUpdated)) >>= jsonRows >>= traverse (jsonText "id")
+    assert "cancelled prereq keeps dependent out of issue ready" (z3 `notElem` readyNow && x3 `notElem` readyNow)
+    h3 <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    h3Findings <- jsonArray "findings" h3
+    assert "dead-end.cancelled reported with root Y3" (any (\f -> hasCode "dead-end.cancelled" f && hasRoot y3 f) h3Findings)
+
+    -- 4: X blocked -> D (decision, blocked) => no error, D in waiting_on_user; impact sort works
+    dLow <- addIssue "Decision low impact" "blocked" ["decision"]
+    dHigh <- addIssue "Decision high impact" "blocked" ["decision"]
+    wA <- addIssue "Waiter A" "blocked" ["task"]
+    wB <- addIssue "Waiter B" "blocked" ["task"]
+    wC <- addIssue "Waiter C" "blocked" ["task"]
+    void (run (Issue (IssueLink True wA "blocked-by" dLow False)))
+    void (run (Issue (IssueLink True dHigh "blocks" wB False)))
+    void (run (Issue (IssueLink True wC "depends-on" wB False)))
+    h4 <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    wUsers <- jsonArray "waiting_on_user" h4
+    assert "dHigh in waiting_on_user with 2 waiters"
+      (any (\w -> hasRoot dHigh w && jsonField "count" w == Just (Aeson.Number 2)) wUsers)
+    inbox <- run (Issue (IssueList (Just "blocked") (TagFilter ["decision"] Nothing) ExcludeArchived Nothing SortImpact)) >>= jsonRows
+    inboxIds <- traverse (jsonText "id") inbox
+    assertEqual "impact sort puts higher-impact decision first" [dHigh, dLow] (take 2 inboxIds)
+    -- Verify bulk JSON carries tags, relations, claims, unblocks_count
+    case inbox of
+      firstObj : _ -> do
+        assert "bulk issue list has tags" (isJust (jsonField "tags" firstObj))
+        assert "bulk issue list has relations" (isJust (jsonField "relations" firstObj))
+        assert "bulk issue list has claims" (isJust (jsonField "claims" firstObj))
+        assertEqual "dHigh unblocks_count is 2" (Just (Aeson.Number 2)) (jsonField "unblocks_count" firstObj)
+      [] -> ioError (userError "expected decision inbox items")
+
+    -- 5: X blocked -> D (decision, ready) => dead-end.misfiled-question + decision.outside-inbox
+    dMis <- addIssue "Misfiled decision" "ready" ["decision"]
+    xMis <- addIssue "Waiting on misfiled" "blocked" ["task"]
+    void (run (Issue (IssueLink True xMis "depends-on" dMis False)))
+    h5 <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    h5Findings <- jsonArray "findings" h5
+    assert "dead-end.misfiled-question fires" (any (\f -> hasCode "dead-end.misfiled-question" f && hasRoot dMis f) h5Findings)
+    assert "decision.outside-inbox fires" (any (\f -> hasCode "decision.outside-inbox" f && hasRoot dMis f) h5Findings)
+
+    -- 7: X blocked, all prereqs done (archived done too!) => status.blocked-satisfied
+    pDone <- addIssue "Archived done prereq" "ready" ["task"]
+    void (run (Issue (IssueResolve pDone False Nothing)))
+    void (run (Issue (IssueArchive True [pDone] Nothing Nothing False)))
+    xSat <- addIssue "Blocked but satisfied" "blocked" ["task"]
+    void (run (Issue (IssueLink True xSat "depends-on" pDone False)))
+    -- 8: X done -> Y backlog => status.done-with-open-prerequisite
+    xDone <- addIssue "Done with open dep" "ready" ["task"]
+    void (run (Issue (IssueLink True xDone "depends-on" y1 False)))
+    void (run (Issue (IssueResolve xDone False Nothing)))
+    -- in_progress unclaimed
+    xProg <- addIssue "Unclaimed in_progress" "in_progress" ["task"]
+    h78 <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    h78Findings <- jsonArray "findings" h78
+    assert "status.blocked-satisfied fires (archived done satisfies)"
+      (any (\f -> hasCode "status.blocked-satisfied" f && hasRoot xSat f) h78Findings)
+    assert "status.done-with-open-prerequisite fires"
+      (any (\f -> hasCode "status.done-with-open-prerequisite" f && hasRoot xDone f) h78Findings)
+    assert "status.in-progress-unclaimed fires"
+      (any (\f -> hasCode "status.in-progress-unclaimed" f && hasRoot xProg f) h78Findings)
+
+    -- Tombstone dead-end.missing + unlink cleanup
+    pRem <- addIssue "Soon removed" "ready" ["task"]
+    void (run (Issue (IssueResolve pRem False Nothing)))
+    xRem <- addIssue "Depends on soon removed" "ready" ["task"]
+    void (run (Issue (IssueLink True xRem "depends-on" pRem False)))
+    void (run (Issue (IssueRemove pRem "cleaning up" False)))
+    hRem <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    hRemFindings <- jsonArray "findings" hRem
+    assert "removed prereq fires dead-end.missing"
+      (any (\f -> hasCode "dead-end.missing" f && hasRoot pRem f) hRemFindings)
+    -- Unlink on tombstoned target must succeed!
+    void (run (Issue (IssueLink False xRem "depends-on" pRem False)))
+    hAfterUnlink <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    hAfterUnlinkFindings <- jsonArray "findings" hAfterUnlink
+    assert "unlinking tombstoned target clears dead-end.missing"
+      (not (any (\f -> hasCode "dead-end.missing" f && hasRoot pRem f) hAfterUnlinkFindings))
+
+    -- issue why
+    whyX1 <- run (Issue (IssueWhy x1))
+    assertEqual "why X1 is not ready" (Just (Aeson.Bool False)) (jsonField "ready" whyX1)
+    whyXRem <- run (Issue (IssueWhy xRem))
+    assertEqual "why XRem is now ready after unlinking tombstone" (Just (Aeson.Bool True)) (jsonField "ready" whyXRem)
+
+    -- issue health --check exits 1 when errors exist
+    (chkCode, _, _) <- runGremlinCapture opts (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived True))
+    assertEqual "issue health --check exits 1 on errors" 1 chkCode
+
+    -- 9 & 10: on_mutation = refuse blocks link & edit-to-backlog without --force, succeeds with --force
+    void (run (Config (ConfigSet "health.on_mutation" "refuse")))
+    xRef <- addIssue "Refuse dependent" "ready" ["task"]
+    yRef <- addIssue "Refuse parked" "backlog" ["task"]
+    assertEqual "refuse mode blocks link to parked without --force" 6 =<< runGremlin
+      (GremlinRequest opts (Issue (IssueLink True xRef "depends-on" yRef False)))
+    assertEqual "refuse mode allows link with --force" 0 =<< runGremlin
+      (GremlinRequest opts (Issue (IssueLink True xRef "depends-on" yRef True)))
+
+    xEd <- addIssue "Edit dependent" "ready" ["task"]
+    yEd <- addIssue "Edit prereq" "ready" ["task"]
+    void (run (Issue (IssueLink True xEd "depends-on" yEd False)))
+    assertEqual "refuse mode blocks edit Y --status backlog without --force" 6 =<< runGremlin
+      (GremlinRequest opts (Issue (IssueEdit yEd Nothing Nothing Nothing (Just "backlog") False)))
+    assertEqual "refuse mode allows edit with --force" 0 =<< runGremlin
+      (GremlinRequest opts (Issue (IssueEdit yEd Nothing Nothing Nothing (Just "backlog") True)))
+
+    -- Export JSON includes tags, relations, claims, unblocks_count
+    let exportPath = directory </> "export.json"
+    assertEqual "export json succeeds" 0 =<< runGremlin
+      (GremlinRequest opts (Export OutputJson (Just exportPath)))
+    expBytes <- BS.readFile exportPath
+    expVal <- either (ioError . userError) pure (decodeJsonStrict expBytes :: Either String Value)
+    expIssues <- jsonArray "issues" expVal
+    case expIssues of
+      firstExp : _ -> do
+        assert "export json issue has tags" (isJust (jsonField "tags" firstExp))
+        assert "export json issue has relations" (isJust (jsonField "relations" firstExp))
+        assert "export json issue has claims" (isJust (jsonField "claims" firstExp))
+        assert "export json issue has unblocks_count" (isJust (jsonField "unblocks_count" firstExp))
+      [] -> ioError (userError "expected exported issues")
+
+    -- Lease-ref bloat warning fires when threshold reached (1 lease ref exists from y1 claim/release)
+    void (run (Config (ConfigSet "health.lease_ref_warning_threshold" "1")))
+    hBloat <- run (Issue (IssueHealth (TagFilter [] Nothing) Nothing ExcludeArchived False))
+    hBloatFindings <- jsonArray "findings" hBloat
+    assert "leases.ref-bloat warning fires at threshold" (any (hasCode "leases.ref-bloat") hBloatFindings)
+
+    -- Defensive pure cycle detection test
+    let mkPure iid st deps = HealthIssue iid iid st False False Set.empty deps Nothing []
+        cycGraph = HealthGraph
+          (Map.fromList [("a", mkPure "a" "ready" ["b"]), ("b", mkPure "b" "ready" ["a"])]) 0 0
+        cycRep = analyzeHealth defaultRepoConfig cycGraph
+    assert "pure analyzer catches defensive cycles"
+      (any ((== "cycle") . findingCode) (reportFindings cycRep))
+ where
+  jsonArray :: Aeson.Key -> Value -> IO [Value]
+  jsonArray key val = case jsonField key val of
+    Just (Aeson.Array arr) -> pure (foldr (:) [] arr)
+    _ -> ioError (userError ("expected JSON array field: " <> show key))
+  hasCode expected val = jsonField "code" val == Just (Aeson.String expected)
+  hasRoot expected val = jsonField "root" val == Just (Aeson.String expected)
+
+testDependencyHealthScale :: IO ()
+testDependencyHealthScale = do
+  let nIssues = 2000 :: Int
+      issueId :: Int -> Text.Text
+      issueId i = Text.pack ("issue-" <> show i)
+      mkIssue i =
+        let st
+              | i == 0 = "backlog"
+              | i `mod` 250 == 0 = "blocked"
+              | i `mod` 10 == 0 = "done"
+              | otherwise = "ready"
+            tags = if i `mod` 250 == 0 && i > 0 then Set.singleton "decision" else Set.singleton "task"
+            -- ~3000 forward DAG edges (each node > 0 gets 1-2 prerequisites with lower index)
+            deps =
+              [ issueId (i - 1) | i > 0 ] <>
+              [ issueId (i `div` 2) | i > 1, even i ]
+        in (issueId i, HealthIssue (issueId i) (issueId i) st False False tags deps Nothing [])
+      graph = HealthGraph (Map.fromList [mkIssue i | i <- [0 .. nIssues - 1]]) 0 0
+  t0 <- getCurrentTime
+  let report = analyzeHealth defaultRepoConfig graph
+      impacts = computeUnblocksCounts graph
+  _ <- evaluate (length (reportFindings report) + Map.size impacts)
+  t1 <- getCurrentTime
+  let graphAfter = virtLink True (issueId 1999) (issueId 0) graph
+      delta = diffHealthFindings
+        (analyzeHealthFiltered defaultRepoConfig Nothing False False graph)
+        (analyzeHealthFiltered defaultRepoConfig Nothing False False graphAfter)
+  _ <- evaluate (length delta)
+  t2 <- getCurrentTime
+  let fullMs = realToFrac (diffUTCTime t1 t0) * (1000 :: Double)
+      mutMs = realToFrac (diffUTCTime t2 t1) * (1000 :: Double)
+  assert ("2000-issue health analysis under 200ms (got " <> show fullMs <> "ms)") (fullMs < 200)
+  assert ("2000-issue mutation check under 20ms (got " <> show mutMs <> "ms)") (mutMs < 20)
+

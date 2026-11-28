@@ -3,6 +3,7 @@ module Gremlin.Types
   , GlobalOptions (..)
   , GremlinRequest (..)
   , GremlinCommand (..)
+  , ConfigCommand (..)
   , IssueCommand (..)
   , TagCommand (..)
   , DocCommand (..)
@@ -14,6 +15,9 @@ module Gremlin.Types
   , ServeAction (..)
   , OutputFormat (..)
   , RelationKind (..)
+  , HealthOnMutation (..)
+  , HealthSeverity (..)
+  , IssueSort (..)
   , TagExpression (..)
   , TagFilter (..)
   , ArchiveSelection (..)
@@ -41,7 +45,7 @@ data GlobalOptions = GlobalOptions
   { globalRepo :: !(Maybe FilePath)
   , globalIdentity :: !(Maybe FilePath)
   , globalAgentId :: !(Maybe Text)
-  , globalMessageFormat :: !MessageFormat
+  , globalMessageFormat :: !(Maybe MessageFormat)
   , globalLockTimeoutSeconds :: !Int
   , globalHistorical :: !Bool
   }
@@ -55,6 +59,7 @@ data GremlinCommand
   | Status
   | Doctor !Bool !Bool
   | Cache !CacheCommand
+  | Config !ConfigCommand
   | Sync !SyncCommand
   | Grep ![Text] !(Maybe Text) !TagFilter !ArchiveSelection !Int
   | Serve !ServeAction !Int !Bool
@@ -72,6 +77,13 @@ data GremlinCommand
   | Version
   deriving stock (Eq, Show, Generic)
 
+data ConfigCommand
+  = ConfigList
+  | ConfigGet !Text
+  | ConfigSet !Text !Text
+  | ConfigUnset !Text
+  deriving stock (Eq, Show, Generic)
+
 data CacheCommand = CacheRebuild
   deriving stock (Eq, Show, Generic)
 
@@ -85,29 +97,31 @@ data ServeAction = ServeAdd | ServeRemove | ServeStop
   deriving stock (Eq, Show, Generic)
 
 data IssueCommand
-  = IssueAdd !(Maybe Text) !(Maybe Text) !(Maybe FilePath) ![Text] !Bool !(Maybe Text)
-  | IssueBatch !FilePath
-  | IssueList !(Maybe Text) !TagFilter !ArchiveSelection !(Maybe Int)
-  | IssueReady !TagFilter !(Maybe Int)
+  = IssueAdd !(Maybe Text) !(Maybe Text) !(Maybe FilePath) ![Text] !(Maybe Text) !Bool !(Maybe Text)
+  | IssueBatch !FilePath !Bool
+  | IssueList !(Maybe Text) !TagFilter !ArchiveSelection !(Maybe Int) !IssueSort
+  | IssueReady !TagFilter !(Maybe Int) !IssueSort
   | IssueShow !Text
-  | IssueEdit !Text !(Maybe Text) !(Maybe Text) !(Maybe FilePath) !(Maybe Text)
+  | IssueEdit !Text !(Maybe Text) !(Maybe Text) !(Maybe FilePath) !(Maybe Text) !Bool
   | IssueComment !Text !(Maybe Text) !(Maybe FilePath)
   | IssueClaim !(Maybe Text) !Int
-  | IssueRelease !Text
-  | IssueTag !Bool !Text ![Text]
-  | IssueLink !Bool !Text !RelationKind !Text
+  | IssueRelease !Text !Bool
+  | IssueTag !Bool !Text ![Text] !Bool
+  | IssueLink !Bool !Text !Text !Text !Bool
   | IssueResolve !Text !Bool !(Maybe Text)
-  | IssueReopen !Text
+  | IssueReopen !Text !Bool
   | IssueArchive !Bool ![Text] !(Maybe Text) !(Maybe Text) !Bool
-  | IssueRemove !Text !Text
+  | IssueRemove !Text !Text !Bool
   | IssueLint !Text
+  | IssueHealth !TagFilter !(Maybe HealthSeverity) !ArchiveSelection !Bool
+  | IssueWhy !Text
   | IssueGrep ![Text] !TagFilter !(Maybe Text) !ArchiveSelection !Int
   deriving stock (Eq, Show, Generic)
 
 data TagCommand
   = TagList !Bool
-  | TagRename !Text !Text !Bool
-  | TagRemove !Text !Bool
+  | TagRename !Text !Text !Bool !Bool
+  | TagRemove !Text !Bool !Bool
   deriving stock (Eq, Show, Generic)
 
 data ArchiveSelection = ExcludeArchived | IncludeArchived | OnlyArchived
@@ -121,7 +135,7 @@ data DocCommand
   | DocMove !Text !FilePath
   | DocRemove !Text
   | DocTag !Bool !Text ![Text]
-  | DocLink !Bool !Text !RelationKind !Text
+  | DocLink !Bool !Text !Text !Text
   deriving stock (Eq, Show, Generic)
 
 data SecretCommand
@@ -167,6 +181,15 @@ instance Show RelationKind where
   show DuplicateOf = "duplicate-of"
   show RelatedTo = "related-to"
   show References = "references"
+
+data HealthOnMutation = HealthWarn | HealthOff | HealthRefuse
+  deriving stock (Eq, Show, Generic)
+
+data HealthSeverity = SeverityWarning | SeverityError
+  deriving stock (Eq, Ord, Show, Generic)
+
+data IssueSort = SortUpdated | SortImpact
+  deriving stock (Eq, Show, Generic)
 
 data Role = RoleMember | RoleAdmin
   deriving stock (Eq, Generic)

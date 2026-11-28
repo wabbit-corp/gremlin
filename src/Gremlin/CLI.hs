@@ -30,6 +30,7 @@ gremlinCommand = mustCommand "gremlin" "Encrypted repository-local issue trackin
             ])
     , leaf "cache" "Manage the disposable query cache."
         (Cache <$> subcommands [leaf "rebuild" "Rebuild the SQL projection from canonical events." (pure CacheRebuild)])
+    , configCommand
     , syncCommand
     , leafAliases "grep" "Search issues, documents, secret metadata, and references."
         (Grep <$> arguments "query" (Just "Optional search words or quoted phrases.") Normal
@@ -83,6 +84,16 @@ globalOptions = GlobalOptions
   <*> (orFalse (globalFlag (Just "historical") "Permit explicit read-only historical inspection."
         Nothing [] Normal Nothing))
 
+configCommand :: Command IO GremlinCommand
+configCommand = leaf "config" "Inspect and update repository-local Gremlin settings." (Config <$> subcommands
+  [ leaf "list" "List all known repository settings and their effective values." (pure ConfigList)
+  , leaf "get" "Show one repository setting." (ConfigGet <$> positionalText "key" "Setting key.")
+  , leaf "set" "Set a repository setting."
+      (ConfigSet <$> positionalText "key" "Setting key." <*> positionalText "value" "Setting value.")
+  , leaf "unset" "Revert a repository setting to its built-in default."
+      (ConfigUnset <$> positionalText "key" "Setting key.")
+  ])
+
 syncCommand :: Command IO GremlinCommand
 syncCommand = leaf "sync" "Synchronize Gremlin refs with a Git remote."
   ((Sync <$> subcommands
@@ -92,7 +103,7 @@ syncCommand = leaf "sync" "Synchronize Gremlin refs with a Git remote."
 
 issueCommand :: Command IO GremlinCommand
 issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> subcommands
-  [ leafAliases "add" "Create one issue with --title, --body/--body-file, and repeatable --tag."
+  [ leafAliases "add" "Create one issue with --title, --body/--body-file, optional --status, and repeatable --tag."
       (IssueAdd <$> atMostOneOf
         [ optionalText "title" "Issue title; mutually exclusive with a positional title."
         , optionalPositionalTitle
@@ -100,22 +111,28 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
         <*> optionalText "body" "Markdown issue body."
         <*> optionalPath "body-file" "Read the Markdown body from a file."
         <*> repeatedText "tag" "Attach a tag."
+        <*> optionalEditableStatus "Initial workflow state; defaults to backlog."
         <*> switch "allow-compound" "Override a compound-issue analyzer result."
         <*> optionalText "reason" "Reason for a compound override.")
       [commandAlias "create" False Nothing]
-  , leaf "batch" "Create an explicitly structured JSON issue graph." (IssueBatch <$> positionalPath "path" "Batch JSON file.")
+  , leaf "batch" "Create an explicitly structured JSON issue graph."
+      (IssueBatch <$> positionalPath "path" "Batch JSON file." <*> healthForceSwitch)
   , leaf "list" "List issues, optionally filtered by status or Boolean tag expression."
       (IssueList <$> optionalStatus "Filter by workflow state." <*> tagFilter
         <*> archiveSelection
-        <*> optionalPositiveInt "limit" "Maximum result count; omit for every matching issue.")
+        <*> optionalPositiveInt "limit" "Maximum result count; omit for every matching issue."
+        <*> issueSortOption)
   , leaf "ready" "List ready, unblocked, unclaimed work."
-      (IssueReady <$> tagFilter <*> optionalPositiveInt "limit" "Maximum result count; omit for every available issue.")
+      (IssueReady <$> tagFilter
+        <*> optionalPositiveInt "limit" "Maximum result count; omit for every available issue."
+        <*> issueSortOption)
   , leafAliases "show" "Show an issue with tags, comments, relations, source anchors, and active claims." (IssueShow <$> issueId)
       [commandAlias "get" False Nothing, commandAlias "view" False Nothing]
   , leafAliases "edit" "Edit issue fields; matching agent activity renews its claim."
       (IssueEdit <$> issueId <*> optionalText "title" "New title."
         <*> optionalText "body" "New body." <*> optionalPath "body-file" "Read body from a file."
-        <*> optionalEditableStatus "New workflow state; use `issue resolve` to mark work done.")
+        <*> optionalEditableStatus "New workflow state; use `issue resolve` to mark work done."
+        <*> healthForceSwitch)
       [commandAlias "update" False Nothing]
   , leaf "comment" "Add a comment with ISSUE --message TEXT or ISSUE --file PATH; matching agent activity renews its claim."
       (IssueComment <$> issueId <*> orNone (option nonEmptyStringArgument
@@ -126,15 +143,15 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
       (IssueClaim <$> optionalPositional "issue" "Issue ID or unambiguous prefix."
         <*> withDefault (option intArgument (Just "for") "Lease duration in seconds."
           Nothing [longAlias "ttl"] Nothing Normal Nothing) 7200)
-  , leaf "release" "Release this agent's issue claim." (IssueRelease <$> issueId)
-  , leaf "tag" "Add tags to an issue." (IssueTag True <$> issueId <*> nonEmptyArguments "tag" "Tag to add." )
-  , leaf "untag" "Remove tags from an issue." (IssueTag False <$> issueId <*> nonEmptyArguments "tag" "Tag to remove.")
-  , leaf "link" "Add an issue relation." (IssueLink True <$> issueId <*> relation <*> issueTarget)
-  , leaf "unlink" "Remove an issue relation." (IssueLink False <$> issueId <*> relation <*> issueTarget)
+  , leaf "release" "Release this agent's issue claim." (IssueRelease <$> issueId <*> healthForceSwitch)
+  , leaf "tag" "Add tags to an issue." (IssueTag True <$> issueId <*> nonEmptyArguments "tag" "Tag to add." <*> healthForceSwitch)
+  , leaf "untag" "Remove tags from an issue." (IssueTag False <$> issueId <*> nonEmptyArguments "tag" "Tag to remove." <*> healthForceSwitch)
+  , leaf "link" "Add an issue relation." (IssueLink True <$> issueId <*> relation <*> issueTarget <*> healthForceSwitch)
+  , leaf "unlink" "Remove an issue relation." (IssueLink False <$> issueId <*> relation <*> issueTarget <*> pure False)
   , leaf "resolve" "Resolve after source-anchor checks; preview them with `gremlin issue lint`."
       (IssueResolve <$> issueId <*> switch "force" "Override failed source predicates."
         <*> optionalText "reason" "Required reason for a forced resolution.")
-  , leaf "reopen" "Reopen a resolved issue." (IssueReopen <$> issueId)
+  , leaf "reopen" "Reopen a resolved issue." (IssueReopen <$> issueId <*> healthForceSwitch)
   , leaf "archive" "Archive closed issues by ID or with --status/--before selectors."
       (IssueArchive True
         <$> arguments "issue" (Just "Issue IDs or unambiguous prefixes.") Normal
@@ -145,8 +162,12 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
       (IssueArchive False <$> nonEmptyArguments "issue" "Issue ID or unambiguous prefix."
         <*> pure Nothing <*> pure Nothing <*> pure False)
   , leaf "remove" "Replace a closed issue with a signed logical tombstone."
-      (IssueRemove <$> issueId <*> namedText "reason" "Audit reason for removing the issue.")
+      (IssueRemove <$> issueId <*> namedText "reason" "Audit reason for removing the issue." <*> healthForceSwitch)
   , leaf "lint" "Preview issue structure, portable paths, and source-anchor resolution checks." (IssueLint <$> issueId)
+  , leaf "health" "Audit dependency dead ends, workflow status consistency, and user-waiting impact."
+      (IssueHealth <$> tagFilter <*> optionalHealthSeverity <*> archiveSelection
+        <*> switch "check" "Exit 1 when any finding at or above --severity (default error) exists.")
+  , leaf "why" "Explain why an issue is or is not eligible for `issue ready`." (IssueWhy <$> issueId)
   , leafAliases "grep" "Search issues."
       (IssueGrep <$> arguments "query" (Just "Optional search words or quoted phrases.") Normal
         <*> tagFilter
@@ -158,10 +179,8 @@ issueCommand = leaf "issue" "Manage issues and agent work claims." (Issue <$> su
  where
   issueId = positionalText "issue" "Issue ID or unambiguous prefix."
   issueTarget = positionalText "target" "Target issue ID."
-  relation = positionalChoice "relation"
-    "Relation kind: blocks, blocked-by, depends-on, duplicate-of, related-to, or references."
-    [("blocks", Blocks), ("blocked-by", DependsOn), ("depends-on", DependsOn), ("duplicate-of", DuplicateOf),
-     ("related-to", RelatedTo), ("references", References)]
+  relation = positionalText "relation"
+    "Relation kind (defaults: blocks, blocked-by, depends-on, duplicate-of, related-to, references; configurable via `gremlin config`)."
   -- Retains the optional positional form while preferring --title in scripts.
   optionalPositionalTitle = orNone (argument nonEmptyStringArgument (Just "title") (Just "Optional title.") Normal)
 
@@ -170,11 +189,26 @@ tagCommand = leaf "tag" "Inspect and consolidate issue and document tags." (Tag 
   [ leaf "list" "List tag usage counts." (TagList <$> switch "include-archived" "Include archived issues in counts.")
   , leaf "rename" "Rename a tag across current issues and documents."
       (TagRename <$> positionalText "old" "Existing tag." <*> positionalText "new" "Replacement tag."
-        <*> switch "include-archived" "Also rename the tag on archived issues.")
+        <*> switch "include-archived" "Also rename the tag on archived issues."
+        <*> healthForceSwitch)
   , leaf "remove" "Remove a tag across current issues and documents."
       (TagRemove <$> positionalText "tag" "Tag to remove."
-        <*> switch "include-archived" "Also remove the tag from archived issues.")
+        <*> switch "include-archived" "Also remove the tag from archived issues."
+        <*> healthForceSwitch)
   ])
+
+healthForceSwitch :: Opts IO Bool
+healthForceSwitch = switch "force"
+  "Proceed even when health.on_mutation=refuse rejects a new dependency-health error."
+
+issueSortOption :: Opts IO IssueSort
+issueSortOption = defaultChoice "sort" "Result ordering: updated or impact." "updated"
+  [("updated", SortUpdated), ("impact", SortImpact)]
+
+optionalHealthSeverity :: Opts IO (Maybe HealthSeverity)
+optionalHealthSeverity = orNone (namedChoice "severity"
+  "Minimum finding severity: error or warning."
+  [("error", SeverityError), ("warning", SeverityWarning)])
 
 optionalStatus :: Text -> Opts IO (Maybe Text)
 optionalStatus description = orNone (namedChoice "status"
@@ -221,10 +255,8 @@ docCommand = leafAliases "doc" "Manage the virtual document tree." (Doc <$> subc
  where
   documentId = positionalText "document" "Document ID, repository path, or gremlin:/path (also /path for a virtual document)."
   target = positionalText "target" "Relation target."
-  relation = positionalChoice "relation"
-    "Relation kind: blocks, blocked-by, depends-on, duplicate-of, related-to, or references."
-    [("blocks", Blocks), ("blocked-by", DependsOn), ("depends-on", DependsOn), ("duplicate-of", DuplicateOf),
-     ("related-to", RelatedTo), ("references", References)]
+  relation = positionalText "relation"
+    "Relation kind (defaults: blocks, blocked-by, depends-on, duplicate-of, related-to, references; configurable via `gremlin config`)."
 
 secretCommand :: Command IO GremlinCommand
 secretCommand = leaf "secret" "Manage encrypted secret values." (Secret <$> subcommands
@@ -382,8 +414,8 @@ globalDefaultInt :: Text -> Text -> Int -> Opts IO Int
 globalDefaultInt name description fallback = withDefault (globalOption intArgument
   (Just name) description Nothing [] Nothing Normal Nothing) fallback
 
-messageFormat :: Opts IO MessageFormat
-messageFormat = global $ maybe Human id <$> atMostOneOf
+messageFormat :: Opts IO (Maybe MessageFormat)
+messageFormat = global $ atMostOneOf
   [ orNone (option (choiceArgument "message-format"
       [("human", Human), ("short", Short), ("json", Json), ("json-lines", JsonLines)])
       (Just "message-format") "Diagnostic and result format." Nothing [] Nothing Normal Nothing)

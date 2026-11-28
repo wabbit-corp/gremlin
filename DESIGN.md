@@ -744,8 +744,16 @@ identifiers; paths are never primary keys. At minimum the projection contains:
 Built-in workflow states are `backlog`, `ready`, `in_progress`, `blocked`,
 `done`, and `cancelled`. The schema permits repository-defined states later.
 Free-form tags such as `task`, `bug`, `documentation`, `review`, or `decision`
-classify issues without creating parallel work-item hierarchies. Tags do not
-silently change workflow semantics in version 1.
+classify issues without creating parallel work-item hierarchies. Only the
+configurable `health.decision_tag` (default `decision`, opt-out via
+`gremlin config set health.decision_tag none`) participates in dependency-health
+waiting-on-user checks alongside `health.user_wait_status` (default `blocked`).
+
+Repository-level settings are stored as signed `config.set` data events carrying
+both an envelope `schema` and a per-key `key_version` (projected into the
+disposable `settings` table). Unknown `(key, key_version)` pairs fail closed on
+replay; in role mode, configuration changes require an administrator.
+Repositories using built-in defaults emit no `config.set` events.
 
 Archival is reversible and orthogonal to workflow status. Only `done` or
 `cancelled` issues may be archived, and normal list/search views omit them.
@@ -781,11 +789,18 @@ scoped to the signing identity: two trusted identities may use the same local
 agent name without becoming the same claimant. Release and automatic renewal
 must match both fields. An agent ID is not accepted as authorization by itself.
 
-`issue ready` returns `ready` issues whose blocking dependencies are complete and
-which have no uncontested live claim by another claimant. `issue claim` without
-an explicit issue atomically chooses from the same ready query in the shared
-local repository. Filters and ordering are explicit and deterministic so racing
-local agents receive different work when enough ready issues exist.
+`issue ready` returns `ready` issues whose blocking dependencies are `done` (and
+not removed; `cancelled` prerequisites do not satisfy readiness) and which have
+no uncontested live claim by another claimant. `issue claim` without an explicit
+issue atomically chooses from the same ready query in the shared local
+repository. Filters and ordering (`--sort updated|impact`) are explicit and
+deterministic so racing local agents receive different work when enough ready
+issues exist. `issue health` audits active (`ready`, `blocked`, `in_progress`)
+dependency chains for dead ends, status/claim mismatches, and waiting-on-user
+impact; `issue why ISSUE` explains why a specific issue is or is not eligible
+for `issue ready`. Mutations evaluate newly introduced health findings before
+committing according to `health.on_mutation` (`warn`, `off`, or `refuse` with
+`--force`).
 
 The optional `--limit N` is applied after excluding blocked and actively claimed
 issues; it never loses result slots to unavailable work. Omitting the limit
@@ -996,6 +1011,10 @@ gremlin init [--public] [--roles]
 gremlin status
 gremlin doctor [--pre-commit | --repair]
 gremlin cache rebuild
+gremlin config list
+gremlin config get <key>
+gremlin config set <key> <value>
+gremlin config unset <key>
 gremlin sync [--remote REMOTE]
 gremlin sync pull|push [--remote REMOTE]
 gremlin grep [QUERY...] [--type TYPE] [--tag TAG]... [--tags EXPR]
@@ -1006,30 +1025,35 @@ gremlin serve --stop
 gremlin tui [QUERY...] [--status STATUS] [--tag TAG]... [--tags EXPR]
              [--include-archived | --archived-only]
 
-gremlin issue add [TITLE]
-gremlin issue batch PATH
+gremlin issue add [TITLE] [--status STATUS]
+gremlin issue batch PATH [--force]
 gremlin issue list [--status STATUS] [--tag TAG]... [--tags EXPR]
                    [--include-archived | --archived-only] [--limit N]
+                   [--sort updated|impact]
 gremlin issue ready [--tag TAG]... [--tags EXPR] [--limit N]
-gremlin issue show|edit <issue>
+                    [--sort updated|impact]
+gremlin issue show|edit <issue> [--force]
 gremlin issue comment <issue> (--message TEXT | --file PATH)
 gremlin issue claim [<issue>] [--for DURATION]
-gremlin issue release <issue>
-gremlin issue tag|untag <issue> <tag>...
-gremlin issue link|unlink <issue> <relation> <target>
+gremlin issue release <issue> [--force]
+gremlin issue tag|untag <issue> <tag>... [--force]
+gremlin issue link|unlink <issue> <relation> <target> [--force]
 gremlin issue resolve <issue> [--force --reason TEXT]
-gremlin issue reopen <issue>
+gremlin issue reopen <issue> [--force]
 gremlin issue archive [ISSUE...] [--status done|cancelled] [--before AGE|DATE]
                       [--dry-run]
 gremlin issue unarchive <issue>...
-gremlin issue remove <issue> --reason TEXT
+gremlin issue remove <issue> --reason TEXT [--force]
 gremlin issue lint <issue>
+gremlin issue health [--tag TAG]... [--tags EXPR] [--severity error|warning]
+                     [--include-archived] [--check]
+gremlin issue why <issue>
 gremlin issue grep [QUERY...] [--tag TAG]... [--tags EXPR] [--status STATUS]
                     [--include-archived | --archived-only] [--limit N]
 
 gremlin tag list [--include-archived]
-gremlin tag rename <old> <new> [--include-archived]
-gremlin tag remove <tag> [--include-archived]
+gremlin tag rename <old> <new> [--include-archived] [--force]
+gremlin tag remove <tag> [--include-archived] [--force]
 
 gremlin doc add|show|edit|move|remove
 gremlin doc list [--tag TAG]... [--tags EXPR] [--limit N]

@@ -63,12 +63,12 @@ Initialize Gremlin inside any Git repository and start tracking work:
 gremlin init
 
 # 2. Add, triage, and inspect issues
-gremlin issue add --title "Fix parser recovery" --body "One focused problem." --tag bug
-gremlin issue edit <issue> --status ready
+gremlin issue add --title "Fix parser recovery" --body "One focused problem." --status ready --tag bug
 gremlin issue list --status open
+gremlin issue health
 
 # 3. Query ready work and claim it as an agent
-gremlin --json issue ready --limit 5
+gremlin --json issue ready --limit 5 --sort impact
 gremlin --agent-id codex-1 issue claim
 
 # 4. Search with Boolean tag expressions or across all records
@@ -83,13 +83,16 @@ gremlin serve
 
 ## Installation
 
-### Prerequisites
+Prebuilt standalone binaries (with `sqlcipher`, `libsodium`, OpenSSL `libcrypto`, and `libgmp` statically linked) are published on the [GitHub Releases](https://github.com/wabbit-corp/gremlin/releases) page for Linux (`x86_64`) and macOS (`arm64`).
+
+### Build from Source
+
+Prerequisites:
 
 - **GHC** 9.14.1+ and **Cabal** 3.16+
 - **SQLCipher** 4.5+ (`pkg-config` discoverable)
 - **libsodium** 1.0.18+ (`pkg-config` discoverable)
 - **OpenSSH** (`ssh-keygen`)
-- **`wabbit-cli`** (referenced as a local package in [cabal.project](cabal.project))
 
 On macOS with Homebrew:
 
@@ -97,14 +100,20 @@ On macOS with Homebrew:
 brew install sqlcipher libsodium
 ```
 
-### Build & Install
+On Debian/Ubuntu:
+
+```sh
+sudo apt-get install -y libsqlcipher-dev libsodium-dev libssl-dev libgmp-dev pkg-config openssh-client
+```
+
+Build and install into `$HOME/.local/bin`:
 
 ```sh
 cabal build all
 cabal install exe:gremlin --installdir "$HOME/.local/bin" --overwrite-policy=always
 ```
 
-Ensure `$HOME/.local/bin` is on your `PATH`.
+To produce a standalone binary with static C dependencies locally, run `./scripts/build-static.sh [OUTPUT_PATH]`. Ensure `$HOME/.local/bin` is on your `PATH`.
 
 ### Shell Completions
 
@@ -123,7 +132,10 @@ gremlin completions zsh
 - **Workflow states:** `backlog`, `ready`, `in_progress`, `blocked`, `done`, and `cancelled`. On `issue list` and `issue grep`, `--status open` is a convenience filter matching every nonterminal workflow state (it is not a stored state).
 - **Aliases:** `issue create`, `get`/`view`, and `update` are aliases for `add`, `show`, and `edit`. Comments accept `--body` as well as `--message`; claims accept `--ttl` as well as `--for`.
 - **Comments & provenance:** Add discussion with `gremlin issue comment ISSUE --message TEXT` (or `--file PATH`). Issue creation automatically records the current Git branch, exact `HEAD` commit, and worktree dirty state.
-- **Dependencies & relations:** Link issues with `gremlin issue link ISSUE blocked-by TARGET` or `depends-on` (both store the same dependency relation), `blocks`, `duplicate-of`, `related-to`, or `references`.
+- **Dependencies & relations:** Link issues with `gremlin issue link ISSUE blocked-by TARGET` or `depends-on` (plus underscore variants and configured aliases; all store the same dependency relation), `blocks`, `duplicate-of`, `related-to`, or `references`. A prerequisite satisfies `issue ready` only when it is `done` (and not removed); `issue unlink` also allows removing links whose target is a removed tombstone.
+- **Dependency health & diagnostics:** Run `gremlin issue health` (or `--check` in CI/scripts, exiting `1` on findings at or above `--severity`, default `error`) to detect unclaimed `backlog` dead ends, `cancelled` or removed prerequisites, misfiled decisions, status/claim mismatches, and waiting-on-user impact. Run `gremlin issue why ISSUE` to see why an issue is or is not eligible for `issue ready`. Mutations automatically check for newly introduced health findings (warnings on stderr in human mode, `"warnings"` in JSON mode, or refused without `--force` when `health.on_mutation=refuse`).
+- **Impact sorting & bulk JSON:** `issue list` and `issue ready` accept `--sort updated|impact` to order by transitive active dependents (`unblocks_count`). Their `--json` output (and `export --format json`) includes `tags`, `relations`, `claims`, and `unblocks_count` in one call.
+- **Repository configuration (`gremlin config`):** Store signed, versioned repository settings with `gremlin config list|get|set|unset` (`output.message_format`, `health.decision_tag`—default `decision`, opt out with `none`, `health.user_wait_status`, `health.on_mutation`, `health.lease_ref_warning_threshold`, and `relations.*_aliases`).
 - **Source anchors & lint:** Reference repository-relative paths and obsolete passages in an issue body; `gremlin issue lint ISSUE` previews anchor checks before `gremlin issue resolve ISSUE`.
 
 **Deliberate bulk creation (`issue batch`):** `issue add` always creates one focused issue. To create an explicit issue graph in a single signed, encrypted event, pass a versioned JSON file to `gremlin issue batch issues.json`:
@@ -234,7 +246,13 @@ Gremlin relies on Git and SQLite's normal durability settings rather than enforc
 
 ## Agent Integration
 
-This repository ships a ready-to-use agent skill at [skills/gremlin/SKILL.md](skills/gremlin/SKILL.md) covering safe repository discovery, agent claim lifecycles, source-anchor linting, secret handling, and governance guardrails.
+This repository ships a ready-to-use agent skill at [skills/gremlin/SKILL.md](skills/gremlin/SKILL.md) covering safe repository discovery, agent claim lifecycles, user-decision inbox workflow, dependency health, source-anchor linting, secret handling, and governance guardrails. Install it for Codex, Claude Code, and Antigravity with:
+
+```sh
+./scripts/install-skills.sh --all
+```
+
+Use `--codex`, `--claude`, or `--antigravity` to target individual runtimes, `--dry-run` to preview diffs, and `--check` to detect drift.
 
 ## Development & Testing
 
@@ -268,5 +286,5 @@ General browser editing, signed trust-fork merges, and signed snapshot compactio
 
 ## License
 
-Licensed under **AGPL-3.0-or-later** — see [app-gremlin.cabal](app-gremlin.cabal).  
+Licensed under **AGPL-3.0-or-later** — see [LICENSE](LICENSE). The vendored `wabbit-cli` package in [vendor/wabbit-cli](vendor/wabbit-cli) is licensed under MIT ([vendor/wabbit-cli/LICENSE](vendor/wabbit-cli/LICENSE)).  
 Copyright © Wabbit Consulting Corporation.
