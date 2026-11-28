@@ -9,15 +9,18 @@ module Gremlin.Watch
   ) where
 
 import Control.Concurrent (MVar, modifyMVar, modifyMVar_, newMVar)
-import Control.Exception (onException)
+import Control.Exception (catch, finally, onException, throwIO)
 import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List (stripPrefix)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import GHC.IO.Exception (IOErrorType (InvalidArgument))
 import Gremlin.Repository (Repository (..))
 import System.Directory (canonicalizePath)
-import System.FilePath (makeRelative, splitDirectories, takeExtension, takeFileName)
+import System.FilePath ((</>), makeRelative, splitDirectories, takeExtension, takeFileName)
 import qualified System.FSNotify as FS
+import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 
 -- All state is process-local; no repository or database format changes.
 data RepositoryWatch = RepositoryWatch !(IORef Integer) !(MVar (Maybe [Text]))
@@ -51,16 +54,20 @@ startRepositoryWatch manager repo watch = do
   root <- canonicalizePath (repositoryRoot repo)
   common <- canonicalizePath (repositoryCommonGitDir repo)
   gitDir <- canonicalizePath (repositoryGitDir repo)
+  let gitIndexParts = relativeSubpathParts common (gitDir </> "index")
   stopFiles <- FS.watchTree manager root (relevantFile root) fileChanged
-  stopGit <- FS.watchTree manager common (relevantGit common) (gitChanged common)
-    `onException` stopFiles
-  -- A linked worktree has its own index outside both its checkout and the
-  -- common Git directory's root-level index.
-  stopIndex <- (if gitDir == common then pure (pure ()) else
-    FS.watchDir manager gitDir (\event -> takeFileName (FS.eventPath event) == "index")
-      (\_ -> invalidateRepositoryWatch watch True))
-    `onException` (stopFiles >> stopGit)
-  pure (stopFiles >> stopGit >> stopIndex)
+  stopGit <- FS.watchTree manager common (relevantGit common gitIndexParts) (gitChanged common gitIndexParts)
+    `onException` safeStop stopFiles
+  -- A linked worktree's gitDir is usually inside common (e.g. common/worktrees/<name>),
+  -- already covered by stopGit above. Only add a separate watcher if gitDir lives
+  -- outside common, avoiding duplicate inotify watch descriptors on Linux.
+  stopIndex <- (case gitIndexParts of
+    Just _ -> pure (pure ())
+    Nothing ->
+      FS.watchDir manager gitDir (\event -> takeFileName (FS.eventPath event) == "index")
+        (\_ -> invalidateRepositoryWatch watch True))
+    `onException` (safeStop stopFiles `finally` safeStop stopGit)
+  pure (safeStop stopFiles `finally` safeStop stopGit `finally` safeStop stopIndex)
  where
   relevantFile root event =
     let parts = splitDirectories (makeRelative root (FS.eventPath event))
@@ -74,11 +81,24 @@ startRepositoryWatch manager repo watch = do
   -- it is still reused between changes rather than scanned on idle ticks.
   fileChanged _ = invalidateRepositoryWatch watch True
   gitParts common event = splitDirectories (makeRelative common (FS.eventPath event))
-  relevantGit common event = case gitParts common event of
-    "refs" : "gremlin" : _ -> True
-    ["packed-refs"] -> True
-    ["index"] -> True
-    ["info", "exclude"] -> True
-    _ -> False
-  gitChanged common event = invalidateRepositoryWatch watch
-    (gitParts common event `elem` [["index"], ["info", "exclude"]])
+  relevantGit common gitIndexParts event =
+    let parts = gitParts common event
+    in Just parts == gitIndexParts || case parts of
+      "refs" : "gremlin" : _ -> True
+      ["packed-refs"] -> True
+      ["index"] -> True
+      ["info", "exclude"] -> True
+      _ -> False
+  gitChanged common gitIndexParts event =
+    let parts = gitParts common event
+    in invalidateRepositoryWatch watch
+      (Just parts == gitIndexParts || parts `elem` [["index"], ["info", "exclude"]])
+  relativeSubpathParts base target =
+    stripPrefix (splitDirectories base) (splitDirectories target)
+  -- On Linux (inotify), the kernel auto-removes watches for deleted directories
+  -- and shares watch descriptors across overlapping trees; removing an already
+  -- invalidated watch throws InvalidArgument or DoesNotExist.
+  safeStop action = action `catch` \err ->
+    if isDoesNotExistError err || ioeGetErrorType err == InvalidArgument
+      then pure ()
+      else throwIO err

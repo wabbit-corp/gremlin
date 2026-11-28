@@ -35,7 +35,8 @@ jobs:
             libssl-dev \
             libgmp-dev \
             pkg-config \
-            openssh-client
+            openssh-client \
+            zsh
 
       - name: Install native dependencies (macOS)
         if: runner.os == 'macOS'
