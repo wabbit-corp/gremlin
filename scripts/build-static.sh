@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Build a release `gremlin` binary with non-system C dependencies
-# (sqlcipher, libsodium, OpenSSL libcrypto, and libgmp) linked statically.
+# (sqlcipher, libsodium, OpenSSL libcrypto, and libgmp; plus zlib on Windows)
+# linked statically.
 #
 # Usage:
 #   scripts/build-static.sh [OUTPUT_PATH]
@@ -11,14 +12,18 @@ set -euo pipefail
 #   CABAL_BUILDDIR  Build directory (default: dist-newstyle-static)
 #   GREMLIN_STRIP   Set to 0 to skip stripping the resulting binary
 
-OUTPUT_PATH="${1:-./gremlin}"
+OS="$(uname -s)"
+DEFAULT_OUT="./gremlin"
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*) DEFAULT_OUT="./gremlin.exe" ;;
+esac
+
+OUTPUT_PATH="${1:-$DEFAULT_OUT}"
 BUILDDIR="${CABAL_BUILDDIR:-dist-newstyle-static}"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gremlin-static.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/pkgconfig"
-
-OS="$(uname -s)"
 
 find_linux_static() {
   local libname="$1"
@@ -41,6 +46,10 @@ SQLCIPHER_VERSION="$(pkg-config --modversion sqlcipher)"
 SQLCIPHER_CFLAGS="$(pkg-config --cflags sqlcipher)"
 LIBSODIUM_VERSION="$(pkg-config --modversion libsodium)"
 LIBSODIUM_CFLAGS="$(pkg-config --cflags libsodium)"
+
+CABAL_LIB_DIR="$STAGE_DIR/lib"
+PC_STAGE_DIR="$STAGE_DIR/pkgconfig"
+PC_PATH_SEP=":"
 
 case "$OS" in
   Darwin)
@@ -84,6 +93,27 @@ case "$OS" in
     EXTRA_GHC_OPTS="-O2 -optl-L$STAGE_DIR/lib"
     ;;
 
+  MINGW*|MSYS*|CYGWIN*)
+    MSYS_PREFIX="${MINGW_PREFIX:-/ucrt64}"
+    for libname in libsqlcipher.a libsodium.a libcrypto.a libz.a libgmp.a; do
+      archive="$MSYS_PREFIX/lib/$libname"
+      if [ ! -f "$archive" ]; then
+        echo "error: missing static archive: $archive" >&2
+        exit 1
+      fi
+      cp "$archive" "$STAGE_DIR/lib/"
+    done
+
+    WIN_STAGE_DIR="$(cygpath -m "$STAGE_DIR")"
+    CABAL_LIB_DIR="$WIN_STAGE_DIR/lib"
+    PC_STAGE_DIR="$WIN_STAGE_DIR/pkgconfig"
+    PC_PATH_SEP=";"
+
+    SQLCIPHER_LIBS="-L$WIN_STAGE_DIR/lib -lsqlcipher -lcrypto -lz -lws2_32 -lcrypt32 -lbcrypt -ladvapi32 -luser32"
+    LIBSODIUM_LIBS="-L$WIN_STAGE_DIR/lib -lsodium"
+    EXTRA_GHC_OPTS="-O2 -optl-L$WIN_STAGE_DIR/lib -optl-static-libgcc"
+    ;;
+
   *)
     echo "error: unsupported OS for static release build: $OS" >&2
     exit 1
@@ -106,15 +136,19 @@ Cflags: $LIBSODIUM_CFLAGS
 Libs: $LIBSODIUM_LIBS
 EOF
 
-export PKG_CONFIG_PATH="$STAGE_DIR/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export PKG_CONFIG_PATH="$PC_STAGE_DIR${PKG_CONFIG_PATH:+$PC_PATH_SEP$PKG_CONFIG_PATH}"
 
-echo "Building gremlin with static archives from $STAGE_DIR/lib..."
+echo "Building gremlin with static archives from $CABAL_LIB_DIR..."
 cabal build exe:gremlin \
   --builddir="$BUILDDIR" \
-  --extra-lib-dirs="$STAGE_DIR/lib" \
+  --extra-lib-dirs="$CABAL_LIB_DIR" \
   --ghc-options="$EXTRA_GHC_OPTS"
 
 BUILT_BIN="$(cabal list-bin exe:gremlin --builddir="$BUILDDIR")"
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*) BUILT_BIN="$(cygpath -u "$BUILT_BIN")" ;;
+esac
+
 mkdir -p "$(dirname "$OUTPUT_PATH")"
 cp "$BUILT_BIN" "$OUTPUT_PATH"
 chmod +x "$OUTPUT_PATH"
@@ -150,8 +184,27 @@ case "$OS" in
       exit 1
     fi
     ;;
+
+  MINGW*|MSYS*|CYGWIN*)
+    OBJDUMP_OUT="$(objdump -p "$OUTPUT_PATH" | grep -i 'DLL Name:' || true)"
+    echo "$OBJDUMP_OUT"
+    BAD_DEPS="$(printf '%s\n' "$OBJDUMP_OUT" | grep -iE '(sqlcipher|sodium|crypto|ssl|gmp|zlib|winpthread|libgcc)' || true)"
+    if [ -n "$BAD_DEPS" ]; then
+      echo "error: binary still dynamically links bundled DLLs:" >&2
+      echo "$BAD_DEPS" >&2
+      exit 1
+    fi
+    ;;
 esac
 
-echo "Smoke-testing $OUTPUT_PATH --version..."
-"$OUTPUT_PATH" version
+echo "Smoke-testing $OUTPUT_PATH version..."
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Run without MSYS2 on PATH to prove Windows can execute the binary standalone.
+    PATH="/c/Windows/System32:/c/Windows" "$OUTPUT_PATH" version
+    ;;
+  *)
+    "$OUTPUT_PATH" version
+    ;;
+esac
 echo "Static release binary ready: $OUTPUT_PATH"

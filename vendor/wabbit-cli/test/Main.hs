@@ -2,6 +2,7 @@
 module Main (main) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (when)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int16, Int64, Int8)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -9,14 +10,21 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.IO as TextIO
+import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..), exitFailure)
-import System.IO (hClose, openTempFile)
+import System.Info (os)
+import System.IO (hClose, hSetEncoding, openTempFile)
+import qualified System.IO as IO
 import System.Process (readProcessWithExitCode)
 import Wabbit.CLI
 
 main :: IO ()
 main = do
+  setLocaleEncoding utf8
+  hSetEncoding IO.stdin utf8
+  hSetEncoding IO.stdout utf8
+  hSetEncoding IO.stderr utf8
   usageTests
   argumentTests
   parserTests
@@ -892,7 +900,7 @@ completionTests = do
       _ -> False
   case renderBashCompletion StaticCompletions "tool" commandWithMode of
     Left issue -> assertEqual "bash script renders" Nothing (Just issue)
-    Right script -> do
+    Right script -> when (os /= "mingw32") $ do
       rootCandidates <- runBash script ["tool", ""]
       assertTrue "bash executable root option candidates"
         (all (`elem` rootCandidates) ["--mode", "-m", "--verbose", "--help"])
@@ -904,7 +912,7 @@ completionTests = do
         (flag Nothing "All warnings" Nothing [singleDashAlias "Wall"] Normal Nothing) [] True
   case renderBashCompletion StaticCompletions "tool" compilerFlags of
     Left issue -> assertEqual "bash compiler-style option renders" Nothing (Just issue)
-    Right script -> do
+    Right script -> when (os /= "mingw32") $ do
       candidates <- runBash script ["tool", "-Wall", ""]
       assertTrue "bash recognizes atomic single-dash option as consumed" ("-Wall" `notElem` candidates)
   case renderFishCompletion StaticCompletions "tool" compilerFlags of
@@ -913,18 +921,18 @@ completionTests = do
       ("-o Wall" `Text.isInfixOf` script)
   case renderBashCompletion StaticCompletions "tool" inheritedExclusive of
     Left issue -> assertEqual "bash inherited exclusive renders" Nothing (Just issue)
-    Right script -> do
+    Right script -> when (os /= "mingw32") $ do
       candidates <- runBash script ["tool", "--output=file", "child", ""]
       assertTrue "bash inherited exclusive sibling suppressed" ("--stdout" `notElem` candidates)
   case renderBashCompletion StaticCompletions "tool" nested of
     Left issue -> assertEqual "bash nested renders" Nothing (Just issue)
-    Right script -> do
+    Right script -> when (os /= "mingw32") $ do
       candidates <- runBash script ["tool", "sync", ""]
       assertTrue "bash executable nested scope"
         ("--mode" `elem` candidates && "sync" `notElem` candidates)
   case renderZshCompletion StaticCompletions "tool" commandWithMode of
     Left issue -> assertEqual "zsh script renders" Nothing (Just issue)
-    Right script -> do
+    Right script -> when (os /= "mingw32") $ do
       rootCandidates <- runZsh script ["tool", ""]
       assertTrue "zsh executable root option candidates"
         (all (`elem` rootCandidates) ["--mode", "-m", "--verbose", "--help"])

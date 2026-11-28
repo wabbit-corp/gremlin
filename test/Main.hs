@@ -33,12 +33,13 @@ import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
 import Gremlin.Web (renderMarkdown)
 import Gremlin.Watch
+import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>), takeDirectory)
-import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, stdout, withFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, stderr, stdin, stdout, withFile)
 import qualified System.FSNotify as FS
 import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
@@ -47,6 +48,10 @@ import qualified Data.List.NonEmpty as NonEmpty
 
 main :: IO ()
 main = do
+  setLocaleEncoding utf8
+  hSetEncoding stdin utf8
+  hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
   results <- traverse runTest
     [ ("authenticated encryption", testAead)
     , ("CLI Boolean tag filters", testCliTagFilters)
@@ -1835,9 +1840,14 @@ withScratch label = bracket create removePathForcibly
 
 withTemporaryHome :: FilePath -> IO a -> IO a
 withTemporaryHome path action = do
-  original <- lookupEnv "HOME"
+  originalHome <- lookupEnv "HOME"
+  originalProfile <- lookupEnv "USERPROFILE"
   createDirectoryIfMissing True path
-  bracket_ (setEnv "HOME" path) (maybe (unsetEnv "HOME") (setEnv "HOME") original) action
+  let install = setEnv "HOME" path >> setEnv "USERPROFILE" path
+      restore = do
+        maybe (unsetEnv "HOME") (setEnv "HOME") originalHome
+        maybe (unsetEnv "USERPROFILE") (setEnv "USERPROFILE") originalProfile
+  bracket_ install restore action
 
 generateIdentity :: FilePath -> IO ()
 generateIdentity path = callProcess "ssh-keygen"

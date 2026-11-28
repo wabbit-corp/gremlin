@@ -21,6 +21,8 @@ jobs:
             target: linux-x86_64
           - os: macos-15
             target: macos-arm64
+          - os: windows-latest
+            target: windows-x86_64
 
     steps:
       - name: Checkout
@@ -44,6 +46,28 @@ jobs:
         run: |
           brew install sqlcipher libsodium gmp pkg-config
 
+      - name: Install native dependencies (Windows MSYS2 UCRT64)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-sqlcipher
+            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-gmp
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Expose MSYS2 UCRT64 libraries and pkg-config (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          echo "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "PKG_CONFIG_PATH=C:\msys64\ucrt64\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Setup Haskell
         id: setup-haskell
         uses: haskell-actions/setup@v2
@@ -65,10 +89,19 @@ jobs:
       - name: Run test suites
         run: cabal test all --test-show-details=direct
 
-      - name: Build static release binary
+      - name: Build static release binary (POSIX)
+        if: runner.os != 'Windows'
         run: ./scripts/build-static.sh dist/gremlin
 
-      - name: Package release archive
+      - name: Build static release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          MINGW_PREFIX: /c/msys64/ucrt64
+        run: ./scripts/build-static.sh dist/gremlin.exe
+
+      - name: Package release archive (POSIX)
+        if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -88,12 +121,33 @@ jobs:
             (cd release && shasum -a 256 "gremlin-${VERSION}-${TARGET}.tar.gz" > "gremlin-${VERSION}-${TARGET}.tar.gz.sha256")
           fi
 
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkgName = "gremlin-$version-$env:TARGET"
+          $pkgDir = "release\$pkgName"
+          New-Item -ItemType Directory -Force -Path "$pkgDir\skills\gremlin" | Out-Null
+          Copy-Item dist\gremlin.exe "$pkgDir\gremlin.exe"
+          Copy-Item LICENSE, README.md "$pkgDir\"
+          Copy-Item skills\gremlin\SKILL.md "$pkgDir\skills\gremlin\"
+
+          $archive = "release\$pkgName.zip"
+          Compress-Archive -Path $pkgDir -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          "$hash  $pkgName.zip" | Out-File -FilePath "$archive.sha256" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "$archive.sha256" -Encoding ascii -Append
+
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: gremlin-${{ matrix.target }}
           path: |
             release/*.tar.gz
+            release/*.zip
             release/*.sha256
 
   publish:
@@ -120,6 +174,7 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/*.tar.gz \
+            artifacts/*.zip \
             artifacts/SHA256SUMS.txt \
             --title "Gremlin ${GITHUB_REF_NAME}" \
             --generate-notes

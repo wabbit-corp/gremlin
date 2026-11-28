@@ -18,7 +18,7 @@ import qualified Data.Text as Text
 import GHC.IO.Exception (IOErrorType (InvalidArgument))
 import Gremlin.Repository (Repository (..))
 import System.Directory (canonicalizePath)
-import System.FilePath ((</>), makeRelative, splitDirectories, takeExtension, takeFileName)
+import System.FilePath ((</>), dropTrailingPathSeparator, makeRelative, splitDirectories, takeExtension, takeFileName)
 import qualified System.FSNotify as FS
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 
@@ -70,7 +70,7 @@ startRepositoryWatch manager repo watch = do
   pure (safeStop stopFiles `finally` safeStop stopGit `finally` safeStop stopIndex)
  where
   relevantFile root event =
-    let parts = splitDirectories (makeRelative root (FS.eventPath event))
+    let parts = pathSegments (makeRelative root (FS.eventPath event))
         extension = Text.toLower (Text.pack (takeExtension (FS.eventPath event)))
     in ".git" `notElem` parts && ".gremlin" `notElem` parts &&
       (FS.eventIsDirectory event == FS.IsDirectory ||
@@ -80,7 +80,7 @@ startRepositoryWatch manager repo watch = do
   -- than Added/Removed. Refresh the inventory on every relevant file event;
   -- it is still reused between changes rather than scanned on idle ticks.
   fileChanged _ = invalidateRepositoryWatch watch True
-  gitParts common event = splitDirectories (makeRelative common (FS.eventPath event))
+  gitParts common event = pathSegments (makeRelative common (FS.eventPath event))
   relevantGit common gitIndexParts event =
     let parts = gitParts common event
     in Just parts == gitIndexParts || case parts of
@@ -94,7 +94,8 @@ startRepositoryWatch manager repo watch = do
     in invalidateRepositoryWatch watch
       (Just parts == gitIndexParts || parts `elem` [["index"], ["info", "exclude"]])
   relativeSubpathParts base target =
-    stripPrefix (splitDirectories base) (splitDirectories target)
+    stripPrefix (pathSegments base) (pathSegments target)
+  pathSegments = filter (not . null) . map dropTrailingPathSeparator . splitDirectories
   -- On Linux (inotify), the kernel auto-removes watches for deleted directories
   -- and shares watch descriptors across overlapping trees; removing an already
   -- invalidated watch throws InvalidArgument or DoesNotExist.

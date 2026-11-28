@@ -79,7 +79,7 @@ discoverRepository requested = do
     Right value -> pure value
     Left (_ :: IOException) ->
       ioError (userError "not a Git repository; run Gremlin inside one, pass --repo PATH, or set GREMLIN_REPO")
-  let root = Text.unpack (Text.strip rootText)
+  root <- canonicalizePath (normalise (Text.unpack (Text.strip rootText)))
   gitDirText <- rawGit root ["rev-parse", "--absolute-git-dir"] Nothing
   commonText <- rawGit root ["rev-parse", "--git-common-dir"] Nothing
   gitDir <- canonicalizePath (resolve root (Text.unpack (Text.strip gitDirText)))
@@ -110,7 +110,7 @@ ensureRuntimeLayout Repository {..} = do
   createDirectoryIfMissing True (repositoryCommonGitDir </> "info")
   exists <- doesFileExist excludePath
   old <- if exists then TextIO.readFile excludePath else pure ""
-  unless (any (`elem` [".gremlin/", "/.gremlin/"]) (Text.lines old)) $
+  unless (any ((`elem` [".gremlin/", "/.gremlin/"]) . Text.stripEnd) (Text.lines old)) $
     TextIO.appendFile excludePath (linePrefix old <> ".gremlin/\n")
  where
   linePrefix "" = ""
@@ -160,7 +160,7 @@ gitTextInput :: Repository -> [String] -> BS.ByteString -> IO Text
 gitTextInput repo args input = rawGit (repositoryRoot repo) args (Just input)
 
 rawGit :: FilePath -> [String] -> Maybe BS.ByteString -> IO Text
-rawGit cwd args input = Text.decodeUtf8 <$> rawGitBytes cwd args input
+rawGit cwd args input = Text.replace "\r\n" "\n" . Text.decodeUtf8 <$> rawGitBytes cwd args input
 
 rawGitBytes :: FilePath -> [String] -> Maybe BS.ByteString -> IO BS.ByteString
 rawGitBytes cwd args input = do

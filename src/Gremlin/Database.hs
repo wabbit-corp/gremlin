@@ -19,7 +19,8 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import Foreign.C.String (CString, peekCString, withCString)
+import qualified Data.Text.Encoding.Error as TextError
+import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, intPtrToPtr, nullPtr)
@@ -96,7 +97,7 @@ withDatabase path key action = bracket open close $ \database -> do
   initializeConnection database
   action database
  where
-  open = withCString path $ \pathPtr -> alloca $ \databasePtr -> do
+  open = BS.useAsCString (Text.encodeUtf8 (Text.pack path)) $ \pathPtr -> alloca $ \databasePtr -> do
     status <- c_open pathPtr databasePtr (2 + 4 + 65536) nullPtr
     pointer <- peek databasePtr
     if status == 0 then pure (Database pointer) else do
@@ -140,7 +141,7 @@ query database sql parameters = withStatement database sql $ \statement -> do
 
 withStatement :: Database -> Text -> (Ptr CStatement -> IO a) -> IO a
 withStatement (Database database) sql action =
-  withCString (Text.unpack sql) $ \sqlPtr -> alloca $ \statementPtr -> do
+  BS.useAsCString (Text.encodeUtf8 sql) $ \sqlPtr -> alloca $ \statementPtr -> do
     status <- c_prepare database sqlPtr (-1) statementPtr nullPtr
     checkDatabase database status
     statement <- peek statementPtr
@@ -252,7 +253,8 @@ checkDatabase :: Ptr CDatabase -> CInt -> IO ()
 checkDatabase database status = unless (status == 0) $ databaseError database >>= ioError . userError
 
 databaseError :: Ptr CDatabase -> IO String
-databaseError database = c_errmsg database >>= peekCString
+databaseError database = Text.unpack . Text.decodeUtf8With TextError.lenientDecode <$>
+  (c_errmsg database >>= BS.packCString)
 
 sqliteTransient :: Ptr ()
 sqliteTransient = intPtrToPtr (-1)

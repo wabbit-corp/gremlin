@@ -6,15 +6,20 @@ import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import qualified Data.Text.IO as Text
+import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import System.Environment (getArgs, getEnvironment)
 import System.Exit (ExitCode (..), exitWith)
-import System.IO (stderr)
+import System.IO (hSetEncoding, stderr, stdin, stdout)
 import Wabbit.CLI
 import Gremlin.App (runGremlin)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
 
 main :: IO ()
 main = do
+  setLocaleEncoding utf8
+  hSetEncoding stdin utf8
+  hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
   commandLine <- fmap Text.pack <$> getArgs
   environment <- Map.fromList . fmap (\(name, value) -> (Text.pack name, Text.pack value)) <$> getEnvironment
   outcome <- dispatch (realCompletionRuntime environment) (defaultParseConfig environment)

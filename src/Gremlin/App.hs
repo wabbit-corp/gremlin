@@ -61,6 +61,7 @@ import System.Directory
   )
 import System.FileLock (SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile, withFileLock)
 import System.FilePath ((</>), isAbsolute, makeRelative, normalise, takeDirectory)
+import qualified System.FilePath.Posix as PosixPath
 import qualified System.FilePath.Windows as WindowsPath
 import System.IO (hIsTerminalDevice, stderr, stdin)
 import System.IO.Error (ioeGetErrorString)
@@ -2240,9 +2241,9 @@ normalizeDocPath repo path
   | portableAbsolutePath portable && not (isAbsolute path) =
       ioError (userError "document path uses an absolute path from another platform")
   | isAbsolute path = do
-      let relative = normalise (makeRelative (repositoryRoot repo) path)
-      validateRelative (Text.pack relative)
-      pure relative
+      let relative = Text.replace "\\" "/" (Text.pack (normalise (makeRelative (repositoryRoot repo) path)))
+      validateRelative relative
+      pure (Text.unpack relative)
   | otherwise = validateRelative portable >> pure (Text.unpack portable)
  where
   portable = Text.replace "\\" "/" (Text.pack path)
@@ -2346,7 +2347,7 @@ sourcePath = stripLine . Text.takeWhile (/= '#')
 portableAbsolutePath :: Text -> Bool
 portableAbsolutePath value =
   let stripped = Text.strip value
-  in isAbsolute (Text.unpack stripped) || WindowsPath.isAbsolute (Text.unpack stripped)
+  in PosixPath.isAbsolute (Text.unpack stripped) || WindowsPath.isAbsolute (Text.unpack stripped)
 
 candidatePaths :: Text -> [Text]
 candidatePaths body =

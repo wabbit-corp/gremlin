@@ -100,7 +100,7 @@ ensureDefaultIdentity = do
     when (privateExists && not publicExists) $ do
       (status, publicText, errors) <- readProcessWithExitCode "ssh-keygen" ["-y", "-f", path] ""
       case status of
-        ExitSuccess -> writeFile (path <> ".pub") (publicText <> " gremlin default identity\n")
+        ExitSuccess -> writeFile (path <> ".pub") (Text.unpack (Text.strip (Text.pack publicText)) <> " gremlin default identity\n")
         ExitFailure _ -> ioError (userError ("ssh-keygen could not reconstruct the public key: " <> errors))
     setPrivateFileMode path
     whenM (doesFileExist (path <> ".pub")) (setPublicFileMode (path <> ".pub"))
@@ -175,7 +175,7 @@ publicFromKey publicKey = do
 
 decodePrivatePem :: BS.ByteString -> Either String BS.ByteString
 decodePrivatePem bytes = do
-  let bodyLines = filter (not . BS8.isPrefixOf "-----") (BS8.lines bytes)
+  let bodyLines = filter (not . BS8.isPrefixOf "-----") (BS8.lines (BS8.filter (/= '\r') bytes))
   whenEither (null bodyLines) "invalid OpenSSH private-key armor"
   first id (Base64.decode (BS.concat bodyLines))
 

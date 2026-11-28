@@ -83,7 +83,7 @@ gremlin serve
 
 ## Installation
 
-Prebuilt standalone binaries (with `sqlcipher`, `libsodium`, OpenSSL `libcrypto`, and `libgmp` statically linked) are published on the [GitHub Releases](https://github.com/wabbit-corp/gremlin/releases) page for Linux (`x86_64`) and macOS (`arm64`).
+Prebuilt standalone binaries (with `sqlcipher`, `libsodium`, OpenSSL `libcrypto`, and `libgmp` statically linked) are published on the [GitHub Releases](https://github.com/wabbit-corp/gremlin/releases) page for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`).
 
 ### Build from Source
 
@@ -104,6 +104,12 @@ On Debian/Ubuntu:
 
 ```sh
 sudo apt-get install -y libsqlcipher-dev libsodium-dev libssl-dev libgmp-dev pkg-config openssh-client
+```
+
+On Windows with MSYS2 (UCRT64):
+
+```sh
+pacman -S mingw-w64-ucrt-x86_64-sqlcipher mingw-w64-ucrt-x86_64-libsodium mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-gmp mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-pkgconf
 ```
 
 Build and install into `$HOME/.local/bin`:
