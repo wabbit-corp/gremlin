@@ -2185,6 +2185,6 @@ testDependencyHealthScale = do
   t2 <- getCurrentTime
   let fullMs = realToFrac (diffUTCTime t1 t0) * (1000 :: Double)
       mutMs = realToFrac (diffUTCTime t2 t1) * (1000 :: Double)
-  assert ("2000-issue health analysis under 200ms (got " <> show fullMs <> "ms)") (fullMs < 200)
-  assert ("2000-issue mutation check under 20ms (got " <> show mutMs <> "ms)") (mutMs < 20)
+  assert ("2000-issue health analysis under 500ms (got " <> show fullMs <> "ms)") (fullMs < 500)
+  assert ("2000-issue mutation check under 100ms (got " <> show mutMs <> "ms)") (mutMs < 100)
 

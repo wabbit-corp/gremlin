@@ -88,13 +88,23 @@ case "$OS" in
       cp "$archive" "$STAGE_DIR/lib/"
     done
 
-    ZSTD_LIB=""
-    if ZSTD_ARCHIVE="$(find_linux_static libzstd.a 2>/dev/null)"; then
-      cp "$ZSTD_ARCHIVE" "$STAGE_DIR/lib/"
-      ZSTD_LIB="-lzstd"
-    fi
+    # Auto-stage every private static dependency required by distro libcrypto.a
+    # (for example libzstd.a and libjitterentropy.a on Ubuntu 24.04+).
+    CRYPTO_EXTRA_LIBS=""
+    for flag in $(pkg-config --libs-only-l --static libcrypto 2>/dev/null || true); do
+      case "$flag" in
+        -lcrypto|-lpthread|-ldl|-lm|-lc|-lrt|-lz) continue ;;
+        -l*)
+          name="${flag#-l}"
+          if extra_archive="$(find_linux_static "lib${name}.a" 2>/dev/null)"; then
+            cp "$extra_archive" "$STAGE_DIR/lib/"
+          fi
+          CRYPTO_EXTRA_LIBS="$CRYPTO_EXTRA_LIBS $flag"
+          ;;
+      esac
+    done
 
-    SQLCIPHER_LIBS="-L$STAGE_DIR/lib -lsqlcipher -lcrypto $ZSTD_LIB -lz -lpthread -ldl -lm"
+    SQLCIPHER_LIBS="-L$STAGE_DIR/lib -lsqlcipher -lcrypto$CRYPTO_EXTRA_LIBS -lz -lpthread -ldl -lm"
     LIBSODIUM_LIBS="-L$STAGE_DIR/lib -lsodium -lpthread"
     EXTRA_GHC_OPTS="-O2 -optl-L$STAGE_DIR/lib -optl-no-pie"
     ;;
@@ -205,7 +215,7 @@ case "$OS" in
   Linux)
     LDD_OUT="$(ldd "$OUTPUT_PATH")"
     echo "$LDD_OUT"
-    BAD_DEPS="$(printf '%s\n' "$LDD_OUT" | grep -E 'lib(sqlcipher|sodium|crypto|ssl|gmp|zstd)' || true)"
+    BAD_DEPS="$(printf '%s\n' "$LDD_OUT" | grep -E 'lib(sqlcipher|sodium|crypto|ssl|gmp|zstd|jitterentropy)' || true)"
     if [ -n "$BAD_DEPS" ]; then
       echo "error: binary still dynamically links bundled libraries:" >&2
       echo "$BAD_DEPS" >&2

@@ -38,6 +38,7 @@ jobs:
             libssl-dev \
             libgmp-dev \
             libzstd-dev \
+            libjitterentropy-dev \
             pkg-config \
             openssh-client \
             zsh
