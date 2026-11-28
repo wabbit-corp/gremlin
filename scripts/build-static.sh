@@ -94,6 +94,15 @@ case "$OS" in
     for flag in $(pkg-config --libs-only-l --static libcrypto 2>/dev/null || true); do
       case "$flag" in
         -lcrypto|-lpthread|-ldl|-lm|-lc|-lrt|-lz) continue ;;
+        -l:lib*.a)
+          filename="${flag#-l:}"
+          name="${filename#lib}"
+          name="${name%.a}"
+          if extra_archive="$(find_linux_static "$filename" 2>/dev/null)"; then
+            cp "$extra_archive" "$STAGE_DIR/lib/"
+          fi
+          CRYPTO_EXTRA_LIBS="$CRYPTO_EXTRA_LIBS -l$name"
+          ;;
         -l*)
           name="${flag#-l}"
           if extra_archive="$(find_linux_static "lib${name}.a" 2>/dev/null)"; then
