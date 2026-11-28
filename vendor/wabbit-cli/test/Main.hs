@@ -13,6 +13,7 @@ import qualified Data.Text.IO as TextIO
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..), exitFailure)
+import System.FilePath ((</>))
 import System.Info (os)
 import System.IO (hClose, hSetEncoding, openTempFile)
 import qualified System.IO as IO
@@ -888,7 +889,7 @@ completionTests = do
   let writer = CompletionWriter (const (pure (Right ()))) (\_ _ -> pure (Right ()))
       safeArtifact = CompletionArtifact Bash "tool" "script" "unused"
       hostileArtifact = CompletionArtifact Bash "../escape" "script" "unused"
-  assertEqual "writeCompletion returns confined target" (Right "/tmp/completions/tool")
+  assertEqual "writeCompletion returns confined target" (Right ("/tmp/completions" </> "tool"))
     (runIdentity (writeCompletion writer "/tmp/completions" safeArtifact))
   assertTrue "writeCompletion rejects hostile artifact name" $ case
     runIdentity (writeCompletion writer "/tmp/completions" hostileArtifact) of

@@ -35,7 +35,7 @@ import Data.Time.Format.ISO8601 (iso8601ParseM)
 import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event (decodeJsonStrict, rejectUnknownFields)
-import Gremlin.Identity (Identity (..), encodeBase64Url, loadIdentity)
+import Gremlin.Identity (Identity (..), encodeBase64Url, gremlinHomeDirectory, loadIdentity)
 import Gremlin.Lease (Lease (..), LeaseCache, activeLeasesCached, claimState, newLeaseCache)
 import Gremlin.Projection (ensureProjection)
 import Gremlin.Repository (Repository (..), discoverRepository, listRefTips)
@@ -51,7 +51,7 @@ import Network.Wai.Handler.Warp
 import qualified Network.Socket as Socket
 import qualified Network.Socket.ByteString as SocketBS
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist,
-  getHomeDirectory, getModificationTime, pathIsSymbolicLink, removeFile, renameFile)
+  getModificationTime, pathIsSymbolicLink, removeFile, renameFile)
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FileLock (SharedExclusive (Exclusive, Shared), withFileLock)
@@ -741,7 +741,7 @@ pageRevision revisionRef selected = do
 
 daemonStatePath :: IO FilePath
 daemonStatePath = do
-  home <- getHomeDirectory
+  home <- gremlinHomeDirectory
   pure (home </> ".gremlin" </> "serve" </> "daemon.json")
 
 readDaemonFile :: IO (Maybe DaemonFile)

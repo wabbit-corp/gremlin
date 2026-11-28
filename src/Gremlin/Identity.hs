@@ -3,6 +3,7 @@
 module Gremlin.Identity
   ( Identity (..)
   , PublicIdentity (..)
+  , gremlinHomeDirectory
   , defaultIdentityPath
   , ensureDefaultIdentity
   , loadIdentity
@@ -32,7 +33,9 @@ import System.Directory
   , renameFile
   )
 #ifdef mingw32_HOST_OS
+import Data.Maybe (catMaybes)
 import System.Directory (pathIsSymbolicLink)
+import System.Environment (lookupEnv)
 #endif
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
@@ -58,9 +61,21 @@ data Identity = Identity
   }
   deriving stock (Eq, Show)
 
+gremlinHomeDirectory :: IO FilePath
+#ifdef mingw32_HOST_OS
+gremlinHomeDirectory = do
+  userProfile <- lookupEnv "USERPROFILE"
+  homeEnv <- lookupEnv "HOME"
+  case filter (not . null) (catMaybes [userProfile, homeEnv]) of
+    override : _ -> pure override
+    [] -> getHomeDirectory
+#else
+gremlinHomeDirectory = getHomeDirectory
+#endif
+
 defaultIdentityPath :: IO FilePath
 defaultIdentityPath = do
-  home <- getHomeDirectory
+  home <- gremlinHomeDirectory
   pure (home </> ".gremlin" </> "keys" </> "id_default")
 
 ensureDefaultIdentity :: IO FilePath

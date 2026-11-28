@@ -50,7 +50,6 @@ import System.Directory
   , doesDirectoryExist
   , doesFileExist
   , doesPathExist
-  , getHomeDirectory
   , getModificationTime
   , getTemporaryDirectory
   , listDirectory
@@ -1467,7 +1466,7 @@ buildDeinitPlan repo repositoryId = do
   roots <- repositoryWorktrees repo
   attached <- filterM (isAttachedWorktree repo) roots
   caches <- filterM pathExistsIncludingSymlink [root </> ".gremlin" | root <- attached]
-  home <- getHomeDirectory
+  home <- gremlinHomeDirectory
   pure DeinitPlan
     { deinitPlanRefs = refs
     , deinitPlanRefLogs =
@@ -2718,7 +2717,7 @@ resolveCommandSchema (segment : rest) schema = case filter matches (schemaComman
 
 governanceHeadPath :: TrustContext -> IO FilePath
 governanceHeadPath context = do
-  home <- getHomeDirectory
+  home <- gremlinHomeDirectory
   pure (home </> ".gremlin" </> "repos" </>
     Text.unpack (trustStateRepository (trustContextState context)) </> "governance-head")
 
@@ -2808,7 +2807,7 @@ advanceGovernanceHead _repo context = do
 
 anchorPath :: Repository -> TrustContext -> IO FilePath
 anchorPath repo context = do
-  home <- getHomeDirectory
+  home <- gremlinHomeDirectory
   cloneId <- encodeBase64Url <$> sha256 (Text.encodeUtf8 (Text.pack (repositoryCommonGitDir repo)))
   pure (home </> ".gremlin" </> "repos" </>
     Text.unpack (trustStateRepository (trustContextState context)) </> "clones" </>
