@@ -1,133 +1,132 @@
-# Gremlin
+<p align="center">
+  <img src="assets/gremlin-icon.png" alt="Gremlin logo" width="128" />
+</p>
 
-Gremlin is an encrypted, repository-local issue tracker and working-memory
-system for people and coding agents. Canonical signed events live in dedicated
-Git refs; an untracked, disposable SQLCipher database provides indexed queries.
+<h1 align="center">Gremlin</h1>
 
-The CLI is implemented in Haskell with `wabbit-cli`. See [DESIGN.md](DESIGN.md)
-for the storage, trust, concurrency, and command contracts.
+<p align="center">
+  <strong>An encrypted, repository-local issue tracker and working-memory system for people and coding agents.</strong>
+</p>
 
-## Storage at a glance
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#interfaces">TUI &amp; Web UI</a> ·
+  <a href="#architecture--storage">Architecture</a> ·
+  <a href="DESIGN.md">Design Spec</a>
+</p>
 
-- `~/.gremlin/keys/id_default` is an automatically created OpenSSH Ed25519
-  identity. Its seed is deterministically converted to X25519 for key-envelope
-  decryption.
-- `refs/gremlin/data/<replica>` and `refs/gremlin/trust/<replica>` contain the
-  signed canonical history. Private repositories encrypt ordinary event
-  payloads with XChaCha20-Poly1305.
-- `refs/gremlin/leases/...` contains signed, replaceable issue claims.
-- `REPO/.gremlin/db.sqlite3` is a rebuildable SQLCipher projection. Gremlin adds
-  `.gremlin/` to `.git/info/exclude`; it does not edit `.gitignore`.
+<p align="center">
+  <img src="https://img.shields.io/badge/language-Haskell-5e5086" alt="Language: Haskell" />
+  <img src="https://img.shields.io/badge/storage-Git%20Refs%20%2B%20SQLCipher-1f6f78" alt="Storage: Git Refs + SQLCipher" />
+  <img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue" alt="License: AGPL-3.0-or-later" />
+</p>
 
-Canonical records carry a small signed compatibility contract and exact
-operation schema numbers. Unsupported readers and writers fail closed; changes
-to the disposable database schema simply rebuild the cache. Gremlin does not
-expose a general migration framework.
+---
 
-Gremlin follows Git and SQLite's normal durability settings; it does not force
-an `fsync` policy of its own. If a process or machine stops mid-operation, rerun
-the interrupted `init`, `sync pull`, or `backup restore`. Use
-`gremlin doctor --repair` when local state is malformed or abandoned: it
-revalidates canonical refs, rebuilds the disposable database, repairs local
-replica state, and cleans recoverable staging debris. It does not fabricate
-missing events or merge trust forks.
+Gremlin stores signed, encrypted issues, Markdown working-memory documents, secrets, and agent work leases directly alongside your Git repository in dedicated Git refs (`refs/gremlin/*`), paired with an untracked, disposable SQLCipher query cache (`.gremlin/db.sqlite3`).
 
-## Quick start
+It is built in Haskell with `wabbit-cli` for fast local workflows, multi-agent coordination, and explicit, verifiable Git synchronization—with zero external SaaS dependencies. See [DESIGN.md](DESIGN.md) for the complete storage, trust, concurrency, and command contracts.
+
+## Highlights
+
+- **Git-native & encrypted by default:** Canonical signed events live in `refs/gremlin/*` (encrypted with XChaCha20-Poly1305 in private repos); the local SQLCipher index is completely disposable and rebuildable.
+- **Built for humans and coding agents:** Structured `--json` and `--message-format json-lines` output, machine-readable `gremlin schema`, atomic work claims/leases, and a bundled agent skill ([skills/gremlin/SKILL.md](skills/gremlin/SKILL.md)).
+- **Rich interactive views:** Read-only ncurses-style terminal browser (`gremlin tui`) and a live-updating, multi-repository loopback web UI (`gremlin serve`).
+- **Working memory & secrets:** Track actionable issues alongside virtual or repository-linked Markdown documents (`gremlin doc`) and encrypted secret values (`gremlin secret`).
+- **Explicit sync & trust governance:** Ordinary commands never touch remotes. `gremlin sync` validates remote history in isolation before updating canonical refs, backed by Ed25519 trust roots, key rotation, and rollback anchors.
+
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [Installation](#installation)
+- [Core Workflows](#core-workflows)
+  - [Issues, Dependencies & Batch Graphs](#issues-dependencies--batch-graphs)
+  - [Search & Tag Management](#search--tag-management)
+  - [Documents & Secrets](#documents--secrets)
+  - [Multi-Agent Coordination & Scripting](#multi-agent-coordination--scripting)
+- [Interfaces](#interfaces)
+  - [Terminal UI (`gremlin tui`)](#terminal-ui-gremlin-tui)
+  - [Web UI (`gremlin serve`)](#web-ui-gremlin-serve)
+- [Sync, Governance & Lifecycle](#sync-governance--lifecycle)
+- [Architecture & Storage](#architecture--storage)
+- [Agent Integration](#agent-integration)
+- [Development & Testing](#development--testing)
+- [License](#license)
+
+## Quick Start
+
+Initialize Gremlin inside any Git repository and start tracking work:
 
 ```sh
+# 1. Initialize encrypted local storage (use --public for unencrypted ordinary records)
 gremlin init
+
+# 2. Add, triage, and inspect issues
 gremlin issue add --title "Fix parser recovery" --body "One focused problem." --tag bug
 gremlin issue edit <issue> --status ready
-gremlin --json issue ready --limit 5
 gremlin issue list --status open
-GREMLIN_AGENT_ID=codex-1 gremlin issue claim
-gremlin issue grep parser
+
+# 3. Query ready work and claim it as an agent
+gremlin --json issue ready --limit 5
+gremlin --agent-id codex-1 issue claim
+
+# 4. Search with Boolean tag expressions or across all records
 gremlin issue grep parser --tag bug --tag urgent
 gremlin issue grep --tags 'bug AND (urgent OR documentation)'
 gremlin grep recovery
-gremlin issue archive --status done --before 90d --dry-run
-gremlin tag list
-gremlin serve
+
+# 5. Open the terminal browser or live web UI
 gremlin tui
+gremlin serve
 ```
 
-## Terminal browser
+## Installation
 
-`gremlin tui` opens a read-only, ncurses-style issue browser: a searchable list
-and a Markdown reader, styled in charcoal, gold and teal. Start with a query or
-filters, for example `gremlin tui parser --tag bug` or
-`gremlin tui --status backlog`. The default Open scope includes backlog.
+### Prerequisites
 
-Press `/` to search as you type, `t` for a Boolean tag filter, `s` to cycle
-workflow states, and `a` to include or isolate archived work. Use arrows or
-`j`/`k` to navigate, `Tab` to focus the reader, and `Enter` for a full-width
-reading view. `PgUp`/`PgDn`, `Home` and `End` scroll; `?` shows the keys and `q`
-quits. Narrow terminals show one pane at a time.
+- **GHC** 9.14.1+ and **Cabal** 3.16+
+- **SQLCipher** 4.5+ (`pkg-config` discoverable)
+- **libsodium** 1.0.18+ (`pkg-config` discoverable)
+- **OpenSSH** (`ssh-keygen`)
+- **`wabbit-cli`** (referenced as a local package in [cabal.project](cabal.project))
 
-Headings, emphasis, code blocks, lists, task checkboxes, links, tables and
-comments are rendered directly in the terminal. Local changes refresh the
-results while preserving selection and reader scroll. Search runs off the UI
-thread and displays up to 500 matches with the total count; narrow the filters
-for larger queues. The TUI neither loads secrets nor mutates canonical records,
-starts a web daemon, or synchronizes remotes. It requires a real terminal; use
-the JSON CLI commands for scripts.
+On macOS with Homebrew:
 
-The web UI also has a direct **Backlog** view. Status summaries filter the
-listing instead of jumping to a potentially missing group, and Previous/Next
-controls expose queues larger than the 300-issue page size.
+```sh
+brew install sqlcipher libsodium
+```
 
-Repeated `--tag` options require every named tag. `--tags` accepts Boolean
-expressions with case-insensitive `AND` and `OR`, parentheses, and quoted tag
-names; `AND` binds more tightly. The text query is optional when filters alone
-identify the desired issues. `issue list`, `issue ready`, and `doc list` accept
-the same tag filters and an optional `--limit`. Ready-work limits apply after
-excluding claims and blockers. `--status open` on issue list/grep means every
-nonterminal workflow state; it is a filter, not a stored state.
+### Build & Install
 
-Use global `--json` for structured results and diagnostics, or
-`--message-format json-lines` for streaming rows. `issue create`, `get`/`view`,
-and `update` are visible aliases for `add`, `show`, and `edit`. Comments accept
-`--body` as well as `--message`; claims accept `--ttl` as well as `--for`.
-Document lookups accept `/plans/queue.md` as shorthand for
-`gremlin:/plans/queue.md`; file operands still use actual filesystem paths.
+```sh
+cabal build all
+cabal install exe:gremlin --installdir "$HOME/.local/bin" --overwrite-policy=always
+```
 
-Run Gremlin from anywhere with the global `--repo PATH` option, or set
-`GREMLIN_REPO` as its fallback. Repository discovery failures use the stable
-`not_repository` diagnostic instead of suggesting initialization.
+Ensure `$HOME/.local/bin` is on your `PATH`.
 
-`gremlin serve` registers the current repository with one background, per-user
-loopback daemon. Running it in another repository adds that repository to the
-same UI, whose top bar switches between watched repositories. The browser
-updates automatically when another local Gremlin process commits a change in
-the selected repository. Updates patch the existing page in place, preserving
-the reading position, sidebar scroll, collapsed folders, filters, theme, focus,
-and unfinished comments/rejection explanations. A closed or archived issue
-keeps an obsolete response draft visible with submission disabled. Repository
-selection is pinned per tab. It uses an authenticated, same-origin event stream;
-the CLI verifies a daemon challenge before sending its control credential. It
-does not poll or synchronize Git remotes. Use `gremlin serve --remove` to
-unregister the current repository and `gremlin serve --stop` to stop the daemon.
-A daemon with no attached browser tabs exits after 15 minutes.
+### Shell Completions
 
-The workspace groups issues by status and filters them as you type by title,
-body, tag, or ID; the filter, tag, and view are part of the address. Documents
-has its own page listing project-memory documents and repository Markdown.
-Issue pages show relations by title and status, put the comment form after the
-discussion, and keep rejection behind a separate disclosure; a rejected
-submission returns to the page with its text intact. On narrow screens the
-navigation sits behind a Menu button. Markdown follows CommonMark line breaks:
-a single newline continues the paragraph, and a line ending in two spaces or a
-backslash is a hard break.
+Generate completion scripts for `bash`, `fish`, or `zsh` and place or source them using your shell's standard completion setup:
 
-Local updates use filesystem notifications, coalesced into the browser event
-stream about once per second. A reconciliation scan every 30 seconds recovers
-missed notifications; systems where native watching cannot start fall back to
-polling. Validated lease objects and the Markdown directory inventory are cached
-in memory, with trust/ref changes, expiry, and file additions/removals handled
-without changing any repository or encrypted-cache formats.
+```sh
+gremlin completions bash
+gremlin completions fish
+gremlin completions zsh
+```
 
-`issue add` always creates one issue. For deliberate bulk creation, use a
-versioned graph:
+## Core Workflows
+
+### Issues, Dependencies & Batch Graphs
+
+- **Workflow states:** `backlog`, `ready`, `in_progress`, `blocked`, `done`, and `cancelled`. On `issue list` and `issue grep`, `--status open` is a convenience filter matching every nonterminal workflow state (it is not a stored state).
+- **Aliases:** `issue create`, `get`/`view`, and `update` are aliases for `add`, `show`, and `edit`. Comments accept `--body` as well as `--message`; claims accept `--ttl` as well as `--for`.
+- **Comments & provenance:** Add discussion with `gremlin issue comment ISSUE --message TEXT` (or `--file PATH`). Issue creation automatically records the current Git branch, exact `HEAD` commit, and worktree dirty state.
+- **Dependencies & relations:** Link issues with `gremlin issue link ISSUE blocked-by TARGET` or `depends-on` (both store the same dependency relation), `blocks`, `duplicate-of`, `related-to`, or `references`.
+- **Source anchors & lint:** Reference repository-relative paths and obsolete passages in an issue body; `gremlin issue lint ISSUE` previews anchor checks before `gremlin issue resolve ISSUE`.
+
+**Deliberate bulk creation (`issue batch`):** `issue add` always creates one focused issue. To create an explicit issue graph in a single signed, encrypted event, pass a versioned JSON file to `gremlin issue batch issues.json`:
 
 ```json
 {
@@ -142,114 +141,132 @@ versioned graph:
 }
 ```
 
-Pass it to `gremlin issue batch issues.json`. The graph is validated and
-committed as one encrypted event. Issue creation records the current Git branch,
-exact `HEAD` commit, and whether the worktree has tracked or untracked changes,
-providing lightweight source-state provenance.
+**Archiving & logical removal:**
 
-Add discussion with `gremlin issue comment ISSUE --message TEXT`, or pass a file
-with `--file PATH`. Dependencies may be written naturally as `ISSUE blocked-by
-TARGET` or as `ISSUE depends-on TARGET`; both store the same dependency
-relation. The inverse form is `ISSUE blocks TARGET`.
+- **Archive** is a reversible visibility layer over terminal states (`done` / `cancelled`). Normal views omit archived issues unless `--include-archived`, `--archived-only`, or the web Archive view is selected:
+  ```sh
+  gremlin issue archive ISSUE...
+  gremlin issue archive --status done --before 90d --dry-run
+  gremlin issue archive --status done --before 90d
+  gremlin issue unarchive ISSUE...
+  ```
+- **Logical tombstone:** `gremlin issue remove ISSUE --reason TEXT` replaces a done or cancelled, unclaimed issue with a signed tombstone. Direct lookup still reports its ID, provenance, and reason while normal views and search omit it. The historical event remains in canonical Git refs; removal is not secure erasure.
 
-Archive is a reversible visibility layer over terminal workflow state. Normal
-lists, searches, and the web application's Open and All views omit archived
-issues; use `--include-archived`, `--archived-only`, or the web Archive view to
-inspect them. Archive issues explicitly, or select older terminal work in one
-signed batch:
+### Search & Tag Management
+
+- `gremlin issue grep [QUERY...]` searches issues; `gremlin grep [QUERY...]` searches issues, documents, secret metadata, and references.
+- Repeat `--tag TAG` to require every named tag, or pass `--tags` for Boolean expressions with case-insensitive `AND`, `OR`, parentheses, and quoted tag names (`AND` binds more tightly). Text queries are optional when filters alone identify the records.
+- `issue list`, `issue ready`, and `doc list` accept the same tag filters and an optional `--limit` (ready-work limits apply after excluding active claims and blockers).
+- Inspect and consolidate tags across current issues and documents in one signed operation (archived issues are excluded unless `--include-archived` is passed):
+  ```sh
+  gremlin tag list
+  gremlin tag rename OLD NEW
+  gremlin tag remove TAG
+  ```
+
+### Documents & Secrets
+
+- **Working memory (`gremlin doc`):** Store durable Markdown notes, plans, or decisions in a virtual tree (`gremlin:/plans/queue.md`) or index repository-relative Markdown files. Lookups accept `/plans/queue.md` as shorthand for `gremlin:/plans/queue.md`; `--file` operands always use filesystem paths.
+- **Encrypted secrets (`gremlin secret`):** Store secret values via stdin or `--file` (`secret set`), list metadata only (`secret list`), or stream a single value directly to stdout (`secret get NAME`). Plaintext `--value` requires explicit `--allow-insecure-value`, and neither exports nor UIs ever expose secret values.
+
+### Multi-Agent Coordination & Scripting
+
+- **Structured output:** Pass global `--json` (or `--message-format json`) for structured results and diagnostics, or `--message-format json-lines` for streaming rows. Inspect command contracts programmatically with `gremlin schema [COMMAND...]`.
+- **Run from anywhere:** Target any repository with `--repo PATH` or `GREMLIN_REPO`. Missing repositories return the stable `not_repository` diagnostic instead of prompting initialization.
+- **Advisory work claims:** Pass `--agent-id ID` (or `GREMLIN_AGENT_ID`) when claiming and updating issues. `gremlin issue claim` with no issue ID atomically selects ready work; subsequent mutations by the same agent renew its lease. Concurrent offline claims remain visible after sync, with a deterministic `contested-winner` and `contested-loser`.
+
+## Interfaces
+
+### Terminal UI (`gremlin tui`)
+
+`gremlin tui` opens a read-only, ncurses-style issue browser styled in charcoal, gold, and teal, combining a live-searchable list with a rendered Markdown reader (headings, emphasis, code blocks, lists, task checkboxes, links, tables, and comments).
+
+Start directly with a query or filter—for example `gremlin tui parser --tag bug` or `gremlin tui --status backlog` (the default Open scope includes backlog).
+
+| Key | Action |
+| --- | --- |
+| `/` | Live search as you type |
+| `t` | Boolean tag filter |
+| `s` | Cycle workflow status filter |
+| `a` | Include or isolate archived work |
+| `↑`/`↓` or `j`/`k` | Navigate issues |
+| `Tab` | Switch focus between list and reader |
+| `Enter` | Full-width reading view |
+| `PgUp` / `PgDn` / `Home` / `End` | Scroll reader |
+| `?` / `q` | Show help / quit |
+
+Narrow terminals automatically show one pane at a time. Search runs off the UI thread and displays up to 500 matches with the total count. Local repository changes refresh the view in place while preserving selection and reader scroll. The TUI requires a real TTY and never loads secrets, mutates records, starts a web daemon, or contacts Git remotes.
+
+### Web UI (`gremlin serve`)
+
+`gremlin serve` registers the current repository with a single background, per-user loopback daemon and opens the browser UI. Running `gremlin serve` in additional repositories adds them to the same UI, with a top bar to switch between watched repositories (selection is pinned per tab).
+
+- **Live in-place updates:** Filesystem notifications (coalesced ~1/s, with a 30s reconciliation scan and polling fallback) stream over an authenticated, same-origin event stream and patch the page in place—preserving scroll position, sidebar state, filters, theme, focus, and in-progress drafts.
+- **Views & navigation:** Browse Open, Backlog, All, Archive, and Documents (both project-memory documents and repository Markdown). Status summaries filter in place, Previous/Next controls paginate queues beyond 300 issues, and filter/tag/view state lives in the URL.
+- **User actions:** Humans can post comments and reject issues (with a required explanation) directly from the browser. Browser actions emit signed events with explicit `user` provenance and never renew an agent claim; closed or archived issues keep obsolete drafts visible with submission disabled.
+- **Daemon lifecycle:** The CLI verifies a daemon challenge before sending its control credential. Use `gremlin serve --no-open` to print the URL without opening a browser, `gremlin serve --remove` to unregister the current repository, and `gremlin serve --stop` to shut down the daemon. With no attached browser tabs, the daemon exits automatically after 15 minutes.
+
+## Sync, Governance & Lifecycle
+
+- **Explicit synchronization:** Run `gremlin sync pull`, `gremlin sync push`, or `gremlin sync`. Pulls validate the proposed remote state in isolation before performing an atomic canonical-ref update. Ordinary commands never contact a remote.
+- **Trust & rollback protection:** Manage trusted Ed25519 keys, optional member/admin roles, and encryption-epoch rotation with `gremlin admin`. Rollback anchors are clone-local, while a per-user governance checkpoint serializes trust changes across multiple local clones: data work proceeds independently while clones share a trust head, and after a local trust change stale clones must synchronize before writing.
+- **Backups & exports:** Create and verify portable encrypted bundles with `gremlin backup create|verify|restore`, or emit non-secret Markdown/JSON snapshots with `gremlin export`.
+- **Health & repair:** Run `gremlin doctor` (or `gremlin doctor --pre-commit` in a Git hook) to validate refs, trust, crypto, and cache state. Use `gremlin doctor --repair` after an interrupted operation or malformed local state to revalidate canonical refs, rebuild the disposable cache, repair local replica state, and clean staging debris (it never fabricates missing events or merges trust forks).
+- **Complete local removal (`admin deinit`):** Preview the exact scope and confirm with the repository ID:
+  ```sh
+  gremlin admin deinit --dry-run
+  gremlin admin deinit --confirm <repository-id>
+  ```
+  Deinitialization unregisters the repo from the browser daemon, deletes local Gremlin refs and checkpoints, removes `.gremlin/` caches across attached worktrees, and removes Gremlin's exact `.git/info/exclude` entry. It preserves `~/.gremlin/keys/`, never contacts remotes, independent clones, or backups, and leaves unreachable objects for normal Git garbage collection. Removing this machine's shared rollback checkpoint for the repository ID causes any other local clone to establish a fresh checkpoint on next access. An interrupted deinitialization is safe to rerun with the same confirmation.
+
+## Architecture & Storage
+
+| Component | Location | Role |
+| --- | --- | --- |
+| Identity key | `~/.gremlin/keys/id_default` | Auto-created OpenSSH Ed25519 key; seed deterministically converts to X25519 for key-envelope decryption. |
+| Canonical history | `refs/gremlin/data/<replica>`<br>`refs/gremlin/trust/<replica>` | Signed canonical event chains. Private repos encrypt ordinary event payloads with XChaCha20-Poly1305. |
+| Work claims | `refs/gremlin/leases/...` | Signed, replaceable advisory issue leases. |
+| Query cache | `<repo>/.gremlin/db.sqlite3` | Rebuildable SQLCipher projection. Added to `.git/info/exclude` (never edits `.gitignore`). |
+
+Canonical records carry a small signed compatibility contract and exact operation schema numbers. Unsupported readers and writers fail closed, while changes to the disposable cache schema simply rebuild the database—Gremlin does not expose a general migration framework.
+
+Gremlin relies on Git and SQLite's normal durability settings rather than enforcing a custom `fsync` policy. If a process stops mid-operation, rerun the interrupted `init`, `sync pull`, or `backup restore`, or run `gremlin doctor --repair`.
+
+## Agent Integration
+
+This repository ships a ready-to-use agent skill at [skills/gremlin/SKILL.md](skills/gremlin/SKILL.md) covering safe repository discovery, agent claim lifecycles, source-anchor linting, secret handling, and governance guardrails.
+
+## Development & Testing
+
+Build and run the Haskell test suite:
 
 ```sh
-gremlin issue archive ISSUE...
-gremlin issue archive --status done --before 90d --dry-run
-gremlin issue archive --status done --before 90d
-gremlin issue unarchive ISSUE...
-```
-
-`gremlin issue remove ISSUE --reason TEXT` replaces a done or cancelled,
-unclaimed issue with a signed logical tombstone. Direct lookup reports its ID,
-removal provenance, and reason, while normal views and search omit it. The old
-event remains in canonical Git history; removal is not secure erasure.
-
-`gremlin tag list` reports issue and document usage. `gremlin tag rename OLD
-NEW` and `gremlin tag remove TAG` update every current matching record in one
-signed operation. Archived issues are excluded unless `--include-archived` is
-specified.
-
-Synchronization is explicit: `gremlin sync pull`, `gremlin sync push`, or
-`gremlin sync`. Pulls validate a proposed remote state in isolation before an
-atomic canonical-ref update. Ordinary commands never contact a remote.
-
-To remove Gremlin completely from the current local Git repository, preview the
-scope and then confirm the exact repository ID:
-
-```sh
-gremlin admin deinit --dry-run
-gremlin admin deinit --confirm <repository-id>
-```
-
-This unregisters the repository from the browser daemon, deletes local Gremlin
-refs and checkpoints, removes every attached worktree's disposable `.gremlin/`
-cache, and removes Gremlin's exact `info/exclude` entry. It preserves the shared
-identity and never contacts or modifies remotes, independent clones, or backup
-bundles. It does remove this machine's shared rollback checkpoint for the
-repository ID, so another local clone will establish a fresh checkpoint on its
-next access. Unreachable Git objects remain eligible for normal Git garbage
-collection; the command does not risk unrelated recovery objects with an
-immediate prune. An interrupted deinitialization is safe to rerun with the same
-confirmation.
-
-Rollback anchors are clone-local, while a per-user governance checkpoint
-serializes trust changes made from multiple local clones. Data work may proceed
-independently while clones share a trust head; after a local trust change, a
-stale clone must synchronize before it can write. Concurrent offline claims remain visible, with a stable
-winner reported as `contested-winner` and other claimants as
-`contested-loser`.
-
-## Install
-
-After installing the development requirements below, install the executable in
-your user PATH:
-
-```sh
-cabal install exe:gremlin --installdir "$HOME/.local/bin" --overwrite-policy=always
-```
-
-Ensure `$HOME/.local/bin` is on `PATH`. Generate completion source with one of
-`gremlin completions bash`, `gremlin completions fish`, or
-`gremlin completions zsh`, then place or source the output using that shell's
-normal completion setup.
-
-## Development
-
-Requirements:
-
-- GHC 9.14.1 and Cabal 3.16 or newer;
-- SQLCipher 4.5 or newer;
-- libsodium 1.0.18 or newer;
-- OpenSSH `ssh-keygen`.
-
-On macOS with Homebrew:
-
-```sh
-brew install sqlcipher libsodium
 cabal build all
 cabal test all
 ```
 
-The optional real-browser regression test needs Node.js, Playwright available
-to Node's module resolver, and Google Chrome. Build the executable first, then
-run `node --test test/live-ui.test.cjs`. It creates temporary repositories and
-an isolated daemon, exercises live updates and reconnection, and removes its
-fixtures. `GREMLIN_BINARY` can select another prebuilt executable.
+### Optional UI & TUI Regression Suites
 
-`node --test test/backlog-ui.test.cjs` additionally checks large-queue backlog
-visibility and pagination. The optional POSIX TUI integration test uses a real
-pseudo-terminal and the Python `pyte` emulator: run `python3 test/tui.test.py`
-with `pyte` available. It covers live search, Markdown, comments, filters,
-resizing, refresh, read-only refs, and restoration of terminal settings.
+Build the `gremlin` executable first (or set `GREMLIN_BINARY` to select a prebuilt binary):
 
-The browser can add user comments and reject issues with a required explanation.
-Those signed events carry explicit `user` provenance and never renew an agent
-claim. General browser editing, signed trust-fork merges, and signed snapshot
-compaction remain future work; the CLI does not expose placeholder commands for
-them.
+- **Real-browser live updates** (requires Node.js, Playwright, and Google Chrome):
+  ```sh
+  node --test test/live-ui.test.cjs
+  ```
+- **Large-queue backlog visibility & pagination**:
+  ```sh
+  node --test test/backlog-ui.test.cjs
+  ```
+- **POSIX TUI integration tests** (requires Python 3 and [`pyte`](https://github.com/selectel/pyte)):
+  ```sh
+  python3 test/tui.test.py
+  ```
+
+### Current Scope & Future Work
+
+General browser editing, signed trust-fork merges, and signed snapshot compaction remain future work; the CLI does not expose placeholder commands for them.
+
+## License
+
+Licensed under **AGPL-3.0-or-later** — see [app-gremlin.cabal](app-gremlin.cabal).  
+Copyright © Wabbit Consulting Corporation.
