@@ -37,6 +37,7 @@ jobs:
             libsodium-dev \
             libssl-dev \
             libgmp-dev \
+            libzstd-dev \
             pkg-config \
             openssh-client \
             zsh
@@ -85,6 +86,7 @@ jobs:
           key: release-cabal-${{ runner.os }}-${{ runner.arch }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-${{ hashFiles('cabal.project', '**/*.cabal') }}
           restore-keys: |
             release-cabal-${{ runner.os }}-${{ runner.arch }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-
+            cabal-${{ runner.os }}-${{ runner.arch }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-
 
       - name: Update Cabal index
         run: cabal update

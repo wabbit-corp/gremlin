@@ -88,7 +88,13 @@ case "$OS" in
       cp "$archive" "$STAGE_DIR/lib/"
     done
 
-    SQLCIPHER_LIBS="-L$STAGE_DIR/lib -lsqlcipher -lcrypto -lz -lpthread -ldl -lm"
+    ZSTD_LIB=""
+    if ZSTD_ARCHIVE="$(find_linux_static libzstd.a 2>/dev/null)"; then
+      cp "$ZSTD_ARCHIVE" "$STAGE_DIR/lib/"
+      ZSTD_LIB="-lzstd"
+    fi
+
+    SQLCIPHER_LIBS="-L$STAGE_DIR/lib -lsqlcipher -lcrypto $ZSTD_LIB -lz -lpthread -ldl -lm"
     LIBSODIUM_LIBS="-L$STAGE_DIR/lib -lsodium -lpthread"
     EXTRA_GHC_OPTS="-O2 -optl-L$STAGE_DIR/lib -optl-no-pie"
     ;;
@@ -104,13 +110,34 @@ case "$OS" in
       cp "$archive" "$STAGE_DIR/lib/"
     done
 
+    # MSYS2 libsodium >= 1.0.22 references C23 memset_explicit, which may be
+    # absent from GHC's bundled MinGW runtime. Provide a SecureZeroMemory shim.
+    cat > "$STAGE_DIR/wincompat.c" <<'CEOF'
+#include <stddef.h>
+#include <windows.h>
+
+void *memset_explicit(void *dest, int ch, size_t count) {
+  if (ch == 0) {
+    SecureZeroMemory(dest, count);
+  } else {
+    volatile unsigned char *p = (volatile unsigned char *)dest;
+    while (count--) {
+      *p++ = (unsigned char)ch;
+    }
+  }
+  return dest;
+}
+CEOF
     WIN_STAGE_DIR="$(cygpath -m "$STAGE_DIR")"
     CABAL_LIB_DIR="$WIN_STAGE_DIR/lib"
     PC_STAGE_DIR="$WIN_STAGE_DIR/pkgconfig"
     PC_PATH_SEP=";"
 
+    ghc -O2 -c "$WIN_STAGE_DIR/wincompat.c" -o "$WIN_STAGE_DIR/wincompat.o"
+    ar rcs "$STAGE_DIR/lib/libgremlin_wincompat.a" "$STAGE_DIR/wincompat.o"
+
     SQLCIPHER_LIBS="-L$WIN_STAGE_DIR/lib -lsqlcipher -lcrypto -lz -lws2_32 -lcrypt32 -lbcrypt -ladvapi32 -luser32"
-    LIBSODIUM_LIBS="-L$WIN_STAGE_DIR/lib -lsodium"
+    LIBSODIUM_LIBS="-L$WIN_STAGE_DIR/lib -lsodium -lgremlin_wincompat"
     EXTRA_GHC_OPTS="-O2 -optl-L$WIN_STAGE_DIR/lib -optl-static-libgcc"
     ;;
 
@@ -178,7 +205,7 @@ case "$OS" in
   Linux)
     LDD_OUT="$(ldd "$OUTPUT_PATH")"
     echo "$LDD_OUT"
-    BAD_DEPS="$(printf '%s\n' "$LDD_OUT" | grep -E 'lib(sqlcipher|sodium|crypto|ssl|gmp)' || true)"
+    BAD_DEPS="$(printf '%s\n' "$LDD_OUT" | grep -E 'lib(sqlcipher|sodium|crypto|ssl|gmp|zstd)' || true)"
     if [ -n "$BAD_DEPS" ]; then
       echo "error: binary still dynamically links bundled libraries:" >&2
       echo "$BAD_DEPS" >&2
