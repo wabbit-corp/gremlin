@@ -4,3 +4,8 @@ packages:
 
 tests: True
 documentation: False
+
+-- Gremlin's web daemon serves loopback HTTP only and does not use warp's
+-- X.509/TLS support. Disabling x509 drops the crypton/x509 dependency subtree.
+package warp
+  flags: -x509

@@ -90,11 +90,11 @@ case "$OS" in
 
     SQLCIPHER_LIBS="-L$STAGE_DIR/lib -lsqlcipher -lcrypto -lz -lpthread -ldl -lm"
     LIBSODIUM_LIBS="-L$STAGE_DIR/lib -lsodium -lpthread"
-    EXTRA_GHC_OPTS="-O2 -optl-L$STAGE_DIR/lib"
+    EXTRA_GHC_OPTS="-O2 -optl-L$STAGE_DIR/lib -optl-no-pie"
     ;;
 
   MINGW*|MSYS*|CYGWIN*)
-    MSYS_PREFIX="${MINGW_PREFIX:-/ucrt64}"
+    MSYS_PREFIX="$(cygpath -u "${MINGW_PREFIX:-/ucrt64}")"
     for libname in libsqlcipher.a libsodium.a libcrypto.a libz.a libgmp.a; do
       archive="$MSYS_PREFIX/lib/$libname"
       if [ ! -f "$archive" ]; then
@@ -141,6 +141,7 @@ export PKG_CONFIG_PATH="$PC_STAGE_DIR${PKG_CONFIG_PATH:+$PC_PATH_SEP$PKG_CONFIG_
 echo "Building gremlin with static archives from $CABAL_LIB_DIR..."
 cabal build exe:gremlin \
   --builddir="$BUILDDIR" \
+  --disable-shared \
   --extra-lib-dirs="$CABAL_LIB_DIR" \
   --ghc-options="$EXTRA_GHC_OPTS"
 
