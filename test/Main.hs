@@ -31,10 +31,10 @@ import Gremlin.Trust
 import Gremlin.TUI
 import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
-import Gremlin.Web (CommitSummary (..), GitFileHistory (..), LinkedWorktree (..),
-  MarkdownLinkResolver (..), RefTarget (..), defaultMarkdownLink, findPathInGitHistory,
-  findPathInLocalBranches, listLinkedWorktrees, renderMarkdown, renderMarkdownWith,
-  resolveCommitSummaries)
+import Gremlin.Web (BacklinkItem (..), CommitSummary (..), GitFileHistory (..), LinkedWorktree (..),
+  MarkdownLinkResolver (..), RefTarget (..), defaultMarkdownLink, findBacklinks,
+  findPathInGitHistory, findPathInLocalBranches, listLinkedWorktrees, renderMarkdown,
+  renderMarkdownWith, resolveCommitSummaries, searchWorkspaceResults)
 import Gremlin.Watch
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -2329,6 +2329,75 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
         assert "worktree key does not expose absolute path" (not ("/" `Text.isInfixOf` worktreeKey wt))
       _ -> pure ()
     callProcess "git" ["-C", directory, "worktree", "remove", "--force", wtDir]
+
+  -- 5. Backlinks ("Mentioned in") and global quick-jump search (/api/search)
+  withDatabase (directory </> "backlinks-search.sqlite3") Nothing $ \db -> do
+    initializeSchema db
+    let issueA = "aaaa1111222233334444555566667777"
+        issueB = "bbbb1111222233334444555566667777"
+        docA = "cccc1111222233334444555566667777"
+        docB = "dddd1111222233334444555566667777"
+        docAPath = "gremlin:/research/access-control.md"
+        docBPath = "gremlin:/plans/overview.md"
+    execute db
+      "INSERT INTO issues(id,title,body,status,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?)"
+      [SqlText issueA, SqlText "Add auth middleware", SqlText ("See " <> docAPath <> " and self aaaa1111."), SqlText "ready", SqlText "r1", SqlText "2026-11-29T10:00:00Z", SqlText "2026-11-29T12:00:00Z"]
+    execute db
+      "INSERT INTO issues(id,title,body,status,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?)"
+      [SqlText issueB, SqlText "Scalarization runtime pass", SqlText "Follow-up on aaaa1111 after review.", SqlText "in_progress", SqlText "r2", SqlText "2026-11-29T11:00:00Z", SqlText "2026-11-29T13:00:00Z"]
+    execute db "INSERT INTO issue_tags(issue_id,tag) VALUES (?,?)" [SqlText issueA, SqlText "security"]
+    execute db "INSERT INTO issue_tags(issue_id,tag) VALUES (?,?)" [SqlText issueB, SqlText "runtime"]
+    execute db
+      "INSERT INTO issue_comments(id,issue_id,body,actor,created_at) VALUES (?,?,?,?,?)"
+      [SqlText "c1", SqlText issueA, SqlText ("Confirmed details in " <> docA <> "."), SqlText "agent", SqlText "2026-11-29T12:30:00Z"]
+    execute db
+      "INSERT INTO issue_comments(id,issue_id,body,actor,created_at) VALUES (?,?,?,?,?)"
+      [SqlText "c2", SqlText issueB, SqlText ("Not a real match: xcccc1111y, real match: gremlin:cccc1111."), SqlText "agent", SqlText "2026-11-29T13:30:00Z"]
+    execute db
+      "INSERT INTO documents(id,path,title,content,revision,updated_at) VALUES (?,?,?,?,?,?)"
+      [SqlText docA, SqlText docAPath, SqlText "Access Control", SqlText "Spec for auth middleware.", SqlText "d1", SqlText "2026-11-29T09:00:00Z"]
+    execute db
+      "INSERT INTO documents(id,path,title,content,revision,updated_at) VALUES (?,?,?,?,?,?)"
+      [SqlText docB, SqlText docBPath, SqlText "Runtime Overview", SqlText ("References " <> docAPath <> " and issue " <> Text.take 8 issueA <> "."), SqlText "d2", SqlText "2026-11-29T14:00:00Z"]
+    execute db "INSERT INTO search_index(entity_type,entity_id,title,body) VALUES ('issue',?,?,?)"
+      [SqlText issueA, SqlText "Add auth middleware", SqlText ("See " <> docAPath <> " and self aaaa1111.")]
+    execute db "INSERT INTO search_index(entity_type,entity_id,title,body) VALUES ('issue',?,?,?)"
+      [SqlText issueB, SqlText "Scalarization runtime pass", SqlText "Follow-up on aaaa1111 after review."]
+    execute db "INSERT INTO search_index(entity_type,entity_id,title,body) VALUES ('doc',?,?,?)"
+      [SqlText docA, SqlText "Access Control", SqlText "Spec for auth middleware."]
+    execute db "INSERT INTO search_index(entity_type,entity_id,title,body) VALUES ('doc',?,?,?)"
+      [SqlText docB, SqlText "Runtime Overview", SqlText ("References " <> docAPath <> " and issue " <> Text.take 8 issueA <> ".")]
+
+    -- Backlinks for docA: mentioned by issueA (description & 1 comment), issueB (comment), and docB (document); excludes docA itself
+    docBacklinks <- findBacklinks db "doc" docA (Just docAPath)
+    assertEqual "doc backlink count" 3 (length docBacklinks)
+    assert "issueA deduplicates body + comment mention"
+      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueA && wh == "description & 1 comment"; _ -> False) docBacklinks)
+    assert "issueB comment mention found"
+      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueB && wh == "comment"; _ -> False) docBacklinks)
+    assert "docB document mention found"
+      (any (\case DocBacklink did _ _ _ _ _ -> did == docB; _ -> False) docBacklinks)
+
+    -- Backlinks for issueA: mentioned by issueB and docB, NOT by issueA itself
+    issueBacklinks <- findBacklinks db "issue" issueA Nothing
+    assertEqual "issue backlink count (self excluded)" 2 (length issueBacklinks)
+    assert "issueA does not self-backlink"
+      (not (any (\case IssueBacklink iid _ _ _ _ _ _ -> iid == issueA; _ -> False) issueBacklinks))
+
+    -- Global quick-jump search (/api/search)
+    let repoMd = ["README.md", "docs/plans/scalarization_review.md"]
+    emptyRes <- searchWorkspaceResults repo db repoMd ""
+    assert "empty search returns default jump suggestions" (length emptyRes >= 4)
+    scalarRes <- searchWorkspaceResults repo db repoMd "scalar"
+    assert "search finds matching issue" (any (\v -> jsonField "kind" v == Just (Aeson.String "issue") && jsonField "id" v == Just (Aeson.String issueB)) scalarRes)
+    assert "search finds matching repo markdown file" (any (\v -> jsonField "kind" v == Just (Aeson.String "file") && jsonField "id" v == Just (Aeson.String "docs/plans/scalarization_review.md")) scalarRes)
+    tagRes <- searchWorkspaceResults repo db repoMd "#sec"
+    assert "search finds matching tag with leading #" (any (\v -> jsonField "kind" v == Just (Aeson.String "tag") && jsonField "id" v == Just (Aeson.String "security")) tagRes)
+    docRes <- searchWorkspaceResults repo db repoMd "access-control"
+    assert "search finds matching gremlin doc" (any (\v -> jsonField "kind" v == Just (Aeson.String "doc") && jsonField "id" v == Just (Aeson.String docA)) docRes)
+    commitRes <- searchWorkspaceResults repo db repoMd realShortSha
+    assert "search resolves verified commit SHA" (any (\v -> jsonField "kind" v == Just (Aeson.String "commit") && jsonField "id" v == Just (Aeson.String realFullSha)) commitRes)
+
 
 
 

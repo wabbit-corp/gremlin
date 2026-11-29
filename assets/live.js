@@ -85,6 +85,14 @@
       setNavOpen(!document.body.classList.contains('nav-open'));
       return;
     }
+    if (event.target.closest('.cmd-palette-btn')) {
+      openPalette('jump');
+      return;
+    }
+    if (event.target.id === 'cmd-palette') {
+      closePalette();
+      return;
+    }
     if (event.target.closest('.kbd-help-btn')) {
       const modal = document.getElementById('kbd-modal');
       setKbdModal(modal ? modal.hidden : false);
@@ -97,8 +105,26 @@
     if (!event.target.closest('.repo-switcher')) closeSwitcher(false);
   });
   document.addEventListener('keydown', event => {
+    const keyLower = event.key.toLowerCase();
+    const palette = document.getElementById('cmd-palette');
+    const paletteOpen = palette && !palette.hidden;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+      if (keyLower === 'k') {
+        event.preventDefault();
+        if (paletteOpen && paletteMode === 'commands') closePalette();
+        else openPalette('commands');
+        return;
+      }
+      if (keyLower === 'p' && !(paletteOpen && event.ctrlKey && !event.metaKey)) {
+        event.preventDefault();
+        if (paletteOpen && paletteMode === 'jump') closePalette();
+        else openPalette('jump');
+        return;
+      }
+    }
     if (event.key === 'Escape') {
       hidePreview();
+      if (paletteOpen) { closePalette(); return; }
       const modal = document.getElementById('kbd-modal');
       if (modal && !modal.hidden) { setKbdModal(false); return; }
       if (document.body.classList.contains('nav-open')) { setNavOpen(false); return; }
@@ -188,6 +214,7 @@
     const keepAttribute = name =>
       (current.matches('details') && name === 'open') ||
       (current.matches('#kbd-modal') && name === 'hidden') ||
+      (current.matches('#cmd-palette') && name === 'hidden') ||
       (current.matches('#hover-preview') && (name === 'hidden' || name === 'style')) ||
       (current.matches('textarea') && name === 'style') ||
       (current.matches('input[type=hidden][name=action_id]') && name === 'value');
@@ -202,7 +229,9 @@
     }
     // Browser-owned textarea state includes the draft, caret, IME composition,
     // undo stack and manual size; never rewrite it from the empty template.
-    if (!current.matches('textarea') || !editable(current)) patchChildren(current, incoming);
+    // Also preserve an open quick-jump palette so SSE refreshes never wipe active search.
+    if ((!current.matches('textarea') || !editable(current)) &&
+        !(current.matches('#cmd-palette') && !current.hidden)) patchChildren(current, incoming);
     if (value !== undefined && current.value !== value) current.value = value;
     if (current.matches('input[type=checkbox]:disabled')) current.checked = incoming.checked;
   }
@@ -256,6 +285,232 @@
       setTimeout(() => node.classList.remove('live-changed'), 2500);
     }
   }
+  // Global Cmd+P (Quick Jump) and Cmd+K (Commands & Shortcuts) palette.
+  let paletteTimer, paletteCtrl, paletteItems = [], paletteIndex = 0, palettePrevFocus = null, paletteMode = 'jump';
+
+  function buildCommandItems() {
+    const items = [];
+    items.push({kind: 'action', id: 'jump', title: 'Quick jump to issue, doc, file, tag, or commit', subtitle: 'Search workspace', shortcut: '⌘P', run: () => openPalette('jump')});
+    items.push({kind: 'action', id: 'new', title: 'Create new issue', subtitle: '/new', shortcut: 'n', href: '/new'});
+    if (document.getElementById('list-filter-q')) {
+      items.push({kind: 'action', id: 'filter', title: 'Focus filter input', subtitle: 'Filter issues on this page', shortcut: '/', run: () => { const s = document.getElementById('list-filter-q'); if (s) { s.focus(); s.select(); } }});
+    }
+    if (document.getElementById('comment-body')) {
+      items.push({kind: 'action', id: 'comment', title: 'Focus comment box', subtitle: 'Respond on this issue', shortcut: 'c', run: () => document.getElementById('comment-body')?.focus()});
+    }
+    const headerCopy = document.querySelector('.record-header .copy-btn');
+    if (headerCopy) {
+      items.push({kind: 'action', id: 'copy', title: headerCopy.title || 'Copy ID / path', subtitle: headerCopy.dataset.copy || '', run: () => headerCopy.click()});
+    }
+    items.push({kind: 'action', id: 'theme', title: dark() ? 'Switch to light theme' : 'Switch to dark theme', subtitle: 'Toggle appearance', run: () => document.querySelector('.theme-toggle')?.click()});
+    items.push({kind: 'action', id: 'repo-switch', title: 'Switch watched repository', subtitle: 'Open repository menu', run: () => { const sw = document.querySelector('.repo-switcher'); if (sw) { sw.open = true; sw.querySelector('summary')?.focus(); } }});
+    items.push({kind: 'nav', id: 'nav-open', title: 'Go to Open work', subtitle: '/', href: '/'});
+    items.push({kind: 'nav', id: 'nav-decisions', title: 'Go to Decisions', subtitle: '/decisions', href: '/decisions'});
+    items.push({kind: 'nav', id: 'nav-backlog', title: 'Go to Backlog', subtitle: '/?view=backlog', href: '/?view=backlog'});
+    items.push({kind: 'nav', id: 'nav-all', title: 'Go to All issues', subtitle: '/?view=all', href: '/?view=all'});
+    items.push({kind: 'nav', id: 'nav-archived', title: 'Go to Archived', subtitle: '/?view=archived', href: '/?view=archived'});
+    items.push({kind: 'nav', id: 'nav-health', title: 'Go to Dependency health', subtitle: '/health', href: '/health'});
+    items.push({kind: 'nav', id: 'nav-docs', title: 'Go to Documents', subtitle: '/docs', href: '/docs'});
+    items.push({kind: 'nav', id: 'nav-repo', title: 'Go to Repo & trust', subtitle: '/repo', href: '/repo'});
+    if (document.querySelector('#main .issue-card')) {
+      items.push({kind: 'shortcut', id: 'kbd-jk', title: 'Move selection down / up in issue list', subtitle: 'Keyboard shortcut', shortcut: 'j / k', run: () => moveCardFocus(1)});
+      items.push({kind: 'shortcut', id: 'kbd-enter', title: 'Open selected issue', subtitle: 'Keyboard shortcut', shortcut: 'Enter', run: () => document.querySelector('#main .issue-card.kbd-focus h3 a')?.click()});
+    }
+    items.push({kind: 'shortcut', id: 'kbd-help', title: 'Show keyboard shortcuts cheatsheet', subtitle: 'All shortcuts', shortcut: '?', run: () => setKbdModal(true)});
+    return items;
+  }
+
+  function filterCommands(query) {
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const all = buildCommandItems();
+    if (!terms.length) return all;
+    return all.filter(item => {
+      const hay = ((item.title || '') + ' ' + (item.subtitle || '') + ' ' + (item.shortcut || '')).toLowerCase();
+      return terms.every(t => hay.includes(t));
+    });
+  }
+
+  function openPalette(mode) {
+    const palette = document.getElementById('cmd-palette');
+    const input = document.getElementById('cmd-palette-input');
+    if (!palette || !input) return;
+    hidePreview();
+    paletteMode = mode === 'commands' ? 'commands' : 'jump';
+    if (palette.hidden) palettePrevFocus = document.activeElement;
+    palette.hidden = false;
+    input.value = '';
+    input.placeholder = paletteMode === 'commands'
+      ? 'Type a command or shortcut… (or press ⌘P to quick-jump)'
+      : 'Jump to issue, doc, file, tag, or commit… (type > for commands)';
+    paletteIndex = 0;
+    input.focus();
+    if (paletteMode === 'commands') renderPaletteResults(filterCommands(''), '');
+    else void fetchPaletteResults('');
+  }
+
+  function closePalette() {
+    const palette = document.getElementById('cmd-palette');
+    if (!palette || palette.hidden) return;
+    clearTimeout(paletteTimer);
+    paletteCtrl?.abort();
+    paletteCtrl = undefined;
+    palette.hidden = true;
+    if (palettePrevFocus?.isConnected) palettePrevFocus.focus({preventScroll: true});
+    palettePrevFocus = null;
+  }
+
+  function paletteHref(rawHref) {
+    const repo = metadata.dataset.repository;
+    if (!repo) return rawHref;
+    const url = new URL(rawHref, location.href);
+    url.searchParams.set('repo', repo);
+    return url.pathname + url.search + url.hash;
+  }
+
+  function runPaletteItem(item, newTab) {
+    if (!item) return;
+    if (typeof item.run === 'function') {
+      const runFn = item.run;
+      closePalette();
+      runFn();
+      return;
+    }
+    if (!item.href) return;
+    const dest = paletteHref(item.href);
+    if (newTab) {
+      window.open(dest, '_blank', 'noopener');
+      closePalette();
+    } else {
+      closePalette();
+      location.href = dest;
+    }
+  }
+
+  function renderPaletteResults(items, query) {
+    const list = document.getElementById('cmd-palette-results');
+    if (!list) return;
+    paletteItems = items;
+    paletteIndex = items.length ? Math.min(paletteIndex, items.length - 1) : 0;
+    list.replaceChildren();
+    if (!items.length) {
+      const li = document.createElement('li');
+      li.className = 'cmd-palette-empty';
+      li.textContent = paletteMode === 'commands'
+        ? 'No matching commands or shortcuts.'
+        : (query ? 'No matching issues, documents, files, tags, or commits.' : 'Type to search issues, documents, files, tags, or commits.');
+      list.append(li);
+      return;
+    }
+    const kindLabels = {doc: 'Doc', file: 'File', commit: 'Commit', tag: 'Tag', issue: 'Issue', action: 'Action', nav: 'View', shortcut: 'Key'};
+    items.forEach((item, idx) => {
+      const li = document.createElement('li');
+      li.className = 'cmd-palette-item' + (idx === paletteIndex ? ' active' : '');
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', idx === paletteIndex ? 'true' : 'false');
+      const a = document.createElement('a');
+      a.href = item.href ? paletteHref(item.href) : '#';
+      a.addEventListener('mouseenter', () => setPaletteIndex(idx, false));
+      a.addEventListener('click', event => {
+        if (typeof item.run === 'function') {
+          event.preventDefault();
+          runPaletteItem(item, false);
+        }
+      });
+      const badge = document.createElement('span');
+      if (item.kind === 'issue' && item.status_label) {
+        badge.className = 'status status-' + (item.status_class || 'backlog');
+        badge.textContent = item.status_label;
+      } else {
+        badge.className = 'cmd-palette-kind kind-' + (item.kind || 'doc');
+        badge.textContent = kindLabels[item.kind] || 'Item';
+      }
+      const main = document.createElement('span');
+      main.className = 'cmd-palette-main';
+      const title = document.createElement('span');
+      title.className = 'cmd-palette-title';
+      title.textContent = item.title || item.id;
+      main.append(title);
+      if (item.subtitle) {
+        const sub = document.createElement('span');
+        sub.className = 'cmd-palette-sub';
+        sub.textContent = item.subtitle;
+        main.append(sub);
+      }
+      if (item.shortcut) {
+        const kbd = document.createElement('kbd');
+        kbd.className = 'cmd-palette-code';
+        kbd.textContent = item.shortcut;
+        a.append(badge, main, kbd);
+      } else {
+        const code = document.createElement('code');
+        code.className = 'cmd-palette-code';
+        code.textContent = item.short_id || '';
+        a.append(badge, main, code);
+      }
+      li.append(a);
+      list.append(li);
+    });
+  }
+
+  function setPaletteIndex(nextIdx, scroll) {
+    const list = document.getElementById('cmd-palette-results');
+    if (!list || !paletteItems.length) return;
+    paletteIndex = (nextIdx + paletteItems.length) % paletteItems.length;
+    const rows = [...list.querySelectorAll('.cmd-palette-item')];
+    rows.forEach((row, i) => {
+      row.classList.toggle('active', i === paletteIndex);
+      row.setAttribute('aria-selected', i === paletteIndex ? 'true' : 'false');
+    });
+    if (scroll && rows[paletteIndex]) rows[paletteIndex].scrollIntoView({block: 'nearest'});
+  }
+
+  async function fetchPaletteResults(query) {
+    paletteCtrl?.abort();
+    paletteCtrl = new AbortController();
+    const params = new URLSearchParams({q: query});
+    if (metadata.dataset.repository) params.set('repo', metadata.dataset.repository);
+    try {
+      const res = await fetch('/api/search?' + params, {credentials: 'same-origin', signal: paletteCtrl.signal});
+      if (!res.ok) return;
+      const data = await res.json();
+      const input = document.getElementById('cmd-palette-input');
+      if (!input || paletteMode !== 'jump' || input.value.trim() !== query.trim()) return;
+      paletteIndex = 0;
+      renderPaletteResults(data.results || [], query);
+    } catch {
+      // Aborted or offline
+    }
+  }
+
+  document.addEventListener('input', event => {
+    if (event.target.id !== 'cmd-palette-input') return;
+    const q = event.target.value;
+    clearTimeout(paletteTimer);
+    if (paletteMode === 'commands' || q.startsWith('>')) {
+      const cmdQ = q.startsWith('>') ? q.slice(1) : q;
+      paletteIndex = 0;
+      renderPaletteResults(filterCommands(cmdQ), cmdQ);
+      return;
+    }
+    paletteTimer = setTimeout(() => void fetchPaletteResults(q), 80);
+  });
+
+  document.addEventListener('keydown', event => {
+    if (event.target.id !== 'cmd-palette-input') return;
+    if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
+      event.preventDefault();
+      setPaletteIndex(paletteIndex + 1, true);
+    } else if (event.key === 'ArrowUp' || (event.ctrlKey && event.key.toLowerCase() === 'p')) {
+      event.preventDefault();
+      setPaletteIndex(paletteIndex - 1, true);
+    } else if (event.key === 'Enter') {
+      const active = paletteItems[paletteIndex];
+      if (!active) return;
+      event.preventDefault();
+      runPaletteItem(active, event.metaKey || event.ctrlKey);
+    }
+  });
+
   // Hover preview cards for Gremlin issue/doc/commit/file links and tags.
   const previewCache = new Map();
   let previewShowTimer, previewHideTimer, previewAnchor, previewFetchCtrl;
@@ -263,7 +518,7 @@
 
   function previewTargetFor(link) {
     if (!link || !link.matches('a[href]')) return null;
-    if (link.closest('.nav-link, .breadcrumb, .repo-switcher, .issue-card h3, .jump-bar, .hover-preview')) return null;
+    if (link.closest('.nav-link, .breadcrumb, .repo-switcher, .issue-card h3, .jump-bar, .hover-preview, .cmd-palette')) return null;
     let url;
     try { url = new URL(link.getAttribute('href'), location.href); } catch { return null; }
     if (url.origin !== location.origin) return null;
