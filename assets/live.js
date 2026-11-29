@@ -57,6 +57,30 @@
     target && (target.matches('input, textarea, select') || target.isContentEditable);
 
   document.addEventListener('click', event => {
+    const copyBtn = event.target.closest('.copy-btn');
+    if (copyBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      const text = copyBtn.dataset.copy || '';
+      if (text && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(text).then(() => {
+          const prev = copyBtn.textContent;
+          copyBtn.textContent = '✓';
+          copyBtn.classList.add('copied');
+          setTimeout(() => { copyBtn.textContent = prev; copyBtn.classList.remove('copied'); }, 1400);
+        }).catch(() => {});
+      }
+      return;
+    }
+    const treeBtn = event.target.closest('.tree-toggle-btn');
+    if (treeBtn) {
+      const section = treeBtn.closest('.document-section');
+      const expand = treeBtn.dataset.treeAction === 'expand';
+      if (section) {
+        for (const details of section.querySelectorAll('.document-tree details')) details.open = expand;
+      }
+      return;
+    }
     if (event.target.closest('.nav-toggle-btn')) {
       setNavOpen(!document.body.classList.contains('nav-open'));
       return;
@@ -74,6 +98,7 @@
   });
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
+      hidePreview();
       const modal = document.getElementById('kbd-modal');
       if (modal && !modal.hidden) { setKbdModal(false); return; }
       if (document.body.classList.contains('nav-open')) { setNavOpen(false); return; }
@@ -119,7 +144,7 @@
       const url = new URL(href, base);
       if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/file' ||
           url.pathname === '/docs' || url.pathname === '/decisions' || url.pathname === '/health' ||
-          url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc)\//.test(url.pathname))) {
+          url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc|commit)\//.test(url.pathname))) {
         url.searchParams.set('repo', repository);
         link.setAttribute('href', url.pathname + url.search + url.hash);
       }
@@ -163,6 +188,7 @@
     const keepAttribute = name =>
       (current.matches('details') && name === 'open') ||
       (current.matches('#kbd-modal') && name === 'hidden') ||
+      (current.matches('#hover-preview') && (name === 'hidden' || name === 'style')) ||
       (current.matches('textarea') && name === 'style') ||
       (current.matches('input[type=hidden][name=action_id]') && name === 'value');
     const value = editable(current) ? current.value : undefined;
@@ -230,7 +256,206 @@
       setTimeout(() => node.classList.remove('live-changed'), 2500);
     }
   }
+  // Hover preview cards for Gremlin issue/doc/commit/file links and tags.
+  const previewCache = new Map();
+  let previewShowTimer, previewHideTimer, previewAnchor, previewFetchCtrl;
+  const previewEl = () => document.getElementById('hover-preview');
+
+  function previewTargetFor(link) {
+    if (!link || !link.matches('a[href]')) return null;
+    if (link.closest('.nav-link, .breadcrumb, .repo-switcher, .issue-card h3, .jump-bar, .hover-preview')) return null;
+    let url;
+    try { url = new URL(link.getAttribute('href'), location.href); } catch { return null; }
+    if (url.origin !== location.origin) return null;
+    // Tag pills & sidebar tag filters
+    if (link.matches('.tag-pill, .tag-filter')) {
+      const tag = url.searchParams.get('tag');
+      if (tag) return {kind: 'tag', id: tag, repo: url.searchParams.get('repo') || metadata.dataset.repository || ''};
+      return null;
+    }
+    const repo = url.searchParams.get('repo') || metadata.dataset.repository || '';
+    const samePage = url.pathname === location.pathname && (url.pathname !== '/file' || url.searchParams.get('path') === new URL(location.href).searchParams.get('path'));
+    if (samePage) return null;
+    const issueMatch = url.pathname.match(/^\/issue\/([^/]+)$/);
+    if (issueMatch) return {kind: 'issue', id: decodeURIComponent(issueMatch[1]), repo};
+    const docMatch = url.pathname.match(/^\/doc\/([^/]+)$/);
+    if (docMatch) return {kind: 'doc', id: decodeURIComponent(docMatch[1]), repo};
+    const commitMatch = url.pathname.match(/^\/commit\/([^/]+)$/);
+    if (commitMatch) return {kind: 'commit', id: decodeURIComponent(commitMatch[1]), repo};
+    if (url.pathname === '/file' && url.searchParams.get('path') && !url.searchParams.get('ref') && !url.searchParams.get('worktree')) {
+      return {kind: 'file', id: url.searchParams.get('path'), repo};
+    }
+    return null;
+  }
+
+  function restoreAnchorTitle(anchor) {
+    if (anchor && anchor.dataset.savedTitle !== undefined) {
+      anchor.setAttribute('title', anchor.dataset.savedTitle);
+      delete anchor.dataset.savedTitle;
+    }
+  }
+
+  function hidePreview() {
+    clearTimeout(previewShowTimer);
+    clearTimeout(previewHideTimer);
+    previewFetchCtrl?.abort();
+    previewFetchCtrl = undefined;
+    restoreAnchorTitle(previewAnchor);
+    previewAnchor = null;
+    const el = previewEl();
+    if (el) el.hidden = true;
+  }
+
+  function elText(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function renderPreviewContent(el, data) {
+    el.replaceChildren();
+    const head = elText('div', 'hover-preview-head');
+    if (data.kind === 'issue') {
+      if (data.status_label) head.append(elText('span', 'status status-' + (data.status_class || 'backlog'), data.status_label));
+      if (data.archived) head.append(elText('span', 'status status-archived', 'Archived'));
+      if (data.short_id) head.append(elText('code', '', data.short_id));
+      if (data.updated_at) head.append(elText('span', '', data.updated_at));
+      el.append(head);
+      el.append(elText('p', 'hover-preview-title', data.title || data.id));
+      if (data.excerpt) el.append(elText('p', 'hover-preview-excerpt', data.excerpt));
+      const meta = elText('div', 'hover-preview-meta');
+      for (const claim of (data.claims || [])) {
+        const chip = elText('span', 'card-chip chip-claim');
+        chip.append(elText('span', 'claim-dot'), document.createTextNode(claim));
+        meta.append(chip);
+      }
+      for (const tag of (data.tags || []).slice(0, 5)) meta.append(elText('span', 'tag-pill', tag));
+      if (meta.childNodes.length) el.append(meta);
+    } else if (data.kind === 'doc') {
+      head.append(elText('span', 'hover-preview-eyebrow', 'Project memory'));
+      if (data.short_id) head.append(elText('code', '', data.short_id));
+      if (data.updated_at) head.append(elText('span', '', data.updated_at));
+      el.append(head);
+      el.append(elText('p', 'hover-preview-title', data.title || data.path));
+      if (data.path) el.append(elText('p', 'hover-preview-path', data.path));
+      if (data.excerpt) el.append(elText('p', 'hover-preview-excerpt', data.excerpt));
+    } else if (data.kind === 'commit') {
+      head.append(elText('span', 'hover-preview-eyebrow', 'Commit'));
+      if (data.short_id) head.append(elText('code', '', data.short_id));
+      if (data.date) head.append(elText('span', '', data.date));
+      el.append(head);
+      el.append(elText('p', 'hover-preview-title', data.title || data.short_id));
+      if (data.author) el.append(elText('p', 'hover-preview-path', 'by ' + data.author));
+      if (data.excerpt) el.append(elText('p', 'hover-preview-excerpt', data.excerpt));
+    } else if (data.kind === 'file') {
+      const label = data.missing ? 'Not in checkout' : (data.gitignored ? 'Local file (gitignored)' : 'Repository file');
+      head.append(elText('span', 'hover-preview-eyebrow', label));
+      el.append(head);
+      el.append(elText('p', 'hover-preview-title', data.title || data.path));
+      if (data.path) el.append(elText('p', 'hover-preview-path', data.path));
+      if (data.excerpt) el.append(elText('p', 'hover-preview-excerpt', data.excerpt));
+    } else if (data.kind === 'tag') {
+      head.append(elText('span', 'hover-preview-eyebrow', 'Tag'));
+      const counts = (data.open_count ?? 0) + ' open' + (data.total_count > data.open_count ? ' · ' + data.total_count + ' total' : '');
+      head.append(elText('span', '', counts));
+      el.append(head);
+      el.append(elText('p', 'hover-preview-title', '#' + (data.title || data.id)));
+      if (data.issues && data.issues.length) {
+        const list = elText('ul', 'hover-preview-list');
+        for (const item of data.issues) {
+          const li = document.createElement('li');
+          li.append(elText('span', 'status status-' + (item.status_class || 'backlog'), item.status_label || item.status));
+          li.append(elText('span', '', item.title || item.short_id));
+          list.append(li);
+        }
+        el.append(list);
+      } else {
+        el.append(elText('p', 'hover-preview-excerpt', 'No active issues with this tag.'));
+      }
+    }
+  }
+
+  function positionPreview(el, anchor) {
+    el.style.left = '-9999px';
+    el.style.top = '-9999px';
+    el.hidden = false;
+    const box = anchor.getBoundingClientRect();
+    const card = el.getBoundingClientRect();
+    const margin = 12;
+    let left = box.left;
+    if (left + card.width > window.innerWidth - margin) left = window.innerWidth - card.width - margin;
+    if (left < margin) left = margin;
+    let top = box.bottom + 8;
+    if (top + card.height > window.innerHeight - margin && box.top - card.height - 8 >= margin) {
+      top = box.top - card.height - 8;
+    }
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+  }
+
+  async function showPreview(anchor, target) {
+    const el = previewEl();
+    if (!el || !anchor.isConnected) return;
+    const cacheKey = target.repo + '|' + target.kind + '|' + target.id;
+    let data = previewCache.get(cacheKey);
+    if (!data) {
+      previewFetchCtrl?.abort();
+      previewFetchCtrl = new AbortController();
+      const params = new URLSearchParams({kind: target.kind, id: target.id});
+      if (target.repo) params.set('repo', target.repo);
+      try {
+        const res = await fetch('/api/preview?' + params, {credentials: 'same-origin', signal: previewFetchCtrl.signal});
+        if (!res.ok) return;
+        data = await res.json();
+        previewCache.set(cacheKey, data);
+      } catch {
+        return;
+      }
+    }
+    if (previewAnchor !== anchor || !anchor.isConnected) return;
+    if (anchor.hasAttribute('title')) {
+      anchor.dataset.savedTitle = anchor.getAttribute('title');
+      anchor.removeAttribute('title');
+    }
+    renderPreviewContent(el, data);
+    positionPreview(el, anchor);
+  }
+
+  document.addEventListener('mouseover', event => {
+    const el = previewEl();
+    if (el && event.target.closest('#hover-preview')) {
+      clearTimeout(previewHideTimer);
+      return;
+    }
+    const link = event.target.closest('a[href]');
+    const target = previewTargetFor(link);
+    if (!target) return;
+    clearTimeout(previewHideTimer);
+    if (previewAnchor === link && el && !el.hidden) return;
+    restoreAnchorTitle(previewAnchor);
+    previewAnchor = link;
+    clearTimeout(previewShowTimer);
+    previewShowTimer = setTimeout(() => void showPreview(link, target), 200);
+  });
+
+  document.addEventListener('mouseout', event => {
+    const fromLink = event.target.closest('a[href]');
+    const fromCard = event.target.closest('#hover-preview');
+    if (!fromLink && !fromCard) return;
+    const to = event.relatedTarget;
+    if (to && (to.closest?.('#hover-preview') || (previewAnchor && to.closest?.('a[href]') === previewAnchor))) return;
+    clearTimeout(previewShowTimer);
+    clearTimeout(previewHideTimer);
+    previewHideTimer = setTimeout(hidePreview, 180);
+  });
+
+  window.addEventListener('scroll', hidePreview, {passive: true});
+  document.addEventListener('click', hidePreview, true);
+
   function refreshPage(incoming, quiet) {
+    hidePreview();
+    previewCache.clear();
     changed.clear();
     const focused = document.activeElement;
     const caret = focused && typeof focused.selectionStart === 'number'

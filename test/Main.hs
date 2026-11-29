@@ -31,7 +31,10 @@ import Gremlin.Trust
 import Gremlin.TUI
 import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
-import Gremlin.Web (renderMarkdown)
+import Gremlin.Web (CommitSummary (..), GitFileHistory (..), LinkedWorktree (..),
+  MarkdownLinkResolver (..), RefTarget (..), defaultMarkdownLink, findPathInGitHistory,
+  findPathInLocalBranches, listLinkedWorktrees, renderMarkdown, renderMarkdownWith,
+  resolveCommitSummaries)
 import Gremlin.Watch
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -89,6 +92,7 @@ main = do
     , ("version has no initialization side effects", testVersionIsReadOnly)
     , ("outside-repository diagnostics", testOutsideRepository)
     , ("safe Markdown rendering", testMarkdown)
+    , ("web autolinks (URLs, issue/doc hashes, gremlin paths, commits)", testWebAutolinksAndCommits)
     , ("repository config and key versioning", testConfigAndVersioning)
     , ("dependency health, why, impact, bulk JSON, and mutation checks", testDependencyHealthAndMutations)
     , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
@@ -2187,4 +2191,144 @@ testDependencyHealthScale = do
       mutMs = realToFrac (diffUTCTime t2 t1) * (1000 :: Double)
   assert ("2000-issue health analysis under 500ms (got " <> show fullMs <> "ms)") (fullMs < 500)
   assert ("2000-issue mutation check under 100ms (got " <> show mutMs <> "ms)") (mutMs < 100)
+
+testWebAutolinksAndCommits :: IO ()
+testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
+  -- 1. Commit resolution on a scratch Git repo (includes real commits, excludes Gremlin internal event commits & missing hashes)
+  callProcess "git" ["-C", directory, "init", "-q"]
+  callProcess "git" ["-C", directory, "config", "user.name", "Tester"]
+  callProcess "git" ["-C", directory, "config", "user.email", "tester@example.com"]
+  writeFile (directory </> "README.md") "# Demo\n"
+  callProcess "git" ["-C", directory, "add", "README.md"]
+  callProcess "git" ["-C", directory, "commit", "-q", "-m", "Add demo readme"]
+  repo <- discoverRepository (Just directory)
+  realFullSha <- Text.strip <$> gitText repo ["rev-parse", "HEAD"]
+  let realShortSha = Text.take 8 realFullSha
+  internalSha <- writeRefDocument repo "refs/gremlin/data/test" "{}"
+  let internalShort = Text.take 8 internalSha
+  resolved <- resolveCommitSummaries repo [realShortSha, realFullSha, internalShort, internalSha, "deadbeef"]
+  assertEqual "short real commit resolves" (Just (CommitSummary realFullSha "Add demo readme")) (Map.lookup realShortSha resolved)
+  assertEqual "full real commit resolves" (Just (CommitSummary realFullSha "Add demo readme")) (Map.lookup realFullSha resolved)
+  assertEqual "internal gremlin event commit is excluded" Nothing (Map.lookup internalShort resolved)
+  assertEqual "internal gremlin event full SHA is excluded" Nothing (Map.lookup internalSha resolved)
+  assertEqual "missing hex token is excluded" Nothing (Map.lookup "deadbeef" resolved)
+
+  -- 2. Markdown autolink rendering for bare URLs, issue/doc hashes, gremlin:/ paths, repo Markdown files, and commits
+  let issueId = "29eb6475111122223333444455556666"
+      docId = "888a9a5af765008a0e8da971c1d84818"
+      resolver = defaultMarkdownLink
+        { mdRefPrefixes = Map.fromList
+            [ (Text.take 8 issueId, IssueRef issueId "Auth middleware")
+            , (Text.take 8 docId, DocRef docId "Access Control" "gremlin:/research/access-control.md")
+            ]
+        , mdDocPaths = Map.fromList
+            [ ("gremlin:/research/access-control.md", (docId, "Access Control"))
+            ]
+        , mdRepoMarkdown = Set.fromList ["docs/guide.md", "README.md"]
+        , mdCommits = resolved
+        , mdAutolinks = True
+        }
+      sample = Text.unlines
+        [ "Saved comparison in gremlin:/research/access-control.md (document 888a9a5af765008a0e8da971c1d84818)."
+        , "Also check `gremlin:/research/access-control.md#enforcement`, `888a9a5a`, `29eb6475`, and gremlin:29eb6475."
+        , "See docs/guide.md#install and `README.md`, but not src/Main.hs:42."
+        , "External URLs: https://example.test/docs. (and https://en.wikipedia.org/wiki/Foo_(bar))."
+        , "Implemented in " <> realShortSha <> " and `" <> realFullSha <> "`; ignore deadbeef and " <> internalShort <> "."
+        , "No nested links: [see 29eb6475 and https://example.test](https://outer.test)."
+        ]
+      rendered = renderMarkdownWith resolver sample
+      has needle = Text.isInfixOf needle rendered
+  assert ("bare gremlin:/ path links to doc: " <> Text.unpack rendered)
+    (has ("<a class='doc-ref-link' href='/doc/" <> docId <> "' title='Document: Access Control'><code>gremlin:/research/access-control.md</code></a>"))
+  assert "bare doc full hash links to doc"
+    (has ("href='/doc/" <> docId <> "' title='Document: Access Control (gremlin:/research/access-control.md)'><code>888a9a5af765008a0e8da971c1d84818</code></a>"))
+  assert "backticked gremlin:/ path with fragment links to doc"
+    (has ("href='/doc/" <> docId <> "#enforcement' title='Document: Access Control'><code>gremlin:/research/access-control.md#enforcement</code></a>"))
+  assert "backticked short doc hash links to doc"
+    (has ("href='/doc/" <> docId <> "' title='Document: Access Control (gremlin:/research/access-control.md)'><code>888a9a5a</code></a>"))
+  assert "backticked short issue hash links to issue"
+    (has ("href='/issue/" <> issueId <> "' title='Issue: Auth middleware'><code>29eb6475</code></a>"))
+  assert "bare gremlin:<hash> links to issue"
+    (has ("href='/issue/" <> issueId <> "' title='Issue: Auth middleware'><code>gremlin:29eb6475</code></a>"))
+  assert "bare repo Markdown path with fragment links to /file"
+    (has "href='/file?path=docs%2Fguide.md#install' title='Repository file: docs/guide.md'><code>docs/guide.md#install</code></a>")
+  assert "backticked repo Markdown path links to /file"
+    (has "href='/file?path=README.md' title='Repository file: README.md'><code>README.md</code></a>")
+  assert "non-Markdown source path is not autolinked"
+    (not (has "href='/file?path=src"))
+  assert "bare URL trims trailing period"
+    (has "<a href='https://example.test/docs' rel='noreferrer' target='_blank'>https://example.test/docs</a>.")
+  assert "bare URL preserves balanced parens and trims outer paren+period"
+    (has "<a href='https://en.wikipedia.org/wiki/Foo_(bar)' rel='noreferrer' target='_blank'>https://en.wikipedia.org/wiki/Foo_(bar)</a>).")
+  assert "bare verified commit SHA links to /commit"
+    (has ("<a class='commit-ref-link' href='/commit/" <> realFullSha <> "' title='Commit: Add demo readme'><code>" <> realShortSha <> "</code></a>"))
+  assert "backticked verified commit SHA links to /commit"
+    (has ("<a class='commit-ref-link' href='/commit/" <> realFullSha <> "' title='Commit: Add demo readme'><code>" <> realFullSha <> "</code></a>"))
+  assert "unknown hex token stays plain text"
+    (not (has "/commit/deadbeef") && has "ignore deadbeef")
+  assert "internal gremlin commit SHA stays plain text"
+    (not (has ("/commit/" <> internalSha)))
+  assert "no nested <a> inside explicit Markdown link label"
+    (has "<a href='https://outer.test' rel='noreferrer' target='_blank'>see 29eb6475 and https://example.test</a>")
+
+  -- 3. Gremlin path fallback without scheme & missing-file-link styling
+  let resolverMissing = resolver
+        { mdLink = \t -> if t == "README.md" then Just "/file?path=README.md" else Nothing
+        , mdMissingFileLink = \t -> if t == "docs/missing.md" then Just ("/file?path=docs%2Fmissing.md", t) else Nothing
+        }
+      renderedMissing = renderMarkdownWith resolverMissing
+        "Check research/access-control.md and [plan](docs/missing.md)."
+  assert "bare path without gremlin:/ falls back to matching gremlin doc"
+    (Text.isInfixOf ("href='/doc/" <> docId <> "' title='Document: Access Control'><code>research/access-control.md</code></a>") renderedMissing)
+  assert "missing explicit markdown link gets missing-file-link class"
+    (Text.isInfixOf "<a class='missing-file-link' href='/file?path=docs%2Fmissing.md'" renderedMissing)
+
+  -- 4. Smart /file fallbacks: other local branch, git rename/delete history, and linked worktree discovery
+  -- 4a. File committed only on another local branch
+  callProcess "git" ["-C", directory, "checkout", "-q", "-b", "feat/plans"]
+  createDirectoryIfMissing True (directory </> "docs" </> "plans")
+  writeFile (directory </> "docs" </> "plans" </> "scalarization.md") "# Scalarization plan\n"
+  callProcess "git" ["-C", directory, "add", "docs/plans/scalarization.md"]
+  callProcess "git" ["-C", directory, "commit", "-q", "-m", "Add scalarization plan"]
+  callProcess "git" ["-C", directory, "checkout", "-q", "-"]
+  branchHits <- findPathInLocalBranches repo "docs/plans/scalarization.md"
+  assertEqual "file found on other local branch" ["feat/plans"] (map fst branchHits)
+
+  -- 4b. File renamed in Git history
+  writeFile (directory </> "old_note.md") "# Old Note\nLine 1\nLine 2\nLine 3\n"
+  callProcess "git" ["-C", directory, "add", "old_note.md"]
+  callProcess "git" ["-C", directory, "commit", "-q", "-m", "Add old note"]
+  callProcess "git" ["-C", directory, "mv", "old_note.md", "new_note.md"]
+  callProcess "git" ["-C", directory, "commit", "-q", "-m", "Rename old note"]
+  renameHist <- findPathInGitHistory repo "old_note.md"
+  case renameHist of
+    Just (HistoryRenamed _ _ _ newPath) -> assertEqual "rename target detected" "new_note.md" newPath
+    other -> ioError (userError ("expected HistoryRenamed, got: " <> show other))
+
+  -- 4c. File deleted in Git history
+  writeFile (directory </> "ephemeral.md") "# Ephemeral\n"
+  callProcess "git" ["-C", directory, "add", "ephemeral.md"]
+  callProcess "git" ["-C", directory, "commit", "-q", "-m", "Add ephemeral"]
+  callProcess "git" ["-C", directory, "rm", "-q", "ephemeral.md"]
+  callProcess "git" ["-C", directory, "commit", "-q", "-m", "Delete ephemeral"]
+  delHist <- findPathInGitHistory repo "ephemeral.md"
+  case delHist of
+    Just (HistoryDeleted _ _ _ subj) -> assertEqual "delete commit detected" "Delete ephemeral" subj
+    other -> ioError (userError ("expected HistoryDeleted, got: " <> show other))
+
+  -- 4d. Linked sibling worktree discovery (excludes current checkout, uses opaque key)
+  withScratch "web-worktree" $ \wtParent -> do
+    let wtDir = wtParent </> "wt-agent"
+    callProcess "git" ["-C", directory, "worktree", "add", "-q", wtDir, "feat/plans"]
+    wts <- listLinkedWorktrees repo
+    assertEqual "one sibling worktree discovered" 1 (length wts)
+    case wts of
+      [wt] -> do
+        assertEqual "worktree label" "wt-agent" (worktreeLabel wt)
+        assertEqual "worktree branch" (Just "feat/plans") (worktreeBranch wt)
+        assert "worktree key does not expose absolute path" (not ("/" `Text.isInfixOf` worktreeKey wt))
+      _ -> pure ()
+    callProcess "git" ["-C", directory, "worktree", "remove", "--force", wtDir]
+
+
 
