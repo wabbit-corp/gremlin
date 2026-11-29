@@ -54,6 +54,7 @@ import Gremlin.Config (ConfigEntry (..), RepoConfig (..), loadConfigEntries, loa
 import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event (decodeJsonStrict, rejectUnknownFields)
+import Gremlin.FileIndex (FileMention (..), isRepoMarkdownPath, queryFileMentions, refreshRepoFileIndex)
 import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), HealthReport (..),
   HealthSummary (..), WaitingOnUser (..), WhyDependency (..), WhyReport (..), analyzeHealth,
   computeUnblocksCounts, explainWhy, loadHealthGraphWithLeases, severityText)
@@ -146,6 +147,7 @@ data WatchedRepo = WatchedRepo
   , watchedVerifiedState :: !(MVar VerifiedLiveState)
   , watchedLeaseCache :: !LeaseCache
   , watchedFiles :: !RepositoryWatch
+  , watchedFileIndex :: !(MVar (Maybe (Integer, UTCTime)))
   }
 
 data DaemonFile = DaemonFile
@@ -437,16 +439,35 @@ watchedRepo validate validationRevision repo identity =
     verified <- newMVar (VerifiedLiveState refs validationKey context)
     leaseCache <- newLeaseCache
     files <- newRepositoryWatch
-    pure WatchedRepo
-      { watchedId = trustStateRepository (trustContextState context)
-      , watchedRepository = repo
-      , watchedIdentity = identity
-      , watchedValidation = validate
-      , watchedValidationRevision = validationRevision
-      , watchedVerifiedState = verified
-      , watchedLeaseCache = leaseCache
-      , watchedFiles = files
-      }
+    fileIdxState <- newMVar Nothing
+    let watched = WatchedRepo
+          { watchedId = trustStateRepository (trustContextState context)
+          , watchedRepository = repo
+          , watchedIdentity = identity
+          , watchedValidation = validate
+          , watchedValidationRevision = validationRevision
+          , watchedVerifiedState = verified
+          , watchedLeaseCache = leaseCache
+          , watchedFiles = files
+          , watchedFileIndex = fileIdxState
+          }
+    -- Warm up the local repo file mention index asynchronously so startup stays instant.
+    void $ forkIO $ void $ tryIOError $
+      withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Shared $ \_ ->
+        withLiveStateDatabase repo context $ \_ db -> ensureFileIndexFresh watched db
+    pure watched
+
+ensureFileIndexFresh :: WatchedRepo -> Database -> IO ()
+ensureFileIndexFresh watched database = do
+  gen <- watchGeneration (watchedFiles watched)
+  now <- getCurrentTime
+  void $ tryIOError $ modifyMVar_ (watchedFileIndex watched) $ \lastState ->
+    case lastState of
+      Just (lastGen, lastAt) | lastGen == gen && diffUTCTime now lastAt < 15 ->
+        pure lastState
+      _ -> do
+        _ <- refreshRepoFileIndex (watchedRepository watched) database
+        pure (Just (gen, now))
 
 application :: MVar (Map.Map Text WatchedRepo) -> Text -> Text -> Text -> IORef Revisions ->
   MVar Presence -> MVar (IO ()) -> WebValidation -> WebValidationRevision -> WebMutation -> Application
@@ -620,14 +641,17 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
   | rawPathInfo request == "/" = withLiveState selected (\_ refs database leases markdown ->
       dashboard repos repo database leases refs markdown revisionRef selectedId request) >>= respond
   | "/issue/" `BS.isPrefixOf` rawPathInfo request =
-      withLiveState selected (\_ refs database leases markdown ->
+      withLiveState selected (\_ refs database leases markdown -> do
+        ensureFileIndexFresh selected database
         issuePage repos csrfToken repo database leases refs markdown revisionRef selectedId
           (decodeRoutePath 7 request) Nothing) >>= respond
   | "/doc/" `BS.isPrefixOf` rawPathInfo request =
-      withLiveState selected (\_ refs database leases markdown ->
+      withLiveState selected (\_ refs database leases markdown -> do
+        ensureFileIndexFresh selected database
         documentPage repos repo database leases refs markdown revisionRef selectedId (decodeRoutePath 5 request)) >>= respond
   | "/commit/" `BS.isPrefixOf` rawPathInfo request =
-      withLiveState selected (\_ refs database leases markdown ->
+      withLiveState selected (\_ refs database leases markdown -> do
+        ensureFileIndexFresh selected database
         commitPage repos repo database leases refs markdown revisionRef selectedId (decodeRoutePath 8 request)) >>= respond
   | otherwise = withLiveState selected (\_ refs database leases markdown ->
       notFoundPage repos repo database leases refs markdown revisionRef selectedId) >>= respond
@@ -1583,11 +1607,13 @@ issuePage repos csrfToken repo database leases refs markdown revisionRef reposit
           body : [cBody | [_, SqlText cBody, _, _, _] <- comments]
         _ -> []
   workspace <- withResolvedCommits repo workspace0 commitTexts
-  backlinks <- case rows of
+  (backlinks, fileMentions) <- case rows of
     [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlNull, _, _, _]] ->
-      findBacklinks database "issue" issueId Nothing
-    _ -> pure []
-  let render status title = html status . page revision repositoryId title repos repo workspace NavRecord
+      (,) <$> findBacklinks database "issue" issueId Nothing
+          <*> queryFileMentions repo "issue" issueId
+    _ -> pure ([], [])
+  let totalBacklinks = length backlinks + length fileMentions
+      render status title = html status . page revision repositoryId title repos repo workspace NavRecord
   pure $ case rows of
     [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlText removedAt,
       SqlText reason, SqlText actor, agentId]] ->
@@ -1622,7 +1648,7 @@ issuePage repos csrfToken repo database leases refs markdown revisionRef reposit
               then "<nav class='jump-bar' aria-label='Issue sections'>" <>
                    "<a href='#triage'>Triage</a>" <>
                    (if null outgoing && null incoming then "" else "<a href='#relations'>Relations (" <> tshow (length outgoing + length incoming) <> ")</a>") <>
-                   (if null backlinks then "" else "<a href='#backlinks'>Mentioned in (" <> tshow (length backlinks) <> ")</a>") <>
+                   (if totalBacklinks == 0 then "" else "<a href='#backlinks'>Mentioned in (" <> tshow totalBacklinks <> ")</a>") <>
                    "<a href='#comments'>Comments (" <> tshow (length comments) <> ")</a>" <>
                    (if archived then "" else "<a href='#respond'>Respond</a>") <> "</nav>"
               else ""
@@ -1641,7 +1667,7 @@ issuePage repos csrfToken repo database leases refs markdown revisionRef reposit
           "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article>" <>
           triageSection csrfToken title body status archived (not (null claims)) failingAnchorCount formFailure <>
           relationSection csrfToken archived outgoing incoming formFailure <>
-          backlinksSection backlinks <>
+          backlinksSection backlinks fileMentions <>
           (if null anchors then "" else detailSection "Source anchors" (anchorStatusList anchorStatuses)) <>
           commentSection workspace comments <>
           issueActions csrfToken commentAction rejectAction status archived formFailure
@@ -2136,10 +2162,11 @@ documentPage repos repo database leases refs markdown revisionRef repositoryId i
   workspace0 <- loadWorkspace database leases refs markdown noFilters
   let docTexts = [content | [_, _, _, SqlText content, _] <- rows]
   workspace <- withResolvedCommits repo workspace0 docTexts
-  backlinks <- case rows of
+  (backlinks, fileMentions) <- case rows of
     [[SqlText docId, SqlText path, _, _, _]] ->
-      findBacklinks database "doc" docId (Just path)
-    _ -> pure []
+      (,) <$> findBacklinks database "doc" docId (Just path)
+          <*> queryFileMentions repo "doc" docId
+    _ -> pure ([], [])
   let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
   pure $ case rows of
     [[SqlText _, SqlText path, SqlText title, SqlText content, SqlText updated]] ->
@@ -2155,7 +2182,7 @@ documentPage repos repo database leases refs markdown revisionRef repositoryId i
           tocHtml <>
           "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent <>
           "</article>" <>
-          backlinksSection backlinks
+          backlinksSection backlinks fileMentions
     _ -> render status404 "Document not found" $
       breadcrumb "/docs" "Documents" <>
       emptyState False "Document not found" "It may have been removed or moved to another path."
@@ -2410,6 +2437,8 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                     let bodyText = Text.strip (Text.unlines bodyLines)
                         parents = filter (not . Text.null) (Text.words parentLine)
                     workspace <- withResolvedCommits repo workspace0 [bodyText]
+                    commitBacklinks <- findBacklinks database "commit" fullSha Nothing
+                    commitFileMentions <- queryFileMentions repo "commit" fullSha
                     statResult <- tryIOError $ gitText repo
                       ["show", "--stat", "--format=", Text.unpack fullSha]
                     patchResult <- tryIOError $ gitText repo
@@ -2456,7 +2485,7 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                       copyButton fullSha "Copy full commit SHA" <> "</span><span>Author " <>
                       escape authorName <> "</span><span>" <> escape authorDate <> "</span>" <>
                       parentHtml <> "</p></header>" <>
-                      bodyHtml <> statHtml <> diffHtml
+                      bodyHtml <> backlinksSection commitBacklinks commitFileMentions <> statHtml <> diffHtml
               _ -> pure notFound
             Left _ -> pure notFound
         _ -> pure notFound
@@ -3110,8 +3139,10 @@ data BacklinkItem
 findBacklinks :: Database -> Text -> Text -> Maybe Text -> IO [BacklinkItem]
 findBacklinks database targetKind targetId maybeDocPath = do
   let lowerTarget = Text.toLower targetId
-      shortId = Text.take 8 lowerTarget
-      hasShortId = Text.length shortId == 8 && Text.all isLowerHexChar shortId
+      minHexLen = if targetKind == "commit" then 7 else 8
+      maxHexLen = if targetKind == "commit" then 40 else 32
+      shortId = Text.take minHexLen lowerTarget
+      hasShortId = Text.length shortId == minHexLen && Text.all isLowerHexChar shortId
       bareDocPath = maybeDocPath >>= \p ->
         let stripped = fromMaybe p (Text.stripPrefix "gremlin:/" p)
         in if Text.null stripped then Nothing else Just stripped
@@ -3139,6 +3170,13 @@ findBacklinks database targetKind targetId maybeDocPath = do
              "WHERE removed_at IS NULL AND id<>? AND (INSTR(lower(body),?)>0 OR (?<>'' AND INSTR(body,?)>0)) LIMIT 80")
             [SqlText excludeIssueId, SqlText shortId, SqlText (fromMaybe "" bareDocPath), SqlText (fromMaybe "" bareDocPath)]
 
+      -- 1b. For commits, also include issues whose creation_commit matches this commit
+      creationCommitRows <- if targetKind == "commit"
+        then query database
+          "SELECT id,title,status,archived_at,updated_at FROM issues WHERE removed_at IS NULL AND lower(creation_commit)=? LIMIT 40"
+          [SqlText lowerTarget]
+        else pure []
+
       -- 2. Candidate issue comments (issue_comments is not in search_index)
       commentRows <- query database
         ("SELECT c.issue_id,i.title,i.status,i.archived_at,c.body,c.created_at " <>
@@ -3149,31 +3187,37 @@ findBacklinks database targetKind targetId maybeDocPath = do
         [SqlText excludeIssueId, SqlText shortId, SqlText (fromMaybe "" bareDocPath), SqlText (fromMaybe "" bareDocPath)]
 
       let bodyHits = Map.fromList
-            [ (iid, (title, st, arch /= SqlNull, True, 0 :: Int, snippet, upd))
+            [ (iid, (title, st, arch /= SqlNull, True, 0 :: Int, False, snippet, upd))
             | [SqlText iid, SqlText title, SqlText st, arch, SqlText body, SqlText upd] <- issueBodyRows
-            , Just snippet <- [extractMentionSnippet lowerTarget maybeDocPath body]
+            , Just snippet <- [extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath body]
             ]
           mergeComment acc [SqlText iid, SqlText title, SqlText st, arch, SqlText cBody, SqlText created] =
-            case extractMentionSnippet lowerTarget maybeDocPath cBody of
+            case extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath cBody of
               Nothing -> acc
               Just snippet ->
-                let combine (t, s, a, hasB, cCnt, existingSnip, prevTime) =
+                let combine (t, s, a, hasB, cCnt, hasC, existingSnip, prevTime) =
                       let bestSnip = if Text.null existingSnip then snippet else existingSnip
                           bestTime = max prevTime created
-                      in (t, s, a, hasB, cCnt + 1, bestSnip, bestTime)
-                    initial = (title, st, arch /= SqlNull, False, 1, snippet, created)
+                      in (t, s, a, hasB, cCnt + 1, hasC, bestSnip, bestTime)
+                    initial = (title, st, arch /= SqlNull, False, 1, False, snippet, created)
                 in Map.insertWith (\_ old -> combine old) iid initial acc
           mergeComment acc _ = acc
-          mergedIssues = foldl' mergeComment bodyHits commentRows
-          whereLabel hasB cCnt = case (hasB, cCnt) of
-            (True, 0) -> "description"
-            (False, 1) -> "comment"
-            (False, n) -> tshow n <> " comments"
-            (True, 1) -> "description & 1 comment"
-            (True, n) -> "description & " <> tshow n <> " comments"
+          mergeCreation acc [SqlText iid, SqlText title, SqlText st, arch, SqlText upd] =
+            let combine (t, s, a, hasB, cCnt, _, existingSnip, prevTime) =
+                  (t, s, a, hasB, cCnt, True, existingSnip, max prevTime upd)
+                initial = (title, st, arch /= SqlNull, False, 0, True, "", upd)
+            in Map.insertWith (\_ old -> combine old) iid initial acc
+          mergeCreation acc _ = acc
+          mergedIssues = foldl' mergeCreation (foldl' mergeComment bodyHits commentRows) creationCommitRows
+          whereLabel hasB cCnt hasCreation =
+            let parts =
+                  [ "description" | hasB ] <>
+                  [ if cCnt == 1 then "comment" else tshow cCnt <> " comments" | cCnt > 0 ] <>
+                  [ "creation commit" | hasCreation ]
+            in Text.intercalate " & " parts
           issueBacklinks =
-            [ IssueBacklink iid title st archived (whereLabel hasB cCnt) snip upd
-            | (iid, (title, st, archived, hasB, cCnt, snip, upd)) <- Map.toList mergedIssues
+            [ IssueBacklink iid title st archived (whereLabel hasB cCnt hasC) snip upd
+            | (iid, (title, st, archived, hasB, cCnt, hasC, snip, upd)) <- Map.toList mergedIssues
             ]
 
       -- 3. Candidate documents (FTS5 + explicit references_index)
@@ -3199,7 +3243,7 @@ findBacklinks database targetKind targetId maybeDocPath = do
       let docHits0 = Map.fromList
             [ (did, DocBacklink did path (if Text.null title then lastPathPart path else title) "document" snippet upd)
             | [SqlText did, SqlText path, SqlText title, SqlText content, SqlText upd] <- docBodyRows
-            , Just snippet <- [extractMentionSnippet lowerTarget maybeDocPath content]
+            , Just snippet <- [extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath content]
             ]
           addRefDoc acc [SqlText did, SqlText path, SqlText title, SqlText upd, SqlText kind] =
             Map.insertWith (\_ existing -> existing) did
@@ -3215,8 +3259,8 @@ findBacklinks database targetKind targetId maybeDocPath = do
           issueRank (DocBacklink _ _ _ _ _ upd) = (1 :: Int, 0 :: Int, Down upd)
       pure (take 30 (sortOn issueRank (issueBacklinks <> docBacklinks)))
 
-extractMentionSnippet :: Text -> Maybe Text -> Text -> Maybe Text
-extractMentionSnippet lowerTarget maybeDocPath rawText =
+extractMentionSnippet :: Int -> Int -> Text -> Maybe Text -> Text -> Maybe Text
+extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath rawText =
   case docPathMatch `orElse` hexIdMatch of
     Just idx -> Just (snippetAround rawText idx)
     Nothing -> Nothing
@@ -3249,10 +3293,10 @@ extractMentionSnippet lowerTarget maybeDocPath rawText =
                      else go (pos + 1) (Text.drop 1 match)
     isPathChar c = isAlphaNum c || c `elem` ("_/-." :: String)
   hexIdMatch
-    | Text.length lowerTarget < 8 = Nothing
+    | Text.length lowerTarget < minHexLen = Nothing
     | otherwise = go 0 rawText
    where
-    shortPrefix = Text.take 8 lowerTarget
+    shortPrefix = Text.take minHexLen lowerTarget
     go offset remaining
       | Text.null remaining = Nothing
       | otherwise = case Text.breakOn shortPrefix remaining of
@@ -3268,7 +3312,7 @@ extractMentionSnippet lowerTarget maybeDocPath rawText =
                       Nothing -> True
                       Just (c, _) -> not (isWordBoundaryChar c)
                     len = Text.length hexRun
-                in if prevOk && nextOk && len >= 8 && len <= 32 && hexRun `Text.isPrefixOf` lowerTarget
+                in if prevOk && nextOk && len >= minHexLen && len <= maxHexLen && hexRun `Text.isPrefixOf` lowerTarget
                      then Just pos
                      else go (pos + 1) (Text.drop 1 match)
   snippetAround text pos =
@@ -3279,22 +3323,30 @@ extractMentionSnippet lowerTarget maybeDocPath rawText =
         suffix = if start + 165 < Text.length text then "…" else ""
     in prefix <> cleaned <> suffix
 
-backlinksSection :: [BacklinkItem] -> Text
-backlinksSection [] = ""
-backlinksSection items =
-  "<section class='detail-section backlinks-section' id='backlinks' data-live-key='backlinks-section'>" <>
-  "<h2>Mentioned in <b>" <> tshow (length items) <> "</b></h2>" <>
-  "<ul class='backlink-list'>" <> foldMap renderBacklink items <> "</ul></section>"
+backlinksSection :: [BacklinkItem] -> [FileMention] -> Text
+backlinksSection [] [] = ""
+backlinksSection items fileMentions =
+  let total = length items + length fileMentions
+      gremlinList = if null items then "" else
+        (if null fileMentions then "" else "<h3 class='backlink-subhead'>Issues &amp; documents <b>" <> tshow (length items) <> "</b></h3>") <>
+        "<ul class='backlink-list'>" <> foldMap renderBacklink items <> "</ul>"
+      fileList = if null fileMentions then "" else
+        "<h3 class='backlink-subhead'>Repository files <b>" <> tshow (length fileMentions) <> "</b></h3>" <>
+        "<ul class='backlink-list'>" <> foldMap renderFileMention fileMentions <> "</ul>"
+  in "<section class='detail-section backlinks-section' id='backlinks' data-live-key='backlinks-section'>" <>
+     "<h2>Mentioned in <b>" <> tshow total <> "</b></h2>" <>
+     gremlinList <> fileList <> "</section>"
  where
   renderBacklink (IssueBacklink blIssueId blIssueTitle blIssueStatus blIssueArchived blWhere blSnippet blUpdatedAt) =
     let href = if "comment" `Text.isInfixOf` blWhere && not ("description" `Text.isPrefixOf` blWhere)
           then "/issue/" <> urlComponent blIssueId <> "#comments"
           else "/issue/" <> urlComponent blIssueId
         archBadge = if blIssueArchived then "<span class='status status-archived'>Archived</span>" else ""
+        whereTxt = if blWhere == "creation commit" then "created at commit" else "in " <> blWhere
     in "<li class='backlink-item'><div class='backlink-top'><a class='backlink-link' href='" <> escape href <> "'>" <>
        statusBadge blIssueStatus <> archBadge <> "<strong>" <> escape blIssueTitle <> "</strong></a>" <>
-       "<span class='backlink-meta'><code>" <> escape (Text.take 8 blIssueId) <> "</code> · in " <>
-       escape blWhere <> " · " <> timeElement displayDate blUpdatedAt <> "</span></div>" <>
+       "<span class='backlink-meta'><code>" <> escape (Text.take 8 blIssueId) <> "</code> · " <>
+       escape whereTxt <> " · " <> timeElement displayDate blUpdatedAt <> "</span></div>" <>
        (if Text.null blSnippet then "" else "<p class='backlink-snippet'>" <> escape blSnippet <> "</p>") <> "</li>"
   renderBacklink (DocBacklink blDocId blDocPath blDocTitle blWhere blSnippet blUpdatedAt) =
     "<li class='backlink-item'><div class='backlink-top'><a class='backlink-link' href='/doc/" <>
@@ -3302,6 +3354,21 @@ backlinksSection items =
     escape blDocTitle <> "</strong></a><span class='backlink-meta'><code>" <> escape blDocPath <>
     "</code> · " <> escape blWhere <> " · " <> timeElement displayDate blUpdatedAt <> "</span></div>" <>
     (if Text.null blSnippet then "" else "<p class='backlink-snippet'>" <> escape blSnippet <> "</p>") <> "</li>"
+  renderFileMention FileMention {..} =
+    let locText = fileMentionPath <> ":" <> tshow fileMentionLineNo
+        cntMeta = if fileMentionCount > 1 then " · " <> tshow fileMentionCount <> " mentions" else ""
+        headHtml = if isRepoMarkdownPath fileMentionPath
+          then "<a class='backlink-link' href='/file?path=" <> escape (urlComponent fileMentionPath) <>
+               "'><span class='status status-ready'>Doc</span><strong>" <> escape fileMentionPath <> "</strong></a>"
+          else let badgeText = if fileMentionTier == 1 then "Text" else "Code"
+               in "<span class='backlink-file-label'><span class='status status-backlog'>" <> badgeText <>
+                  "</span><code>" <> escape locText <> "</code>" <>
+                  copyButton locText "Copy file path and line" <> "</span>"
+        metaHtml = if isRepoMarkdownPath fileMentionPath
+          then "<span class='backlink-meta'>line " <> tshow fileMentionLineNo <> cntMeta <> "</span>"
+          else "<span class='backlink-meta'>line " <> tshow fileMentionLineNo <> cntMeta <> "</span>"
+    in "<li class='backlink-item'><div class='backlink-top'>" <> headHtml <> metaHtml <> "</div>" <>
+       (if Text.null fileMentionSnippet then "" else "<p class='backlink-snippet'><code>" <> escape fileMentionSnippet <> "</code></p>") <> "</li>"
 
 searchEndpoint :: Repository -> Database -> [Text] -> Maybe Text -> IO Response
 searchEndpoint repo database markdown maybeQ = do
@@ -5122,7 +5189,7 @@ styles = Text.unlines
   , ".health-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.75rem;margin-bottom:1.25rem}.health-metric{display:grid;gap:.2rem;padding:.9rem 1rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);text-decoration:none}.health-metric strong{font:700 1.75rem/1.05 var(--serif)}.health-metric span{color:var(--muted);font-size:.8rem}.health-metric.metric-error{border-color:color-mix(in srgb,var(--status-cancelled-ink) 50%,transparent);background:color-mix(in srgb,var(--status-cancelled-bg) 35%,var(--surface))}.health-metric.metric-error strong{color:var(--status-cancelled-ink)}.health-metric.metric-warn{border-color:color-mix(in srgb,var(--status-blocked-ink) 50%,transparent);background:color-mix(in srgb,var(--status-blocked-bg) 35%,var(--surface))}.health-metric.metric-warn strong{color:var(--status-blocked-ink)}.finding-card{display:grid;gap:.45rem;padding:1rem 1.15rem;border:1px solid var(--rule);border-left:4px solid var(--rule);border-radius:9px;background:var(--surface)}.finding-card.sev-error{border-left-color:var(--status-cancelled-ink)}.finding-card.sev-warn{border-left-color:var(--status-blocked-ink)}.finding-card header{display:flex;align-items:center;gap:.55rem}.sev-badge{padding:.1rem .45rem;border-radius:4px;font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em}.sev-badge.sev-error{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.sev-badge.sev-warn{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.finding-code{color:var(--muted);font:.8rem var(--mono)}.finding-root-row{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.25rem .75rem}.finding-root{text-decoration:none;font:700 1.1rem var(--serif);min-width:0;overflow-wrap:anywhere}.finding-root:hover strong{color:var(--accent)}.finding-root-row code{color:var(--faint);font:.76rem var(--mono);white-space:nowrap}.finding-message{margin:0;color:var(--ink);font-size:.94rem}.finding-message code,.finding-hint code{padding:.06em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.82em var(--mono)}.finding-waiting{font-size:.84rem;color:var(--muted)}.finding-waiting a{color:var(--accent)}.finding-hint{margin:0;padding:.55rem .75rem;border-radius:6px;background:var(--paper-deep);color:var(--muted);font-size:.84rem}"
   , ".kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:.75rem 1.25rem;margin:0}.kv-grid dt{color:var(--muted);font-size:.76rem;text-transform:uppercase;letter-spacing:.08em}.kv-grid dd{margin:.2rem 0 0;font-size:.92rem;overflow-wrap:anywhere}.kv-grid code{font:.82rem var(--mono)}.data-table{width:100%;border-collapse:collapse;background:var(--surface);font:.84rem/1.45 var(--sans)}.data-table th,.data-table td{padding:.55rem .7rem;border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.data-table th{background:var(--paper-deep);font-weight:700}.data-table tbody tr:last-child td{border-bottom:0}.data-table code{font:.78rem var(--mono);overflow-wrap:anywhere}.muted-cell{color:var(--faint);font-size:.8rem;font-style:italic}.config-overridden td:first-child code{color:var(--accent);font-weight:700}.issue-ref-link,.doc-ref-link,.commit-ref-link{text-decoration:none}.issue-ref-link code{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--rule))}.issue-ref-link:hover code{background:var(--accent-soft)}.doc-ref-link code{color:var(--blue);border-color:color-mix(in srgb,var(--blue) 42%,var(--rule))}.doc-ref-link:hover code{background:color-mix(in srgb,var(--blue) 14%,var(--surface))}.commit-ref-link code{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 42%,var(--rule))}.commit-ref-link:hover code{background:color-mix(in srgb,var(--amber) 14%,var(--surface))}.missing-file-link{color:var(--muted)!important;text-decoration:underline dashed;text-underline-offset:.18em}.missing-file-link:hover{color:var(--amber)!important}.file-notice{margin-bottom:1rem;padding:.72rem 1rem;border:1px solid var(--rule);border-left:4px solid var(--blue);border-radius:8px;background:color-mix(in srgb,var(--blue) 8%,var(--surface));font-size:.88rem;line-height:1.5}.file-notice-warn{border-left-color:var(--amber);background:color-mix(in srgb,var(--status-blocked-bg) 45%,var(--surface))}.file-notice code{padding:.05em .26em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.82em var(--mono)}.file-notice a{color:var(--accent);font-weight:600}.file-fallback-card{margin-top:1rem;padding:1.05rem 1.2rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface)}.file-fallback-card h2{margin:0 0 .5rem;font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}.file-fallback-list{list-style:none;margin:0;padding:0;display:grid;gap:.35rem}.file-fallback-list a{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.45rem;padding:.35rem .5rem;border-radius:6px;text-decoration:none;color:var(--ink)}.file-fallback-list a:hover{background:var(--nav-hover);color:var(--accent)}.file-fallback-list code{color:var(--muted);font:.8rem var(--mono)}.hover-preview{position:fixed;z-index:110;width:min(360px,calc(100vw - 24px));padding:.8rem .95rem;border:1px solid var(--card-hover-border);border-radius:10px;background:var(--surface);color:var(--ink);box-shadow:0 12px 36px #0805052e,0 2px 8px #08050514;font:.84rem/1.45 var(--sans);pointer-events:auto}.hover-preview[hidden]{display:none}.hover-preview-head{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin-bottom:.35rem;font-size:.74rem;color:var(--muted)}.hover-preview-head code{padding:.04em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.74rem var(--mono);color:var(--muted)}.hover-preview-eyebrow{font-weight:750;letter-spacing:.08em;text-transform:uppercase;font-size:.68rem;color:var(--accent)}.hover-preview-title{margin:0 0 .3rem;font:700 1.02rem/1.25 var(--serif);color:var(--ink);overflow-wrap:anywhere}.hover-preview-path{margin:0 0 .35rem;color:var(--muted);font:.74rem var(--mono);overflow-wrap:anywhere}.hover-preview-excerpt{margin:0;color:var(--muted);font:.86rem/1.45 var(--serif);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.hover-preview-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin-top:.45rem;font-size:.74rem;color:var(--faint)}.hover-preview-list{list-style:none;margin:.45rem 0 0;padding:.45rem 0 0;border-top:1px solid var(--rule);display:grid;gap:.3rem}.hover-preview-list li{display:flex;align-items:center;gap:.4rem;font-size:.8rem;min-width:0}.hover-preview-list li span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.commit-stat,.commit-diff{margin:0;padding:.85rem 1rem;border:1px solid var(--rule);border-radius:6px;background:var(--surface);overflow-x:auto;font:.8rem/1.5 var(--mono)}.commit-diff code{display:block}.diff-meta{color:var(--muted);font-weight:700}.diff-hunk{color:var(--blue)}.diff-add{color:var(--green)}.diff-del{color:var(--accent)}"
   , ".anchor-state{font-weight:700;font-size:.75rem}.anchor-ok{color:var(--status-ready-ink)}.anchor-fail{color:var(--status-blocked-ink)}"
-  , ".kbd-modal{position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:1rem;background:color-mix(in srgb,#000 55%,transparent);backdrop-filter:blur(4px)}.kbd-modal[hidden]{display:none}.kbd-modal-card{width:min(420px,100%);padding:1.25rem;border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 20px 60px #0006}.kbd-modal-card header{display:flex;align-items:center;justify-content:space-between;margin-bottom:.85rem}.kbd-modal-card h2{margin:0;font:700 1.25rem var(--serif)}.kbd-close{width:28px;height:28px;border:1px solid var(--rule);border-radius:50%;background:transparent;color:var(--muted);font-size:1.1rem;cursor:pointer}.kbd-close:hover{border-color:var(--accent);color:var(--accent)}.kbd-list{display:grid;gap:.5rem;margin:0}.kbd-list div{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.3rem 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}.kbd-list div:last-child{border-bottom:0}.kbd-list dd{margin:0;color:var(--muted);font-size:.88rem}.kbd-list kbd{display:inline-block;min-width:1.6rem;padding:.12rem .4rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);text-align:center;font:.78rem var(--mono)}.backlink-list{list-style:none;margin:0;padding:0;display:grid;gap:.65rem}.backlink-item{padding:.65rem .8rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface)}.backlink-top{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.25rem .75rem}.backlink-link{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.45rem;text-decoration:none;min-width:0}.backlink-link strong{font:700 1rem/1.3 var(--serif);overflow-wrap:anywhere}.backlink-link:hover strong{color:var(--accent)}.backlink-meta{color:var(--muted);font-size:.76rem;white-space:nowrap}.backlink-meta code{font:.74rem var(--mono)}.backlink-snippet{margin:.35rem 0 0;color:var(--muted);font:.88rem/1.45 var(--serif);overflow-wrap:anywhere}.cmd-palette-btn{display:inline-flex;align-items:center;gap:.45rem;height:30px;padding:0 .6rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);font:.78rem var(--sans);cursor:pointer}.cmd-palette-btn:hover{border-color:var(--amber);color:var(--ink)}.cmd-palette-btn kbd{padding:.05rem .3rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font:.7rem var(--mono);color:var(--muted)}.cmd-palette{position:fixed;inset:0;z-index:130;display:grid;place-items:start center;padding:min(12vh,5rem) 1rem 1rem;background:color-mix(in srgb,#000 50%,transparent);backdrop-filter:blur(4px)}.cmd-palette[hidden]{display:none}.cmd-palette-card{width:min(620px,100%);border:1px solid var(--card-hover-border);border-radius:12px;background:var(--surface);box-shadow:0 24px 64px #08050555;overflow:hidden}.cmd-palette-input-row{display:flex;align-items:center;gap:.6rem;padding:.75rem 1rem;border-bottom:1px solid var(--rule)}.cmd-palette-icon{color:var(--muted);font-size:1.15rem;line-height:1}.cmd-palette-input-row input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--ink);font:1rem var(--sans)}.cmd-palette-input-row input:focus-visible{outline:none}.cmd-palette-input-row kbd,.cmd-palette-foot kbd{padding:.08rem .32rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font:.72rem var(--mono);color:var(--muted)}.cmd-palette-results{list-style:none;margin:0;padding:.35rem;max-height:min(55vh,420px);overflow:auto}.cmd-palette-results:empty{padding:0}.cmd-palette-empty{padding:1.25rem 1rem;text-align:center;color:var(--muted);font-size:.9rem}.cmd-palette-item a{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.65rem;padding:.55rem .7rem;border-radius:7px;text-decoration:none;color:var(--ink)}.cmd-palette-item a:hover,.cmd-palette-item.active a{background:var(--paper-deep)}.cmd-palette-item.active a{box-shadow:inset 3px 0 var(--accent)}.cmd-palette-kind{min-width:3.4rem;text-align:center;padding:.12rem .4rem;border-radius:4px;font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;background:var(--paper-deep);color:var(--muted)}.cmd-palette-kind.kind-doc{background:color-mix(in srgb,var(--blue) 15%,var(--surface));color:var(--blue)}.cmd-palette-kind.kind-file{background:color-mix(in srgb,var(--green) 15%,var(--surface));color:var(--green)}.cmd-palette-kind.kind-commit{background:color-mix(in srgb,var(--amber) 18%,var(--surface));color:var(--amber)}.cmd-palette-kind.kind-tag{background:var(--accent-soft);color:var(--accent)}.cmd-palette-kind.kind-action{background:color-mix(in srgb,var(--focus) 15%,var(--surface));color:var(--focus)}.cmd-palette-kind.kind-nav{background:var(--paper-deep);color:var(--muted)}.cmd-palette-kind.kind-shortcut{background:var(--paper-deep);color:var(--muted)}.cmd-palette-main{min-width:0}.cmd-palette-title{display:block;font:650 .95rem/1.25 var(--serif);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cmd-palette-sub{display:block;color:var(--muted);font:.76rem/1.3 var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cmd-palette-code{color:var(--faint);font:.74rem var(--mono);white-space:nowrap}kbd.cmd-palette-code{padding:.1rem .38rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);color:var(--muted)}.cmd-palette-foot{display:flex;flex-wrap:wrap;gap:.9rem;padding:.5rem 1rem;border-top:1px solid var(--rule);background:var(--paper-deep);color:var(--muted);font-size:.74rem}.cmd-palette-foot span{display:inline-flex;align-items:center;gap:.3rem}"
+  , ".kbd-modal{position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:1rem;background:color-mix(in srgb,#000 55%,transparent);backdrop-filter:blur(4px)}.kbd-modal[hidden]{display:none}.kbd-modal-card{width:min(420px,100%);padding:1.25rem;border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 20px 60px #0006}.kbd-modal-card header{display:flex;align-items:center;justify-content:space-between;margin-bottom:.85rem}.kbd-modal-card h2{margin:0;font:700 1.25rem var(--serif)}.kbd-close{width:28px;height:28px;border:1px solid var(--rule);border-radius:50%;background:transparent;color:var(--muted);font-size:1.1rem;cursor:pointer}.kbd-close:hover{border-color:var(--accent);color:var(--accent)}.kbd-list{display:grid;gap:.5rem;margin:0}.kbd-list div{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.3rem 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}.kbd-list div:last-child{border-bottom:0}.kbd-list dd{margin:0;color:var(--muted);font-size:.88rem}.kbd-list kbd{display:inline-block;min-width:1.6rem;padding:.12rem .4rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);text-align:center;font:.78rem var(--mono)}.backlink-list{list-style:none;margin:0;padding:0;display:grid;gap:.65rem}.backlink-item{padding:.65rem .8rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface)}.backlink-top{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.25rem .75rem}.backlink-link{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.45rem;text-decoration:none;min-width:0}.backlink-link strong{font:700 1rem/1.3 var(--serif);overflow-wrap:anywhere}.backlink-link:hover strong{color:var(--accent)}.backlink-meta{color:var(--muted);font-size:.76rem;white-space:nowrap}.backlink-meta code{font:.74rem var(--mono)}.backlink-snippet{margin:.35rem 0 0;color:var(--muted);font:.88rem/1.45 var(--serif);overflow-wrap:anywhere}.backlink-snippet code{font:.8rem/1.45 var(--mono);color:var(--muted)}.backlink-subhead{display:flex;align-items:center;gap:.45rem;margin:.85rem 0 .45rem;font-size:.76rem;color:var(--muted);letter-spacing:.04em;text-transform:uppercase}.backlink-subhead:first-of-type{margin-top:0}.backlink-subhead b{padding:.02rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);font-size:.72rem}.backlink-file-label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.45rem;min-width:0}.backlink-file-label code{font:.84rem var(--mono);color:var(--ink);overflow-wrap:anywhere}.cmd-palette-btn{display:inline-flex;align-items:center;gap:.45rem;height:30px;padding:0 .6rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);font:.78rem var(--sans);cursor:pointer}.cmd-palette-btn:hover{border-color:var(--amber);color:var(--ink)}.cmd-palette-btn kbd{padding:.05rem .3rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font:.7rem var(--mono);color:var(--muted)}.cmd-palette{position:fixed;inset:0;z-index:130;display:grid;place-items:start center;padding:min(12vh,5rem) 1rem 1rem;background:color-mix(in srgb,#000 50%,transparent);backdrop-filter:blur(4px)}.cmd-palette[hidden]{display:none}.cmd-palette-card{width:min(620px,100%);border:1px solid var(--card-hover-border);border-radius:12px;background:var(--surface);box-shadow:0 24px 64px #08050555;overflow:hidden}.cmd-palette-input-row{display:flex;align-items:center;gap:.6rem;padding:.75rem 1rem;border-bottom:1px solid var(--rule)}.cmd-palette-icon{color:var(--muted);font-size:1.15rem;line-height:1}.cmd-palette-input-row input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--ink);font:1rem var(--sans)}.cmd-palette-input-row input:focus-visible{outline:none}.cmd-palette-input-row kbd,.cmd-palette-foot kbd{padding:.08rem .32rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font:.72rem var(--mono);color:var(--muted)}.cmd-palette-results{list-style:none;margin:0;padding:.35rem;max-height:min(55vh,420px);overflow:auto}.cmd-palette-results:empty{padding:0}.cmd-palette-empty{padding:1.25rem 1rem;text-align:center;color:var(--muted);font-size:.9rem}.cmd-palette-item a{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.65rem;padding:.55rem .7rem;border-radius:7px;text-decoration:none;color:var(--ink)}.cmd-palette-item a:hover,.cmd-palette-item.active a{background:var(--paper-deep)}.cmd-palette-item.active a{box-shadow:inset 3px 0 var(--accent)}.cmd-palette-kind{min-width:3.4rem;text-align:center;padding:.12rem .4rem;border-radius:4px;font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;background:var(--paper-deep);color:var(--muted)}.cmd-palette-kind.kind-doc{background:color-mix(in srgb,var(--blue) 15%,var(--surface));color:var(--blue)}.cmd-palette-kind.kind-file{background:color-mix(in srgb,var(--green) 15%,var(--surface));color:var(--green)}.cmd-palette-kind.kind-commit{background:color-mix(in srgb,var(--amber) 18%,var(--surface));color:var(--amber)}.cmd-palette-kind.kind-tag{background:var(--accent-soft);color:var(--accent)}.cmd-palette-kind.kind-action{background:color-mix(in srgb,var(--focus) 15%,var(--surface));color:var(--focus)}.cmd-palette-kind.kind-nav{background:var(--paper-deep);color:var(--muted)}.cmd-palette-kind.kind-shortcut{background:var(--paper-deep);color:var(--muted)}.cmd-palette-main{min-width:0}.cmd-palette-title{display:block;font:650 .95rem/1.25 var(--serif);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cmd-palette-sub{display:block;color:var(--muted);font:.76rem/1.3 var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cmd-palette-code{color:var(--faint);font:.74rem var(--mono);white-space:nowrap}kbd.cmd-palette-code{padding:.1rem .38rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);color:var(--muted)}.cmd-palette-foot{display:flex;flex-wrap:wrap;gap:.9rem;padding:.5rem 1rem;border-top:1px solid var(--rule);background:var(--paper-deep);color:var(--muted);font-size:.74rem}.cmd-palette-foot span{display:inline-flex;align-items:center;gap:.3rem}"
   , ".markdown{font:1.08rem/1.72 var(--serif);overflow-wrap:anywhere}.markdown>:is(p,ul,ol,blockquote,h1,h2,h3,h4,h5,h6){max-width:72ch}.markdown>*:first-child{margin-top:0}.markdown>*:last-child{margin-bottom:0}.markdown h1,.markdown h2,.markdown h3,.markdown h4{font-family:var(--sans);line-height:1.16;letter-spacing:-.025em;scroll-margin-top:90px}.markdown h1{font-size:2rem}.markdown h2{margin:2.2rem 0 .8rem;padding-top:.4rem;border-top:1px solid var(--rule);font-size:1.48rem}.markdown h3{margin:1.7rem 0 .6rem;font-size:1.16rem}.markdown p{margin:.85rem 0}.markdown ul,.markdown ol{padding-left:1.35rem}.markdown li{margin:.3rem 0}.markdown blockquote{margin:1.3rem 0;padding:.1rem 0 .1rem 1.1rem;border-left:3px solid var(--quote-rule);color:var(--muted)}.markdown pre{overflow:auto;margin:1.15rem 0;padding:1rem 1.1rem;border:1px solid var(--rule);border-radius:7px;background:var(--paper-deep);font:13px/1.55 var(--mono);tab-size:2}.markdown code{font:.82em var(--mono)}.markdown p code,.markdown li code{padding:.08em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep)}.markdown a{color:var(--accent);text-underline-offset:.14em}.markdown hr{margin:2rem 0;border:0;border-top:1px solid var(--rule)}.markdown img{display:block;max-width:100%;height:auto;margin:1rem auto;border-radius:6px}.markdown .image-reference{color:var(--muted);font-style:italic}.table-scroll{max-width:100%;overflow-x:auto;margin:1.25rem 0;border:1px solid var(--rule);border-radius:7px}.markdown table{width:100%;border-collapse:collapse;overflow-wrap:normal;background:var(--surface);font:.82rem/1.45 var(--sans)}.markdown th,.markdown td{min-width:7rem;padding:.58rem .7rem;border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.markdown th:last-child,.markdown td:last-child{border-right:0}.markdown tbody tr:last-child td{border-bottom:0}.markdown th{background:var(--paper-deep);font-weight:750}.markdown .align-center{text-align:center}.markdown .align-right{text-align:right}.source-link{display:inline-flex;align-items:baseline;gap:.3rem;padding:.05rem .38rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font-size:.88em}.source-link code{padding:0;border:0;background:transparent;color:var(--muted)}.comment-list{display:grid;gap:.65rem;min-width:0}.comment{min-width:0;padding:.85rem 1rem;border-left:3px solid var(--rule);background:var(--surface)}.comment .markdown{min-width:0;font-size:.95rem}.comment .markdown pre{max-width:100%}.comment header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .75rem;margin-bottom:.35rem}.comment header strong{font:700 .8rem var(--mono)}.comment header time{color:var(--muted);font-size:.8rem}.anchor-list{display:grid;gap:.7rem}.anchor-list article{padding:.8rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface)}.anchor-list header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1rem;color:var(--muted);font-size:.75rem}.anchor-list pre{overflow:auto;white-space:pre-wrap;font:12px/1.45 var(--mono)}"
   , ".empty{margin:.5rem 0;color:var(--muted);font:italic .95rem var(--serif)}.empty.compact{font-size:.8rem}.empty-state{display:grid;place-items:center;padding:4rem 1rem;border:1px dashed var(--rule);border-radius:10px;text-align:center}.empty-state span{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;background:var(--empty-bg);color:var(--empty-ink);font-size:1.2rem}.empty-state h2{margin:.8rem 0 .2rem;font:700 1.4rem var(--serif)}.empty-state p{margin:0;color:var(--muted)}.empty-state code{font:.85em var(--mono)}"
   , ".repo-switcher{position:relative;justify-self:start;min-width:0;max-width:100%}.repo-switcher summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:.55rem;align-items:baseline;cursor:pointer;list-style:none}.repo-switcher summary::-webkit-details-marker{display:none}.repo-switcher summary::after{content:'▾';grid-column:3;grid-row:1/3;align-self:center;color:var(--muted);font-size:.8rem}.repo-switcher[open] summary::after{content:'▴'}.repo-switcher summary:hover strong{color:var(--accent)}.repo-switcher summary>span{grid-row:1/3;color:var(--faint);font-size:.75rem;letter-spacing:.08em;text-transform:uppercase}.repo-switcher summary>strong{font:700 .86rem var(--serif)}.repo-switcher summary>small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:absolute;z-index:50;top:calc(100% + .7rem);left:0;display:grid;width:min(560px,85vw);padding:.45rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);box-shadow:0 14px 45px #08050555}.repo-switcher nav a{display:grid;padding:.55rem .65rem;border-radius:6px;text-decoration:none}.repo-switcher nav a:hover{background:var(--paper-deep)}.repo-switcher nav a[aria-current='page']{background:var(--paper-deep);box-shadow:inset 3px 0 var(--accent)}.repo-switcher nav strong{font:.9rem var(--serif)}.repo-switcher nav small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}"

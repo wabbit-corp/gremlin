@@ -21,6 +21,7 @@ import Gremlin.App (runGremlin)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
 import Gremlin.Database
 import Gremlin.Event
+import Gremlin.FileIndex
 import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
@@ -2372,7 +2373,7 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
     docBacklinks <- findBacklinks db "doc" docA (Just docAPath)
     assertEqual "doc backlink count" 3 (length docBacklinks)
     assert "issueA deduplicates body + comment mention"
-      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueA && wh == "description & 1 comment"; _ -> False) docBacklinks)
+      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueA && wh == "description & comment"; _ -> False) docBacklinks)
     assert "issueB comment mention found"
       (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueB && wh == "comment"; _ -> False) docBacklinks)
     assert "docB document mention found"
@@ -2397,6 +2398,89 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
     assert "search finds matching gremlin doc" (any (\v -> jsonField "kind" v == Just (Aeson.String "doc") && jsonField "id" v == Just (Aeson.String docA)) docRes)
     commitRes <- searchWorkspaceResults repo db repoMd realShortSha
     assert "search resolves verified commit SHA" (any (\v -> jsonField "kind" v == Just (Aeson.String "commit") && jsonField "id" v == Just (Aeson.String realFullSha)) commitRes)
+
+    -- 6. Phase A: Repo file indexing (Tier 1 docs + Tier 2 source code) & commit backlinks
+    assertEqual "classify .md as tier 1" (Just 1) (classifyRepoFile "docs/notes.md")
+    assertEqual "classify .txt as tier 1" (Just 1) (classifyRepoFile "TODO.txt")
+    assertEqual "classify .hs as tier 2" (Just 2) (classifyRepoFile "src/Auth.hs")
+    assertEqual "classify Makefile as tier 2" (Just 2) (classifyRepoFile "Makefile")
+    assertEqual "skip lockfile" Nothing (classifyRepoFile "package-lock.json")
+    assertEqual "skip minified js" Nothing (classifyRepoFile "web/app.min.js")
+    assertEqual "skip node_modules" Nothing (classifyRepoFile "node_modules/pkg/index.js")
+    assertEqual "skip binary png" Nothing (classifyRepoFile "img/logo.png")
+
+    -- Commit backlinks via Gremlin issues/comments/docs + creation_commit
+    let commit7 = Text.take 7 realFullSha
+    execute db
+      "UPDATE issues SET creation_commit=? WHERE id=?"
+      [SqlText realFullSha, SqlText issueA]
+    execute db
+      "INSERT INTO issue_comments(id,issue_id,body,actor,created_at) VALUES (?,?,?,?,?)"
+      [SqlText "c3", SqlText issueB, SqlText ("Landed fix in commit " <> commit7 <> "."), SqlText "agent", SqlText "2026-11-29T14:30:00Z"]
+    commitBls <- findBacklinks db "commit" realFullSha Nothing
+    assert "commit backlink includes creation_commit issue"
+      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueA && wh == "creation commit"; _ -> False) commitBls)
+    assert "commit backlink includes 7-char SHA mention in comment"
+      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueB && wh == "comment"; _ -> False) commitBls)
+
+    -- Repo file index: Tier 1 (.md, .txt) + Tier 2 (.hs), skipping lockfile & binary
+    createDirectoryIfMissing True (directory </> "docs")
+    createDirectoryIfMissing True (directory </> "src")
+    writeFile (directory </> "docs" </> "notes.md")
+      ("# Notes\nSee " <> Text.unpack docAPath <> " and issue aaaa1111 and commit " <> Text.unpack commit7 <> ".\n")
+    writeFile (directory </> "TODO.txt")
+      ("TODO: follow up on gremlin:" <> Text.unpack (Text.take 8 issueA) <> "\n")
+    writeFile (directory </> "src" </> "Auth.hs")
+      ("-- TODO(gremlin:aaaa1111): verify commit " <> Text.unpack commit7 <> "\nmodule Auth where\n")
+    writeFile (directory </> "package-lock.json") ("{\"note\": \"aaaa1111\"}\n")
+    BS.writeFile (directory </> "src" </> "fake.hs") (BS.pack [0, 1, 2, 3] <> "aaaa1111")
+    callProcess "git" ["-C", directory, "add", "docs/notes.md", "TODO.txt", "src/Auth.hs", "package-lock.json", "src/fake.hs"]
+    callProcess "git" ["-C", directory, "commit", "-q", "-m", "Add indexed files"]
+
+    scanned1 <- refreshRepoFileIndex repo db
+    assert "initial refresh scans tier 1 & tier 2 files" (scanned1 >= 3)
+    issueFileHits <- queryFileMentions repo "issue" issueA
+    assert "issue mention found in docs/notes.md" (any ((== "docs/notes.md") . fileMentionPath) issueFileHits)
+    assert "issue mention found in TODO.txt" (any ((== "TODO.txt") . fileMentionPath) issueFileHits)
+    assert "issue mention found in src/Auth.hs" (any ((== "src/Auth.hs") . fileMentionPath) issueFileHits)
+    assert "lockfile is not indexed" (not (any ((== "package-lock.json") . fileMentionPath) issueFileHits))
+    assert "binary NUL file is not indexed" (not (any ((== "src/fake.hs") . fileMentionPath) issueFileHits))
+    docFileHits <- queryFileMentions repo "doc" docA
+    assert "doc gremlin:/ path mention found in docs/notes.md" (any ((== "docs/notes.md") . fileMentionPath) docFileHits)
+    commitFileHits <- queryFileMentions repo "commit" realFullSha
+    assert "commit 7-char mention normalized to full SHA in docs/notes.md" (any ((== "docs/notes.md") . fileMentionPath) commitFileHits)
+    assert "commit 7-char mention found in src/Auth.hs" (any ((== "src/Auth.hs") . fileMentionPath) commitFileHits)
+
+    -- Incremental no-op: second run scans 0 files
+    scanned2 <- refreshRepoFileIndex repo db
+    assertEqual "unchanged repo rescans 0 files" 0 scanned2
+
+    -- Dirty file edit rescans only that file
+    writeFile (directory </> "src" </> "Auth.hs")
+      ("-- updated: mentions bbbb1111 now\nmodule Auth where\n")
+    scanned3 <- refreshRepoFileIndex repo db
+    assertEqual "dirty edit rescans only 1 file" 1 scanned3
+    issueBHits <- queryFileMentions repo "issue" issueB
+    assert "dirty edit picked up new issueB mention" (any ((== "src/Auth.hs") . fileMentionPath) issueBHits)
+
+    -- File removal prunes mentions
+    callProcess "git" ["-C", directory, "rm", "-q", "TODO.txt"]
+    callProcess "git" ["-C", directory, "commit", "-q", "-m", "Remove TODO.txt"]
+    _ <- refreshRepoFileIndex repo db
+    issueHitsAfterDel <- queryFileMentions repo "issue" issueA
+    assert "deleted TODO.txt pruned from file mentions" (not (any ((== "TODO.txt") . fileMentionPath) issueHitsAfterDel))
+
+    -- Commit-dump noise guard (> 15 distinct commits on a single line skipped, Gremlin ref kept)
+    let fakeCommits = [Text.pack (replicate 34 'a' <> show (100000 + i)) | i <- [1 .. 20 :: Int]]
+        noisyMatcher = RepoRefMatcher
+          (Map.singleton "aaaa1111" ("issue", issueA))
+          Map.empty
+          (Map.fromListWith (<>) [(Text.take 7 s, [s]) | s <- fakeCommits])
+        noisyLine = "git log dump: " <> Text.unwords (map (Text.take 8) fakeCommits) <> " and aaaa1111"
+        noisyHits = scanLineMentions noisyMatcher noisyLine
+    assert "noise guard drops commits from 20-commit dump line" (not (any (\(t, _, _) -> t == "commit") noisyHits))
+    assert "noise guard preserves Gremlin issue hit on same line" (any (\(t, tid, _) -> t == "issue" && tid == issueA) noisyHits)
+
 
 
 
