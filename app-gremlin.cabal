@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               app-gremlin
-version:            0.2.0.0
+version:            0.2.1.0
 synopsis:           Encrypted repository-local issue tracker
 description:        A signed, encrypted issue tracker and working memory stored alongside Git repositories.
 license:            AGPL-3.0-or-later
