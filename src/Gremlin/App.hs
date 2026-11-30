@@ -334,7 +334,7 @@ dispatchCommand env = \case
   Export format output -> runExport env format output
   Backup backup -> runBackup env backup
   Admin admin -> runAdmin env admin
-  Version -> TextIO.putStrLn "gremlin 0.2.1.0"
+  Version -> TextIO.putStrLn "gremlin 0.3.1.0"
   Help path -> either (ioError . userError . show) TextIO.putStrLn (renderHelpAt gremlinCommand path)
   Completions shellName -> do
     shell <- case shellName of
