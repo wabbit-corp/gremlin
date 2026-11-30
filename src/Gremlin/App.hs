@@ -315,7 +315,8 @@ dispatchCommand env = \case
     context <- loadTrust repo identity
     unless (globalHistorical (envOptions env)) (validateAnchor repo context)
     ensureUsableCache repo context
-    serveGremlin repo identity port noOpen validateAnchor rollbackAnchorRevision
+    serveGremlin repo identity (trustStateRepository (trustContextState context))
+      port noOpen validateAnchor rollbackAnchorRevision
       (webMutation (envOptions env))
   Tui searchText tags status archives -> do
     requireTerminal

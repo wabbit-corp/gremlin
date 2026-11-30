@@ -1,7 +1,7 @@
 module Main (main) where
 
-import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket, bracket_, catch, displayException, evaluate, finally, try)
+import Control.Concurrent (forkFinally, newEmptyMVar, putMVar, readMVar, takeMVar, threadDelay)
+import Control.Exception (SomeException, bracket, bracket_, catch, displayException, evaluate, finally, throwIO, try)
 import Control.Monad (forM_, unless, void)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
@@ -16,6 +16,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Time (diffUTCTime, getCurrentTime)
 import Gremlin.Config
+import Gremlin.Conversations
 import Gremlin.Crypto
 import Gremlin.App (runGremlin)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
@@ -33,7 +34,7 @@ import Gremlin.TUI
 import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
 import Gremlin.Web (BacklinkItem (..), CommitSummary (..), GitFileHistory (..), LinkedWorktree (..),
-  MarkdownLinkResolver (..), RefTarget (..), defaultMarkdownLink, findBacklinks,
+  MarkdownLinkResolver (..), RefTarget (..), backlinksSection, defaultMarkdownLink, findBacklinks,
   findPathInGitHistory, findPathInLocalBranches, listLinkedWorktrees, renderMarkdown,
   renderMarkdownWith, resolveCommitSummaries, searchWorkspaceResults)
 import Gremlin.Watch
@@ -43,7 +44,8 @@ import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>), takeDirectory)
-import System.IO (IOMode (WriteMode), hClose, hFlush, hSetEncoding, stderr, stdin, stdout, withFile)
+import System.IO (IOMode (ReadWriteMode, WriteMode), hClose, hFlush, hSetEncoding, stderr, stdin, stdout,
+  withBinaryFile, withFile)
 import qualified System.FSNotify as FS
 import System.Process (callProcess, readProcess)
 import System.Timeout (timeout)
@@ -94,6 +96,8 @@ main = do
     , ("outside-repository diagnostics", testOutsideRepository)
     , ("safe Markdown rendering", testMarkdown)
     , ("web autolinks (URLs, issue/doc hashes, gremlin paths, commits)", testWebAutolinksAndCommits)
+    , ("conversation index repository isolation", testConversationRepositoryScope)
+    , ("conversation subagent lineage and launch points", testConversationSubagentLineage)
     , ("repository config and key versioning", testConfigAndVersioning)
     , ("dependency health, why, impact, bulk JSON, and mutation checks", testDependencyHealthAndMutations)
     , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
@@ -2481,7 +2485,566 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
     assert "noise guard drops commits from 20-commit dump line" (not (any (\(t, _, _) -> t == "commit") noisyHits))
     assert "noise guard preserves Gremlin issue hit on same line" (any (\(t, tid, _) -> t == "issue" && tid == issueA) noisyHits)
 
+    -- 7. Phase B: Local conversation indexer (Codex + Claude Code, byte-offset tailing, subagent folding, self-healing peek)
+    assert "default config enables repo conversations" (isRepoConversationsEnabled defaultConversationConfig "repo-1")
+    assert "global opt-out disables repo conversations"
+      (not (isRepoConversationsEnabled (defaultConversationConfig {convEnabled = False}) "repo-1"))
+    assert "per-repo opt-out disables only that repo"
+      (not (isRepoConversationsEnabled (defaultConversationConfig {convDisabledRepos = ["repo-1"]}) "repo-1") &&
+       isRepoConversationsEnabled (defaultConversationConfig {convDisabledRepos = ["repo-1"]}) "repo-2")
+    assertEqual "encodeClaudeProjectDir matches Claude convention"
+      "-Users-wabbit-ws-app-gremlin" (encodeClaudeProjectDir "/Users/wabbit/ws/app-gremlin")
 
+    withScratch "conv-phase-b" $ \convRoot -> withTemporaryHome (convRoot </> "home") $ do
+      canonRepoRoot <- canonicalizePath directory
+      let idxPath = convRoot </> "conversations-index.sqlite3"
+          codexDir = convRoot </> "codex"
+          claudeDir = convRoot </> "claude"
+          testRepoId = "test-repo-conv-1"
+          srcPaths = ConversationSourcePaths idxPath codexDir claudeDir (convRoot </> "ag") (convRoot </> "t3") 0
+      createDirectoryIfMissing True codexDir
+      createDirectoryIfMissing True claudeDir
 
+      -- 7a. Codex fixture: state_5.sqlite + interactive parent + spawned subagent + excluded exec/guardian/other-repo threads
+      let cxParentRollout = codexDir </> "parent.jsonl"
+          cxSubRollout = codexDir </> "sub.jsonl"
+          cxExecRollout = codexDir </> "exec.jsonl"
+          cxGuardRollout = codexDir </> "guardian.jsonl"
+          cxOtherRollout = codexDir </> "other.jsonl"
+      writeFile cxParentRollout $ unlines
+        [ "{\"type\":\"session_meta\",\"timestamp\":\"2026-11-29T10:00:00Z\",\"payload\":{\"cwd\":" <> show canonRepoRoot <> "}}"
+        , "{\"type\":\"response_item\",\"ordinal\":0,\"timestamp\":\"2026-11-29T10:00:05Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context><cwd>/tmp</cwd><note>bbbb1111</note></environment_context>\"}]}}"
+        , "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-29T10:04:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Please investigate auth middleware.\"}]}}"
+        , "{\"type\":\"response_item\",\"ordinal\":2,\"timestamp\":\"2026-11-29T10:04:30Z\",\"payload\":{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Thinking privately about bbbb1111 while checking auth.\"}]}}"
+        , "{\"type\":\"response_item\",\"ordinal\":3,\"timestamp\":\"2026-11-29T10:04:45Z\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"git status\\\"}\"}}"
+        , "{\"type\":\"response_item\",\"ordinal\":4,\"timestamp\":\"2026-11-29T10:05:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Investigated issue aaaa1111 and commit " <> Text.unpack commit7 <> ".\"}}"
+        ]
+      writeFile cxSubRollout $ unlines
+        [ "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-29T10:06:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Subagent verified aaaa1111.\"}}"
+        ]
+      writeFile cxExecRollout $ unlines
+        [ "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-29T10:06:30Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Headless codex exec review mentioning aaaa1111.\"}}"
+        ]
+      writeFile cxGuardRollout $ unlines
+        [ "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-29T10:06:45Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Guardian review mentioning aaaa1111.\"}}"
+        ]
+      writeFile cxOtherRollout $ unlines
+        [ "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-29T10:07:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Other repo aaaa1111.\"}}"
+        ]
+      withDatabase (codexDir </> "state_5.sqlite") Nothing $ \cxDb -> do
+        initializeCodexThreads cxDb
+        execute cxDb
+          "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)" []
+        execute cxDb
+          "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+          [ SqlText "cx-parent", SqlText (Text.pack cxParentRollout), SqlInteger 1795946400, SqlInteger 1795946400000
+          , SqlInteger 1795946700, SqlInteger 1795946700000, SqlInteger 1795946800000, SqlText (Text.pack canonRepoRoot)
+          , SqlText "Auth middleware work", SqlNull, SqlText "fix auth", SqlInteger 0, SqlInteger 1
+          , SqlText "feat/auth", SqlNull, SqlNull, SqlText "gpt-5", SqlInteger 4200, SqlNull, SqlNull
+          , SqlText "vscode", SqlText "user"
+          ]
+        execute cxDb
+          "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+          [ SqlText "cx-sub", SqlText (Text.pack cxSubRollout), SqlInteger 1795946460, SqlInteger 1795946460000
+          , SqlInteger 1795946760, SqlInteger 1795946760000, SqlNull, SqlText (Text.pack canonRepoRoot)
+          , SqlText "Worker subagent", SqlNull, SqlText "check tests", SqlInteger 0, SqlInteger 0
+          , SqlText "feat/auth", SqlNull, SqlNull, SqlText "gpt-5", SqlInteger 900, SqlText "cx-parent", SqlText "worker"
+          , SqlText "{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"cx-parent\",\"depth\":1}}}", SqlText "subagent"
+          ]
+        execute cxDb
+          "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+          [ SqlText "cx-exec", SqlText (Text.pack cxExecRollout), SqlInteger 1795946460, SqlInteger 1795946460000
+          , SqlInteger 1795946760, SqlInteger 1795946760000, SqlNull, SqlText (Text.pack canonRepoRoot)
+          , SqlText "Headless review", SqlNull, SqlText "review", SqlInteger 0, SqlInteger 0
+          , SqlText "master", SqlNull, SqlNull, SqlText "gpt-5", SqlInteger 100, SqlNull, SqlNull
+          , SqlText "exec", SqlText "user"
+          ]
+        execute cxDb
+          "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+          [ SqlText "cx-guard", SqlText (Text.pack cxGuardRollout), SqlInteger 1795946460, SqlInteger 1795946460000
+          , SqlInteger 1795946760, SqlInteger 1795946760000, SqlNull, SqlText (Text.pack canonRepoRoot)
+          , SqlText "Guardian", SqlNull, SqlText "guard", SqlInteger 0, SqlInteger 0
+          , SqlText "master", SqlNull, SqlNull, SqlText "gpt-5", SqlInteger 100, SqlNull, SqlNull
+          , SqlText "{\"subagent\":{\"other\":\"guardian\"}}", SqlText "guardian_review"
+          ]
+        execute cxDb
+          "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+          [ SqlText "cx-other", SqlText (Text.pack cxOtherRollout), SqlInteger 1795946460, SqlInteger 1795946460000
+          , SqlInteger 1795946760, SqlInteger 1795946760000, SqlNull, SqlText "/tmp/totally-unrelated-repo"
+          , SqlText "Unrelated", SqlNull, SqlText "hi", SqlInteger 0, SqlInteger 0
+          , SqlNull, SqlNull, SqlNull, SqlNull, SqlNull, SqlNull, SqlNull
+          , SqlText "vscode", SqlText "user"
+          ]
+        execute cxDb "INSERT INTO thread_spawn_edges VALUES ('cx-parent','cx-sub','completed')" []
 
+      -- 7b. Claude Code fixture: live session (UUID for claude://resume) + nested interactive session (separate) + sidechain subagent (folded)
+      let claudeMainUuid = "11111111-2222-3333-4444-555555555555"
+          claudeProjDir = claudeDir </> "projects" </> Text.unpack (encodeClaudeProjectDir canonRepoRoot)
+          claudeSubDir = claudeProjDir </> Text.unpack claudeMainUuid </> "subagents"
+          claudeSessDir = claudeDir </> "sessions"
+      createDirectoryIfMissing True claudeSubDir
+      createDirectoryIfMissing True claudeSessDir
+      writeFile (claudeProjDir </> Text.unpack claudeMainUuid <> ".jsonl") $ unlines
+        [ "{\"type\":\"custom-title\",\"customTitle\":\"Access control design\",\"timestamp\":\"2026-11-29T11:00:00Z\"}"
+        , "{\"type\":\"user\",\"uuid\":\"u0\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"isMeta\":true,\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"<local-command-caveat>Injected caveat mentioning bbbb1111</local-command-caveat>\"}}"
+        , "{\"type\":\"user\",\"uuid\":\"u0b\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"<system-reminder>Linked sessions reminder mentioning bbbb1111</system-reminder>\"}}"
+        , "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"gitBranch\":\"main\",\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Review " <> Text.unpack docAPath <> " and issue aaaa1111\"}}"
+        , "{\"type\":\"assistant\",\"uuid\":\"a0\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:01:30Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Internal thought mentioning bbbb1111 should not be indexed.\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/Auth.hs\"}},{\"type\":\"text\",\"text\":\"Reviewed access control and verified aaaa1111.\"}]}}"
+        , "{\"type\":\"user\",\"uuid\":\"u2n\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:01:45Z\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification><task-id>b1xc7n9zv</task-id><status>completed</status><summary>Background command finished (exit code 0)</summary></task-notification>\"}}"
+        , "{\"type\":\"assistant\",\"uuid\":\"a0b\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:01:55Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Background job succeeded for aaaa1111.\"}]}}"
+        , "{\"type\":\"last-prompt\",\"lastPrompt\":\"tell me more\",\"timestamp\":\"2026-11-29T11:02:00Z\"}"
+        ]
+      writeFile (claudeProjDir </> "cl-nested.jsonl") $ unlines
+        [ "{\"type\":\"user\",\"uuid\":\"u2\",\"sessionId\":\"cl-nested\",\"gitBranch\":\"main\",\"isSidechain\":false,\"timestamp\":\"2026-11-29T11:10:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Interactive follow-up session on aaaa1111\"}}"
+        ]
+      writeFile (claudeSubDir </> "agent-side1.jsonl") $ unlines
+        [ "{\"type\":\"assistant\",\"uuid\":\"a1\",\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"isSidechain\":true,\"timestamp\":\"2026-11-29T11:05:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Sidechain checked aaaa1111\"}}"
+        ]
+      writeFile (claudeSessDir </> "12345.json")
+        ("{\"sessionId\":\"" <> Text.unpack claudeMainUuid <> "\",\"status\":\"running\",\"updatedAt\":\"2026-11-29T11:15:00Z\"}\n")
 
+      scannedConv1 <- refreshRepoConversationsWith defaultConversationConfig srcPaths repo db testRepoId []
+      assert "initial conversation refresh scanned codex & claude files" (scannedConv1 >= 4)
+
+      -- Verify issueA conversation mentions: cx-parent (with 1 folded subagent, cx-other excluded), claudeMainUuid (running, 1 folded sidechain), cl-nested (separate!)
+      issueConvs <- queryConversationMentions (Just idxPath) testRepoId "issue" issueA
+      assertEqual "3 top-level conversation mentions (subagents folded, unrelated excluded)" 3 (length issueConvs)
+      assert "Codex parent folded its spawned subagent and exposes codex:// deeplink"
+        (any (\cm -> cmSource cm == "codex" && cmConvId cm == "cx-parent" && cmSubagentCount cm == 1 && cmPinned cm && cmGitBranch cm == Just "feat/auth" && cmDeepLink cm == Just "codex://threads/cx-parent") issueConvs)
+      assert "a parent's own mention stays the destination even when its subagent is more recent"
+        (any (\cm -> cmConvId cm == "cx-parent" && cmMatchConvId cm == "cx-parent" && map clConvId (cmSubagents cm) == ["cx-sub"]) issueConvs)
+      assert "Claude live session marked running with 1 folded sidechain and claude://resume deeplink"
+        (any (\cm -> cmSource cm == "claude" && cmConvId cm == claudeMainUuid && cmStatus cm == "running" && cmSubagentCount cm == 1 && cmTitle cm == "Access control design" && cmDeepLink cm == Just ("claude://resume?session=" <> claudeMainUuid)) issueConvs)
+      assert "Claude non-sidechain nested session stays separate"
+        (any (\cm -> cmSource cm == "claude" && cmConvId cm == "cl-nested" && cmSubagentCount cm == 0 && cmDeepLink cm == Nothing) issueConvs)
+      assert "Unrelated repo Codex thread excluded"
+        (not (any ((== "cx-other") . cmConvId) issueConvs))
+      assert "Headless codex exec thread excluded"
+        (not (any ((== "cx-exec") . cmConvId) issueConvs))
+      assert "Guardian review subagent excluded"
+        (not (any ((== "cx-guard") . cmConvId) issueConvs))
+
+      -- Verify thinking/reasoning blocks are NOT indexed as mentions
+      thoughtOnlyConvs <- queryConversationMentions (Just idxPath) testRepoId "issue" issueB
+      assertEqual "thinking and reasoning blocks do not create mentions" [] thoughtOnlyConvs
+
+      -- Verify docA & commit mentions from conversations
+      docConvs <- queryConversationMentions (Just idxPath) testRepoId "doc" docA
+      assert "Claude mention of gremlin:/ doc path indexed" (any ((== claudeMainUuid) . cmConvId) docConvs)
+      commitConvs <- queryConversationMentions (Just idxPath) testRepoId "commit" realFullSha
+      assert "Codex mention of 7-char commit SHA normalized to full SHA" (any ((== "cx-parent") . cmConvId) commitConvs)
+
+      -- Verify structured conversation turn loading (/conversation/<source>/<id>) for Codex and Claude
+      cxDetailRes <- loadConversationDetail (Just idxPath) testRepoId "codex" "cx-parent" (Just ("issue", issueA)) False
+      case cxDetailRes of
+        Right d -> do
+          assertEqual "Codex detail deeplink" (Just "codex://threads/cx-parent") (cdDeepLink d)
+          assert "Codex detail has structured turn with prompt, thoughts, tool call, answer, and target match" $
+            any (\t -> ctMatchesTarget t
+              && maybe False ("Please investigate auth middleware." `Text.isInfixOf`) (ctUserPrompt t)
+              && not (null (ctThoughts t))
+              && any ((== "exec_command") . fst) (ctToolCalls t)
+              && maybe False ("Investigated issue aaaa1111" `Text.isInfixOf`) (ctAssistantAnswer t)) (cdTurns d)
+        Left err -> ioError (userError ("expected Codex detail Right, got: " <> Text.unpack err))
+
+      clDetailRes <- loadConversationDetail (Just idxPath) testRepoId "claude" claudeMainUuid (Just ("issue", issueA)) False
+      case clDetailRes of
+        Right d -> do
+          assertEqual "Claude detail deeplink" (Just ("claude://resume?session=" <> claudeMainUuid)) (cdDeepLink d)
+          assertEqual "Claude skips isMeta and system-reminder, leaving 2 real turns" 2 (length (cdTurns d))
+          assert "Claude detail turn 1 has user prompt, thoughts, tool call, answer, and target match" $
+            any (\t -> ctTriggerKind t == "user" && ctMatchesTarget t
+              && maybe False ("Review gremlin:/" `Text.isInfixOf`) (ctUserPrompt t)
+              && any ("Internal thought" `Text.isInfixOf`) (ctThoughts t)
+              && any ((== "Read") . fst) (ctToolCalls t)
+              && maybe False ("Reviewed access control" `Text.isInfixOf`) (ctAssistantAnswer t)) (cdTurns d)
+          assert "Claude task-notification decoded as task-notification trigger instead of raw XML user prompt" $
+            any (\t -> ctTriggerKind t == "task-notification"
+              && ctTriggerMeta t == Just "completed · task b1xc7n9zv"
+              && ctUserPrompt t == Just "Background command finished (exit code 0)"
+              && maybe False ("Background job succeeded" `Text.isInfixOf`) (ctAssistantAnswer t)) (cdTurns d)
+        Left err -> ioError (userError ("expected Claude detail Right, got: " <> Text.unpack err))
+
+      -- Incremental no-op: second refresh scans 0 files
+      scannedConv2 <- refreshRepoConversationsWith defaultConversationConfig srcPaths repo db testRepoId []
+      assertEqual "unchanged conversation files rescan 0 files" 0 scannedConv2
+
+      -- Append a new line to Codex parent rollout -> incremental tail scans 1 file and increments mentionCount
+      appendFile cxParentRollout
+        "{\"type\":\"response_item\",\"ordinal\":3,\"timestamp\":\"2026-11-29T10:09:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Double-checked aaaa1111 again.\"}}\n"
+      scannedConv3 <- refreshRepoConversationsWith defaultConversationConfig srcPaths repo db testRepoId []
+      assertEqual "appended rollout rescans only 1 file" 1 scannedConv3
+      issueConvsAfterAppend <- queryConversationMentions (Just idxPath) testRepoId "issue" issueA
+      assert "Codex mention count incremented via byte-offset tailing"
+        (any (\cm -> cmConvId cm == "cx-parent" && cmMentionCount cm == 3) issueConvsAfterAppend)
+
+      let refresh = refreshRepoConversationsWith defaultConversationConfig srcPaths repo db testRepoId []
+          parentCount = do
+            mentions <- queryConversationMentions (Just idxPath) testRepoId "issue" issueA
+            pure [cmMentionCount m | m <- mentions, cmConvId m == "cx-parent"]
+      -- The body is written before the closing braces and its line delimiter.
+      appendFile cxParentRollout
+        "{\"type\":\"response_item\",\"ordinal\":5,\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Interrupted aaaa1111"
+      void refresh
+      assertEqual "an incomplete JSON record is invisible" [3] =<< parentCount
+      assertEqual "unchanged incomplete tail is not rescanned" 0 =<< refresh
+      appendFile cxParentRollout "\"}}"
+      void refresh
+      assertEqual "JSON without its line delimiter remains pending" [3] =<< parentCount
+      appendFile cxParentRollout "\n"
+      void refresh
+      assertEqual "the completed record is indexed once" [4] =<< parentCount
+
+      appendFile cxParentRollout
+        "{\"type\":\"response_item\",\"ordinal\":6,\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Concurrent refresh of aaaa1111.\"}}\n"
+      start <- newEmptyMVar
+      done <- newEmptyMVar
+      let refreshFromAnotherConnection = do
+            readMVar start
+            withReadOnlyDatabase (directory </> "backlinks-search.sqlite3") $ \projection ->
+              refreshRepoConversationsWith defaultConversationConfig srcPaths repo projection testRepoId []
+      _ <- forkFinally refreshFromAnotherConnection (putMVar done)
+      _ <- forkFinally refreshFromAnotherConnection (putMVar done)
+      putMVar start ()
+      first <- takeMVar done >>= either throwIO pure
+      second <- takeMVar done >>= either throwIO pure
+      assertEqual "only one concurrent refresh scans the appended record" 1 (first + second)
+      assertEqual "concurrent refreshes count the record once" [5] =<< parentCount
+
+      -- Fast O(1) peek + self-healing invalidation when file is shifted/compacted
+      peek1 <- peekConversationMentionWith srcPaths repo db testRepoId "codex" "cx-parent" "issue" issueA
+      case peek1 of
+        Right p -> do
+          assert "initial O(1) peek did not require healing" (not (peekHealed p))
+          assert "initial peek content matches exact turn" ("Investigated issue aaaa1111" `Text.isInfixOf` peekContent p)
+        Left err -> ioError (userError ("expected peek1 Right, got: " <> Text.unpack err))
+
+      -- Shift offsets by prepending a new header line (simulates file rewrite/compaction)
+      oldCxBody <- BS.readFile cxParentRollout
+      BS.writeFile cxParentRollout ("{\"type\":\"world_state\",\"timestamp\":\"2026-11-29T09:59:00Z\",\"payload\":{}}\n" <> oldCxBody)
+      let peek = peekConversationMentionWith srcPaths repo db testRepoId "codex" "cx-parent" "issue" issueA
+          watermarks = withReadOnlyDatabase idxPath $ \indexDb ->
+            query indexDb "SELECT * FROM source_watermarks WHERE source='codex'" []
+      cursorsBefore <- watermarks
+      -- In the same process, a writer handle prevents the repair from opening the file.
+      withBinaryFile cxParentRollout ReadWriteMode $ \_ -> do
+        failedPeek <- peek
+        assert "temporary read failure leaves Peek unavailable" (either (const True) (const False) failedPeek)
+        assertEqual "failed repair preserves mention counts" [5] =<< parentCount
+        assertEqual "failed repair preserves existing cursors" cursorsBefore =<< watermarks
+      peek2 <- peekConversationMentionWith srcPaths repo db testRepoId "codex" "cx-parent" "issue" issueA
+      case peek2 of
+        Right p -> do
+          assert "shifted rollout triggers self-healing rescan" (peekHealed p)
+          assert "healed peek returns exact turn content" ("Investigated issue aaaa1111" `Text.isInfixOf` peekContent p)
+        Left err -> ioError (userError ("expected healed peek2 Right, got: " <> Text.unpack err))
+
+      let detail = loadConversationDetail (Just idxPath) testRepoId "codex" "cx-parent" Nothing False
+          assertHidden = do
+            assertEqual "disabled Codex rows are hidden from cached backlinks" [] =<< parentCount
+            assert "disabled direct conversation detail is unavailable" . either (const True) (const False) =<< detail
+            assert "disabled Peek is unavailable" . either (const True) (const False) =<< peek
+      saveConversationConfig defaultConversationConfig {convCodex = False}
+      assertHidden
+      mentionsWithoutCodex <- queryConversationMentions (Just idxPath) testRepoId "issue" issueA
+      assert "source opt-out keeps the other source visible" (any ((== "claude") . cmSource) mentionsWithoutCodex)
+      saveConversationConfig defaultConversationConfig {convDisabledRepos = [testRepoId]}
+      assertHidden
+      saveConversationConfig defaultConversationConfig {convEnabled = False}
+      assertHidden
+      configPath <- conversationConfigPath
+      BS.writeFile configPath "{\"sources\": false}"
+      assertHidden
+      removeFile configPath
+      createDirectory configPath
+      assertHidden
+      removeDirectory configPath
+      saveConversationConfig defaultConversationConfig
+      assertEqual "re-enabling restores cached entries" [5] =<< parentCount
+
+      withDatabase (codexDir </> "state_5.sqlite") Nothing $ \cxDb ->
+        execute cxDb "INSERT INTO threads(id,cwd,title,git_sha,source,thread_source) VALUES (?,?,?,?,'vscode','user')"
+          [SqlText "cx-metadata-only", SqlText (Text.pack canonRepoRoot), SqlText "Session without rollout", SqlText realFullSha]
+      assertEqual "a new metadata-only backlink reports an index change" 1 =<< refresh
+      metadataOnly <- queryConversationMentions (Just idxPath) testRepoId "commit" realFullSha
+      assert "session-start metadata is visible as a backlink" (any ((== "cx-metadata-only") . cmConvId) metadataOnly)
+      assertEqual "unchanged metadata does not republish the backlink" 0 =<< refresh
+
+initializeCodexThreads :: Database -> IO ()
+initializeCodexThreads cxDb =
+  execute cxDb
+    ("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, " <>
+     "updated_at INTEGER, updated_at_ms INTEGER, recency_at_ms INTEGER, cwd TEXT, title TEXT, name TEXT, " <>
+     "first_user_message TEXT, archived INTEGER, is_pinned INTEGER, git_branch TEXT, git_sha TEXT, " <>
+     "git_origin_url TEXT, model TEXT, tokens_used INTEGER, attached_thread_parent_id TEXT, agent_role TEXT, " <>
+     "source TEXT, thread_source TEXT)") []
+
+testConversationRepositoryScope :: IO ()
+testConversationRepositoryScope = withScratch "conversation-scope" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    root <- canonicalizePath directory
+    let repoAPath = root </> "project"
+        repoBPath = root </> "project-other"
+        buildPath = repoAPath </> "build"
+        collisionPath = root </> "project-build"
+        agentWorktreePath = root </> ".codex" </> "worktrees" </> "agent"
+        retiredPath = root </> "retired-worktree"
+        origin = "https://example.invalid/project.git"
+        codexDir = root </> "codex"
+        claudeDir = root </> "claude"
+        idxPath = root </> "conversations.sqlite3"
+        paths = ConversationSourcePaths idxPath codexDir claudeDir (root </> "ag") (root </> "t3") 0
+        issue = "aaaa1111222233334444555566667777"
+        codexRecord content = Aeson.encode (object
+          ["type" .= ("response_item" :: Text.Text), "payload" .= object
+            ["type" .= ("message" :: Text.Text), "role" .= ("user" :: Text.Text), "content" .= (content :: Text.Text)]]) <> "\n"
+        claudeProject cwd = claudeDir </> "projects" </> Text.unpack (encodeClaudeProjectDir cwd)
+        writeClaude cwd name transcriptCwd = do
+          let transcript = claudeProject cwd </> name <> ".jsonl"
+          createDirectoryIfMissing True (takeDirectory transcript)
+          LBS.writeFile transcript (Aeson.encode (object
+            ["type" .= ("user" :: Text.Text), "cwd" .= (transcriptCwd :: FilePath), "message" .= object
+              ["role" .= ("user" :: Text.Text), "content" .= ("See " <> issue)]]) <> "\n")
+    mapM_ (createDirectoryIfMissing True) [buildPath, repoBPath, collisionPath, agentWorktreePath, codexDir]
+    forM_ [repoAPath, repoBPath] $ \path -> do
+      callProcess "git" ["-C", path, "init", "-q"]
+      callProcess "git" ["-C", path, "remote", "add", "origin", Text.unpack origin]
+    repoA <- discoverRepository (Just repoAPath)
+    repoB <- discoverRepository (Just repoBPath)
+    assertEqual "build and sibling path encode identically" (encodeClaudeProjectDir buildPath)
+      (encodeClaudeProjectDir collisionPath)
+    writeClaude repoBPath "claude-sibling" repoBPath
+    writeClaude collisionPath "claude-collision" collisionPath
+    writeClaude buildPath "claude-build" buildPath
+    writeClaude buildPath ("claude-build" </> "subagents" </> "claude-temporary-child") retiredPath
+    writeClaude agentWorktreePath "claude-worktree" agentWorktreePath
+
+    let rollout name = codexDir </> Text.unpack name <> ".jsonl"
+    withDatabase (codexDir </> "state_5.sqlite") Nothing $ \codexDb -> do
+      initializeCodexThreads codexDb
+      forM_ [("codex-a", buildPath, SqlText origin), ("codex-b", repoBPath, SqlText origin),
+             ("codex-worktree", agentWorktreePath, SqlNull), ("codex-old-worktree", retiredPath, SqlText origin)] $
+        \(sid, cwd, remote) -> do
+          LBS.writeFile (rollout sid) (codexRecord ("See " <> issue))
+          execute codexDb
+            "INSERT INTO threads(id,rollout_path,cwd,title,git_origin_url,source,thread_source) VALUES (?,?,?,?,?,'vscode','user')"
+            [SqlText sid, SqlText (Text.pack (rollout sid)), SqlText (Text.pack cwd), SqlText sid, remote]
+
+    -- Rebuild an older disposable index that had a global watermark key.
+    withDatabase idxPath Nothing $ \idxDb -> do
+      execute idxDb "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)" []
+      execute idxDb "INSERT INTO meta VALUES ('schema_version','6')" []
+      execute idxDb "CREATE TABLE source_watermarks(source TEXT,source_key TEXT,PRIMARY KEY(source,source_key))" []
+
+    withDatabase (root </> "projection.sqlite3") Nothing $ \projection -> do
+      execute projection "CREATE TABLE issues(id TEXT,removed_at TEXT)" []
+      execute projection "CREATE TABLE documents(id TEXT,path TEXT)" []
+      execute projection "INSERT INTO issues VALUES (?,NULL)" [SqlText issue]
+      let refresh repo repoId worktrees =
+            void (refreshRepoConversationsWith defaultConversationConfig paths repo projection repoId worktrees)
+          refreshA = refresh repoA "repo-a" [agentWorktreePath]
+          refreshB = refresh repoB "repo-b" []
+          mentions repoId = queryConversationMentions (Just idxPath) repoId "issue" issue
+          ids repoId = Set.fromList . map cmConvId <$> mentions repoId
+          count repoId sid = map cmMentionCount . filter ((== sid) . cmConvId) <$> mentions repoId
+          detail repoId sid = loadConversationDetail (Just idxPath) repoId "codex" sid (Just ("issue", issue)) False
+          peek repo repoId sid = peekConversationMentionWith paths repo projection repoId "codex" sid "issue" issue
+          available = either (const False) (const True)
+          expectedA = Set.fromList ["claude-build", "claude-worktree", "codex-a", "codex-worktree", "codex-old-worktree"]
+          expectedB = Set.fromList ["claude-sibling", "codex-b", "codex-old-worktree"]
+      refreshA
+      refreshB
+      assertEqual "first repo keeps build and temporary worktree conversations" expectedA =<< ids "repo-a"
+      assertEqual "second repo only includes its own checkout and unresolved origin fallback" expectedB =<< ids "repo-b"
+      assertEqual "Claude subagent inherits project scope while working outside Git" [2] =<< count "repo-a" "claude-build"
+      assert "refreshing the second repo preserves first repo detail" . available =<< detail "repo-a" "codex-a"
+      assert "same-origin checkout cannot open another checkout's detail" . not . available =<< detail "repo-b" "codex-a"
+      assert "same-origin checkout cannot Peek another checkout's mention" . not . available =<< peek repoB "repo-b" "codex-a"
+      forM_ [(repoA,"repo-a"), (repoB,"repo-b")] $ \(repo, repoId) -> do
+        assert "both repos can open a legitimate shared fallback" . available =<< detail repoId "codex-old-worktree"
+        assert "both repos can Peek a legitimate shared fallback" . available =<< peek repo repoId "codex-old-worktree"
+
+      LBS.appendFile (rollout "codex-old-worktree") (codexRecord ("Follow up " <> issue))
+      refreshB
+      assertEqual "refresh only advances the second repo's cursor" [1] =<< count "repo-a" "codex-old-worktree"
+      assertEqual "second repo indexed the appended mention" [2] =<< count "repo-b" "codex-old-worktree"
+      refreshA
+      assertEqual "first repo can independently index the same append" [2] =<< count "repo-a" "codex-old-worktree"
+
+      -- Once Codex has a concrete checkout for a previously unresolved row, retire the weaker match.
+      withDatabase (codexDir </> "state_5.sqlite") Nothing $ \codexDb ->
+        execute codexDb "UPDATE threads SET cwd=? WHERE id='codex-old-worktree'" [SqlText (Text.pack repoBPath)]
+      refreshA
+      refreshB
+      assertEqual "first repo drops the stale origin-only match" [] =<< count "repo-a" "codex-old-worktree"
+      assertEqual "checkout retains the now-resolved conversation" [2] =<< count "repo-b" "codex-old-worktree"
+      assert "old origin-only direct route disappears" . not . available =<< detail "repo-a" "codex-old-worktree"
+
+      writeClaude buildPath "claude-build" collisionPath
+      staleClaude <- peekConversationMentionWith paths repoA projection "repo-a" "claude" "claude-build" "issue" issue
+      assert "Claude Peek repair rejects a replacement whose cwd is outside the repo" (not (available staleClaude))
+      assertEqual "rejecting a replacement removes the old Claude conversation row" [] =<< count "repo-a" "claude-build"
+
+testConversationSubagentLineage :: IO ()
+testConversationSubagentLineage = withScratch "conversation-lineage" $ \directory ->
+  withTemporaryHome (directory </> "home") $ do
+    root <- canonicalizePath directory
+    let repoPath = root </> "project"
+        codexDir = root </> "codex"
+        claudeDir = root </> "claude"
+        idxPath = root </> "conversations.sqlite3"
+        paths = ConversationSourcePaths idxPath codexDir claudeDir (root </> "ag") (root </> "t3") 0
+        repoId = "repo-lineage"
+        issue = "aaaa1111222233334444555566667777"
+        line :: Value -> LBS.ByteString
+        line v = Aeson.encode v <> "\n"
+        codexMessage role content = line (object
+          [ "type" .= ("response_item" :: Text.Text), "timestamp" .= ("2026-11-29T10:00:00Z" :: Text.Text)
+          , "payload" .= object
+              ["type" .= ("message" :: Text.Text), "role" .= (role :: Text.Text), "content" .= (content :: Text.Text)]])
+        codexSpawned child = line (object
+          [ "type" .= ("event_msg" :: Text.Text), "timestamp" .= ("2026-11-29T10:00:01Z" :: Text.Text)
+          , "payload" .= object
+              [ "type" .= ("item_completed" :: Text.Text)
+              , "item" .= object
+                  [ "type" .= ("SubAgentActivity" :: Text.Text), "kind" .= ("started" :: Text.Text)
+                  , "agent_thread_id" .= (child :: Text.Text)]]])
+        rollout name = codexDir </> Text.unpack name <> ".jsonl"
+        subagentSource parent = "{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"" <> parent <> "\",\"depth\":1}}}"
+    mapM_ (createDirectoryIfMissing True) [repoPath, codexDir]
+    callProcess "git" ["-C", repoPath, "init", "-q"]
+    repo <- discoverRepository (Just repoPath)
+
+    -- Codex: cx-root launches cx-mid and cx-sib; cx-mid launches cx-leaf. Only cx-leaf and cx-sib mention the issue.
+    LBS.writeFile (rollout "cx-root") $ mconcat
+      [ codexMessage "user" "Audit the release pipeline."
+      , codexSpawned "cx-mid"
+      , codexMessage "assistant" ("Delegated the pipeline audit. " <> Text.replicate 9000 "padding ")
+      , codexMessage "user" "Also check the docs."
+      , codexSpawned "cx-sib"
+      , codexMessage "assistant" "Delegated the docs check."
+      ]
+    LBS.writeFile (rollout "cx-mid") $ mconcat
+      [ codexMessage "user" "Audit the pipeline stages."
+      , codexSpawned "cx-leaf"
+      , codexMessage "assistant" "Asked a worker to inspect the build stage."
+      ]
+    LBS.writeFile (rollout "cx-leaf") (codexMessage "assistant" ("The build stage is tracked in " <> issue <> "."))
+    LBS.writeFile (rollout "cx-sib") (codexMessage "assistant" ("Docs reference " <> issue <> " too."))
+    withDatabase (codexDir </> "state_5.sqlite") Nothing $ \codexDb -> do
+      initializeCodexThreads codexDb
+      execute codexDb "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)" []
+      forM_ [ ("cx-root", "Release pipeline audit", "vscode", "user", Nothing, 100)
+            , ("cx-mid", "Pipeline stages", subagentSource "cx-root", "subagent", Just "cx-root", 200)
+            , ("cx-leaf", "Build stage worker", subagentSource "cx-mid", "subagent", Just "cx-mid", 300)
+            , ("cx-sib", "Docs check", subagentSource "cx-root", "subagent", Just "cx-root", 150)
+            ] $ \(sid, title, src, threadSrc, parent, updated) -> do
+        execute codexDb
+          "INSERT INTO threads(id,rollout_path,cwd,title,updated_at,source,thread_source) VALUES (?,?,?,?,?,?,?)"
+          [ SqlText sid, SqlText (Text.pack (rollout sid)), SqlText (Text.pack repoPath), SqlText title
+          , SqlInteger (1795946400 + updated), SqlText src, SqlText threadSrc ]
+        forM_ parent $ \p ->
+          execute codexDb "INSERT INTO thread_spawn_edges VALUES (?,?,'completed')" [SqlText p, SqlText sid]
+
+    -- Claude: the session launches agent abc123 through the Agent tool. Only the subagent mentions the issue.
+    let session = "11111111-2222-3333-4444-555555555555"
+        projectDir = claudeDir </> "projects" </> Text.unpack (encodeClaudeProjectDir repoPath)
+        subagentDir = projectDir </> Text.unpack session </> "subagents"
+        claudeRecord :: Text.Text -> Bool -> Value -> LBS.ByteString
+        claudeRecord kind sidechain message = line (object
+          [ "type" .= kind, "sessionId" .= session, "isSidechain" .= sidechain, "cwd" .= repoPath
+          , "timestamp" .= ("2026-11-29T11:00:00Z" :: Text.Text), "message" .= message ])
+    createDirectoryIfMissing True subagentDir
+    LBS.writeFile (projectDir </> Text.unpack session <> ".jsonl") $ mconcat
+      [ claudeRecord "user" False (object ["role" .= ("user" :: Text.Text), "content" .= ("Audit the encoders." :: Text.Text)])
+      , claudeRecord "assistant" False (object ["role" .= ("assistant" :: Text.Text), "content" .=
+          [object ["type" .= ("tool_use" :: Text.Text), "id" .= ("toolu_1" :: Text.Text), "name" .= ("Agent" :: Text.Text),
+                   "input" .= object ["description" .= ("Audit encoders" :: Text.Text)]]]])
+      , claudeRecord "user" False (object ["role" .= ("user" :: Text.Text), "content" .=
+          [object ["type" .= ("tool_result" :: Text.Text), "tool_use_id" .= ("toolu_1" :: Text.Text),
+                   "content" .= ("Async agent launched successfully. agentId: abc123" :: Text.Text)]]])
+      , claudeRecord "assistant" False (object ["role" .= ("assistant" :: Text.Text), "content" .= ("Waiting on the audit." :: Text.Text)])
+      ]
+    LBS.writeFile (subagentDir </> "agent-abc123.jsonl") $ mconcat
+      [ claudeRecord "user" True (object ["role" .= ("user" :: Text.Text), "content" .= ("Read-only audit of every text encoder in the repository." :: Text.Text)])
+      , claudeRecord "assistant" True (object ["role" .= ("assistant" :: Text.Text), "content" .= ("Encoder bug filed as " <> issue)])
+      ]
+    LBS.writeFile (subagentDir </> "agent-abc123.meta.json")
+      (Aeson.encode (object ["description" .= ("Audit encoders" :: Text.Text), "toolUseId" .= ("toolu_1" :: Text.Text)]))
+
+    withDatabase (root </> "projection.sqlite3") Nothing $ \projection -> do
+      execute projection "CREATE TABLE issues(id TEXT,removed_at TEXT)" []
+      execute projection "CREATE TABLE documents(id TEXT,path TEXT)" []
+      execute projection "INSERT INTO issues VALUES (?,NULL)" [SqlText issue]
+      void (refreshRepoConversationsWith defaultConversationConfig paths repo projection repoId [])
+
+    mentions <- queryConversationMentions (Just idxPath) repoId "issue" issue
+    let rowFor src = filter ((== src) . cmSource) mentions
+        detail src convId launched = do
+          result <- loadConversationDetailFocused (Just idxPath) repoId src convId (Just ("issue", issue)) launched False
+          either (\err -> ioError (userError ("expected detail for " <> Text.unpack convId <> ": " <> Text.unpack err))) pure result
+        launchedIn d = [(ctIndex t, ctLaunched t) | t <- cdTurns d, not (null (ctLaunched t))]
+    case (rowFor "codex", rowFor "claude") of
+      ([codexRow], [claudeRow]) -> do
+        assertEqual "Codex subagent hits group under the interactive root" "cx-root" (cmConvId codexRow)
+        assertEqual "Claude sidechain hit groups under its session" session (cmConvId claudeRow)
+        assertEqual "Codex row points at the most recent subagent that mentioned the issue" "cx-leaf" (cmMatchConvId codexRow)
+        assertEqual "Codex row names that subagent" "Build stage worker" (cmMatchTitle codexRow)
+        assertEqual "Codex row lists every mentioning subagent, nested ones included"
+          ["cx-leaf", "cx-sib"] (map clConvId (cmSubagents codexRow))
+        assertEqual "Codex mention count sums the subagents" 2 (cmMentionCount codexRow)
+        assertEqual "Claude row points at the sidechain transcript" "agent-abc123" (cmMatchConvId claudeRow)
+        assertEqual "Claude subagent is titled by its Agent description" "Audit encoders" (cmMatchTitle claudeRow)
+        forM_ [codexRow, claudeRow] $ \row -> do
+          parentDetail <- detail (cmSource row) (cmConvId row) Nothing
+          assertEqual ("the parent alone has no matching turn for " <> Text.unpack (cmSource row)) [] (cdMatchedTurnIndices parentDetail)
+          matchDetail <- detail (cmSource row) (cmMatchConvId row) Nothing
+          assert ("backlink destination for " <> Text.unpack (cmSource row) <> " lands on a matching turn")
+            (not (null (cdMatchedTurnIndices matchDetail)))
+          assert "subagent detail is marked as a subagent" (cdIsSubagent matchDetail)
+
+        let html = backlinksSection "issue" issue [] [] mentions
+        assert "row links the subagent title to its mention"
+          ("/conversation/codex/cx-leaf?target_type=issue" `Text.isInfixOf` html)
+        assert "row links the parent title to the launch of the mentioning branch"
+          ("/conversation/codex/cx-root?target_type=issue" `Text.isInfixOf` html && "launched=cx-leaf" `Text.isInfixOf` html)
+        assert "row offers the other mentioning subagent" ("/conversation/codex/cx-sib?target_type=issue" `Text.isInfixOf` html)
+        assert "Claude row links the sidechain transcript" ("/conversation/claude/agent-abc123?target_type=issue" `Text.isInfixOf` html)
+      other -> ioError (userError ("expected one Codex and one Claude row, got " <> show other))
+
+    leaf <- detail "codex" "cx-leaf" Nothing
+    assertEqual "nested subagent lineage runs from the root through its launcher"
+      ["cx-root", "cx-mid"] (map clConvId (cdLineage leaf))
+    root' <- detail "codex" "cx-root" Nothing
+    assertEqual "root is not a subagent and has no lineage" (False, []) (cdIsSubagent root', cdLineage root')
+    assertEqual "root lists the subagents it launched directly"
+      (Set.fromList ["cx-mid", "cx-sib"]) (Set.fromList (map clConvId (cdChildren root')))
+    assertEqual "each launch is marked on the turn that started it" [(1, ["cx-mid"]), (2, ["cx-sib"])] (launchedIn root')
+    mid <- detail "codex" "cx-mid" Nothing
+    assertEqual "intermediate subagent lists its own child" ["cx-leaf"] (map clConvId (cdChildren mid))
+    assertEqual "intermediate subagent lineage stops at the root" ["cx-root"] (map clConvId (cdLineage mid))
+
+    towardLeaf <- detail "codex" "cx-root" (Just "cx-leaf")
+    assertEqual "a descendant focuses the root's launch of that branch" (Just "cx-mid") (cdLaunchFocus towardLeaf)
+    assertEqual "launch focus lands on the first turn" [1] (cdMatchedTurnIndices towardLeaf)
+    towardSibling <- detail "codex" "cx-root" (Just "cx-sib")
+    assertEqual "launch past a 64 KiB record lands on the second turn" [2] (cdMatchedTurnIndices towardSibling)
+    unrelated <- detail "codex" "cx-mid" (Just "cx-sib")
+    assertEqual "a subagent from another branch has no launch point here" (Nothing, []) (cdLaunchFocus unrelated, cdMatchedTurnIndices unrelated)
+
+    sidechain <- detail "claude" "agent-abc123" Nothing
+    assertEqual "Claude sidechain lineage is its session" [session] (map clConvId (cdLineage sidechain))
+    sessionLaunch <- detail "claude" session (Just "agent-abc123")
+    assertEqual "Claude session lists its sidechain" ["agent-abc123"] (map clConvId (cdChildren sessionLaunch))
+    assertEqual "Claude launch point is the turn with the Agent call" [1] (cdMatchedTurnIndices sessionLaunch)
+    assertEqual "Claude launch is marked on that turn" [(1, ["agent-abc123"])] (launchedIn sessionLaunch)
+
+    -- The offset search must find a needle that straddles its 64 KiB read boundary.
+    let probe = root </> "probe.jsonl"
+        firstLine = BS.replicate 65530 97 <> "\n"
+        needle = "needle-0123456789"
+    BS.writeFile probe (firstLine <> "zzz" <> needle <> "\n")
+    assertEqual "needle across a chunk boundary reports its line start"
+      (Just (fromIntegral (BS.length firstLine))) =<< findFirstLineContaining probe needle
+    assertEqual "needle on the first line reports offset zero" (Just 0) =<< findFirstLineContaining probe "aaaa"
+    assertEqual "missing needle reports nothing" Nothing =<< findFirstLineContaining probe "absent-needle"

@@ -170,7 +170,7 @@
       const url = new URL(href, base);
       if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/file' ||
           url.pathname === '/docs' || url.pathname === '/decisions' || url.pathname === '/health' ||
-          url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc|commit)\//.test(url.pathname))) {
+          url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc|commit|conversation)\//.test(url.pathname))) {
         url.searchParams.set('repo', repository);
         link.setAttribute('href', url.pathname + url.search + url.hash);
       }
@@ -229,7 +229,7 @@
     }
     // Browser-owned textarea state includes the draft, caret, IME composition,
     // undo stack and manual size; never rewrite it from the empty template.
-    // Also preserve an open quick-jump palette so SSE refreshes never wipe active search.
+    // Also preserve an open quick-jump palette across SSE refreshes.
     if ((!current.matches('textarea') || !editable(current)) &&
         !(current.matches('#cmd-palette') && !current.hidden)) patchChildren(current, incoming);
     if (value !== undefined && current.value !== value) current.value = value;
@@ -795,7 +795,7 @@
         const address = location.href;
         controller = new AbortController();
         const response = await fetch(address, {cache: 'no-store', credentials: 'same-origin', signal: controller.signal});
-        if (!response.ok) throw new Error('Page refresh failed');
+        if (!response.ok && response.status !== 404) throw new Error('Page refresh failed');
         const incoming = new DOMParser().parseFromString(await response.text(), 'text/html');
         const next = incoming.querySelector('script[data-revision]');
         if (!next) throw new Error('Not a Gremlin page');

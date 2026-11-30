@@ -8,6 +8,7 @@ module Gremlin.FileIndex
   , scanLineMentions
   , scanTextMentions
   , refreshRepoFileIndex
+  , refreshRepoFileIndexWithMatcher
   , queryFileMentions
   , fileIndexPath
   ) where
@@ -24,7 +25,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Time.Clock.POSIX (getPOSIXTime, utcTimeToPOSIXSeconds)
-import Gremlin.Database (Database, SqlValue (..), execute, query, withDatabase)
+import Gremlin.Database (Database, SqlValue (..), execute, query, withDatabase, withReadOnlyDatabase)
 import Gremlin.Repository (Repository (..), gitText)
 import System.Directory
   ( canonicalizePath
@@ -299,9 +300,14 @@ initializeFileIndexSchema db = do
 -- Scans Tier 1 docs first, then Tier 2 source code. Returns number of files scanned.
 refreshRepoFileIndex :: Repository -> Database -> IO Int
 refreshRepoFileIndex repo projectionDb = do
+  matcher <- loadRepoRefMatcher repo projectionDb
+  refreshRepoFileIndexWithMatcher repo matcher
+
+-- Lock-free refresh using an already-loaded RepoRefMatcher (so projection DB locks can be released first).
+refreshRepoFileIndexWithMatcher :: Repository -> RepoRefMatcher -> IO Int
+refreshRepoFileIndexWithMatcher repo matcher = do
   let dbPath = fileIndexPath repo
   createDirectoryIfMissing True (takeDirectory dbPath)
-  matcher <- loadRepoRefMatcher repo projectionDb
   candidates <- listIndexableRepoFiles repo
   nowSec <- round <$> getPOSIXTime :: IO Int64
   withDatabase dbPath Nothing $ \idxDb -> do
@@ -370,8 +376,7 @@ queryFileMentions repo targetType targetId = do
   if not exists
     then pure []
     else do
-      res <- tryIOError $ withDatabase dbPath Nothing $ \idxDb -> do
-        initializeFileIndexSchema idxDb
+      res <- tryIOError $ withReadOnlyDatabase dbPath $ \idxDb -> do
         rows <- query idxDb
           ("SELECT path,tier,line_no,byte_offset,mention_count,snippet FROM file_mentions " <>
            "WHERE target_type=? AND target_id=? ORDER BY tier ASC, path ASC LIMIT 40")

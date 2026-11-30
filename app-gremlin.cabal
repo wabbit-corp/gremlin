@@ -41,6 +41,7 @@ library
       Gremlin.App
       Gremlin.CLI
       Gremlin.Config
+      Gremlin.Conversations
       Gremlin.Crypto
       Gremlin.Database
       Gremlin.Event
@@ -94,7 +95,7 @@ library
 
 executable gremlin
   import: warnings
-  ghc-options: -threaded -rtsopts
+  ghc-options: -threaded -rtsopts "-with-rtsopts=-N2"
   hs-source-dirs: app
   main-is: Main.hs
   build-depends:

@@ -4,6 +4,7 @@ module Gremlin.Database
   ( Database
   , SqlValue (..)
   , withDatabase
+  , withReadOnlyDatabase
   , execute
   , query
   , initializeSchema
@@ -102,6 +103,26 @@ withDatabase path key action = bracket open close $ \database -> do
     pointer <- peek databasePtr
     if status == 0 then pure (Database pointer) else do
       message <- if pointer == nullPtr then pure "unable to open database" else databaseError pointer
+      when (pointer /= nullPtr) (c_close pointer >> pure ())
+      ioError (userError message)
+  close (Database pointer) = do
+    status <- c_close pointer
+    unless (status == 0) (databaseError pointer >>= ioError . userError)
+
+-- Strictly read-only SQLite connection for inspecting external tool databases
+-- without creating WAL/SHM files or acquiring write locks.
+withReadOnlyDatabase :: FilePath -> (Database -> IO a) -> IO a
+withReadOnlyDatabase path action = bracket open close $ \database -> do
+  execute database "PRAGMA query_only = ON" []
+  execute database "PRAGMA busy_timeout = 500" []
+  action database
+ where
+  -- SQLITE_OPEN_READONLY (1) | SQLITE_OPEN_FULLMUTEX (65536)
+  open = BS.useAsCString (Text.encodeUtf8 (Text.pack path)) $ \pathPtr -> alloca $ \databasePtr -> do
+    status <- c_open pathPtr databasePtr (1 + 65536) nullPtr
+    pointer <- peek databasePtr
+    if status == 0 then pure (Database pointer) else do
+      message <- if pointer == nullPtr then pure "unable to open database read-only" else databaseError pointer
       when (pointer /= nullPtr) (c_close pointer >> pure ())
       ioError (userError message)
   close (Database pointer) = do
