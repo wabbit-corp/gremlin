@@ -10,11 +10,13 @@ module Gremlin.FileIndex
   , refreshRepoFileIndex
   , refreshRepoFileIndexWithMatcher
   , queryFileMentions
+  , loadFileIndexStats
+  , clearRepoFileIndex
   , fileIndexPath
   ) where
 
 import Control.Exception (onException)
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, void, when)
 import qualified Data.ByteString as BS
 import Data.Char (isAlphaNum, isDigit, isHexDigit)
 import Data.Int (Int64)
@@ -386,6 +388,34 @@ queryFileMentions repo targetType targetId = do
           | [SqlText p, SqlInteger tier, SqlInteger lineNo, SqlInteger byteOff, SqlInteger cnt, SqlText snip] <- rows
           ]
       pure (either (const []) id res)
+
+loadFileIndexStats :: Repository -> IO (Int, Int)
+loadFileIndexStats repo = do
+  let dbPath = fileIndexPath repo
+  exists <- doesFileExist dbPath
+  if not exists
+    then pure (0, 0)
+    else do
+      res <- tryIOError $ withReadOnlyDatabase dbPath $ \idxDb -> do
+        fRows <- query idxDb "SELECT count(*) FROM file_scan_state" []
+        mRows <- query idxDb "SELECT count(*) FROM file_mentions" []
+        let fCnt = case fRows of [[SqlInteger n]] -> fromIntegral n; _ -> 0
+            mCnt = case mRows of [[SqlInteger n]] -> fromIntegral n; _ -> 0
+        pure (fCnt, mCnt)
+      pure (either (const (0, 0)) id res)
+
+clearRepoFileIndex :: Repository -> IO ()
+clearRepoFileIndex repo = do
+  let dbPath = fileIndexPath repo
+  exists <- doesFileExist dbPath
+  when exists $ void $ tryIOError $ withDatabase dbPath Nothing $ \idxDb -> do
+    initializeFileIndexSchema idxDb
+    execute idxDb "BEGIN IMMEDIATE" []
+    let wipe = do
+          execute idxDb "DELETE FROM file_mentions" []
+          execute idxDb "DELETE FROM file_scan_state" []
+          execute idxDb "COMMIT" []
+    wipe `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
 
 listIndexableRepoFiles :: Repository -> IO [(Int, Text, Maybe Text)]
 listIndexableRepoFiles repo = do

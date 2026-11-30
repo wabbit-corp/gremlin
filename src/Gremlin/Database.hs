@@ -26,6 +26,7 @@ import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, intPtrToPtr, nullPtr)
 import Foreign.Storable (peek)
+import System.IO.Error (tryIOError)
 
 data CDatabase
 data CStatement
@@ -111,15 +112,30 @@ withDatabase path key action = bracket open close $ \database -> do
 
 -- Strictly read-only SQLite connection for inspecting external tool databases
 -- without creating WAL/SHM files or acquiring write locks.
+-- Falls back to SQLite URI immutable=1 if a WAL-mode database lacks a -shm file.
 withReadOnlyDatabase :: FilePath -> (Database -> IO a) -> IO a
-withReadOnlyDatabase path action = bracket open close $ \database -> do
-  execute database "PRAGMA query_only = ON" []
-  execute database "PRAGMA busy_timeout = 500" []
-  action database
+withReadOnlyDatabase path action = bracket openRo close action
  where
-  -- SQLITE_OPEN_READONLY (1) | SQLITE_OPEN_FULLMUTEX (65536)
-  open = BS.useAsCString (Text.encodeUtf8 (Text.pack path)) $ \pathPtr -> alloca $ \databasePtr -> do
-    status <- c_open pathPtr databasePtr (1 + 65536) nullPtr
+  openRo = do
+    normal <- tryIOError $ do
+      db <- openWith path (1 + 65536)
+      (do
+        execute db "PRAGMA query_only = ON" []
+        execute db "PRAGMA busy_timeout = 500" []
+        _ <- query db "SELECT 1 FROM sqlite_master LIMIT 1" []
+        pure db) `onException` close db
+    case normal of
+      Right db -> pure db
+      Left _ -> do
+        let uriPath = "file:" <> encodeUriPath (Text.pack path) <> "?mode=ro&immutable=1"
+        db <- openWith (Text.unpack uriPath) (1 + 64 + 65536)
+        (do
+          execute db "PRAGMA query_only = ON" []
+          execute db "PRAGMA busy_timeout = 500" []
+          pure db) `onException` close db
+  -- SQLITE_OPEN_READONLY (1) | SQLITE_OPEN_URI (64) | SQLITE_OPEN_FULLMUTEX (65536)
+  openWith target flags = BS.useAsCString (Text.encodeUtf8 (Text.pack target)) $ \pathPtr -> alloca $ \databasePtr -> do
+    status <- c_open pathPtr databasePtr flags nullPtr
     pointer <- peek databasePtr
     if status == 0 then pure (Database pointer) else do
       message <- if pointer == nullPtr then pure "unable to open database read-only" else databaseError pointer
@@ -128,6 +144,7 @@ withReadOnlyDatabase path action = bracket open close $ \database -> do
   close (Database pointer) = do
     status <- c_close pointer
     unless (status == 0) (databaseError pointer >>= ioError . userError)
+  encodeUriPath = Text.replace "#" "%23" . Text.replace "?" "%3F" . Text.replace "%" "%25"
 
 setKey :: Database -> BS.ByteString -> IO ()
 setKey (Database database) key = withCString "main" $ \schema ->

@@ -8,6 +8,7 @@ module Gremlin.Conversations
   , ConversationTurn (..)
   , ConversationDetail (..)
   , ConversationLink (..)
+  , ConversationIndexStats (..)
   , PeekTurnResult (..)
   , defaultConversationConfig
   , defaultConversationSourcePaths
@@ -23,6 +24,8 @@ module Gremlin.Conversations
   , queryConversationMentions
   , loadConversationDetail
   , loadConversationDetailFocused
+  , loadConversationStats
+  , clearRepoConversationIndex
   , findFirstLineContaining
   , peekConversationMention
   , peekConversationMentionWith
@@ -38,6 +41,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
+import Data.Char (digitToInt, isHexDigit)
 import Data.Int (Int64)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (mapAccumL, nub, sortOn)
@@ -160,6 +164,8 @@ data ConversationMention = ConversationMention
   , cmFirstByteLen :: !(Maybe Int)
   , cmSnippet :: !Text
   , cmDeepLink :: !(Maybe Text)
+  , cmAppLinks :: ![(Text, Text)]
+    -- ^ Native app deeplinks as (appLabel, url); merged T3 + Codex/Claude rows carry both.
   , cmResumeCommand :: !(Maybe Text)
   }
   deriving stock (Eq, Show)
@@ -201,6 +207,7 @@ data ConversationDetail = ConversationDetail
   , cdGitBranch :: !(Maybe Text)
   , cdModel :: !(Maybe Text)
   , cdDeepLink :: !(Maybe Text)
+  , cdAppLinks :: ![(Text, Text)]
   , cdResumeCommand :: !(Maybe Text)
   , cdTurns :: ![ConversationTurn]
   , cdMatchedTurnIndices :: ![Int]
@@ -213,6 +220,13 @@ data ConversationDetail = ConversationDetail
     -- ^ Subagents this conversation launched directly, in launch order.
   , cdLaunchFocus :: !(Maybe Text)
     -- ^ The direct child whose launch point the matched turns show.
+  }
+  deriving stock (Eq, Show)
+
+data ConversationIndexStats = ConversationIndexStats
+  { cisTotalConversations :: !Int
+  , cisTotalMentions :: !Int
+  , cisBySource :: ![(Text, Int)]
   }
   deriving stock (Eq, Show)
 
@@ -385,7 +399,7 @@ refreshRepoConversationsWithMatcherAndPaths readConfig paths repo matcher repoId
         tryIOError (gitText repo ["remote", "get-url", "origin"])
       withConversationIndexWriter (pathsIndexDb paths) $ do
         sources <- flip enabledConversationSources repoId <$> readConfig
-        if all (`notElem` sources) ["codex", "claude"]
+        if null sources
           then pure 0
           else withDatabase (pathsIndexDb paths) Nothing $ \idxDb -> do
             initializeConvIndexSchema idxDb
@@ -395,7 +409,13 @@ refreshRepoConversationsWithMatcherAndPaths readConfig paths repo matcher repoId
             claudeCount <- if "claude" `elem` sources
               then indexClaudeRepo paths idxDb matcher repoId canonMain allRoots workspaceOwner
               else pure 0
-            pure (codexCount + claudeCount)
+            agCount <- if "antigravity" `elem` sources
+              then indexAntigravityRepo paths idxDb matcher repoId canonMain workspaceOwner
+              else pure 0
+            t3Count <- if "t3" `elem` sources
+              then indexT3Repo paths idxDb matcher repoId canonMain workspaceOwner
+              else pure 0
+            pure (codexCount + claudeCount + agCount + t3Count)
 
 conversationWorktreeRoots :: Repository -> [FilePath] -> IO [FilePath]
 conversationWorktreeRoots repo extraRoots = do
@@ -1029,6 +1049,565 @@ updateClaudeMeta !acc rawBytes
   shouldParse = isTitleMeta || isSideLine || (needUserMeta && isUserLine) || (needAssistantMeta && isAssistantLine)
 
 -- ============================================================================
+-- Adapter 3: Antigravity (~/.gemini/antigravity/conversation_summaries.db + transcript.jsonl)
+-- ============================================================================
+
+data AntigravityConvRow = AntigravityConvRow
+  { agId :: !Text
+  , agTitle :: !Text
+  , agStepCount :: !(Maybe Int64)
+  , agLastModifiedAt :: !(Maybe Text)
+  , agLastUserAt :: !(Maybe Text)
+  , agWorkspacePaths :: ![Text]
+  , agStatus :: !Text
+  , agParentId :: !(Maybe Text)
+  , agSpawnParentId :: !(Maybe Text)
+  , agIsSubagent :: !Bool
+  , agTranscriptPath :: !FilePath
+  }
+
+indexAntigravityRepo
+  :: ConversationSourcePaths -> Database -> RepoRefMatcher -> Text -> FilePath
+  -> (Text -> IO (Maybe Bool)) -> IO Int
+indexAntigravityRepo paths idxDb matcher repoId canonMain workspaceOwner = do
+  let summaryDbPath = pathsAntigravityDir paths </> "conversation_summaries.db"
+  exists <- doesFileExist summaryDbPath
+  if not exists
+    then pure 0
+    else do
+      rowsRes <- tryIOError $ withReadOnlyDatabase summaryDbPath $ \agDb -> do
+        parentRows <- either (const []) id <$> tryIOError
+          (query agDb "SELECT conversation_id,parent_id FROM conversation_parents" [])
+        let parentTblMap = Map.fromList
+              [(cid, pid) | [SqlText cid, SqlText pid] <- parentRows, not (Text.null pid)]
+        summaryRows <- query agDb
+          ("SELECT conversation_id,COALESCE(title,''),COALESCE(step_count,0)," <>
+           "COALESCE(last_modified_time,''),COALESCE(workspace_uris,''),COALESCE(status,'')," <>
+           "COALESCE(parent_conversation_id,''),COALESCE(nesting_depth,0)," <>
+           "COALESCE(not_fully_idle,0),COALESCE(last_user_input_time,''),COALESCE(app_data_dir,'') " <>
+           "FROM conversation_summaries ORDER BY last_modified_time DESC") []
+        pure (parseAgRows (pathsAntigravityDir paths) parentTblMap summaryRows)
+      case rowsRes of
+        Left _ -> pure 0
+        Right convs -> do
+          let convMap = Map.fromList [(agId c, c) | c <- convs]
+          matching <- filterM (matchesAgRepo convMap) convs
+          scanned <- mapM (\c -> do
+            n <- indexAntigravityConv idxDb matcher repoId canonMain c
+            when (n > 0 && pathsPaceDelayMicros paths > 0) (threadDelay (pathsPaceDelayMicros paths))
+            pure n) matching
+          pure (sum scanned)
+ where
+  parseAgRows defaultAgDir parentTblMap rows =
+    let directParentMap = Map.union parentTblMap $ Map.fromList
+          [ (cid, pid)
+          | [SqlText cid, _, _, _, _, _, SqlText pid, _, _, _, _] <- rows
+          , not (Text.null pid)
+          ]
+        resolveRoot seen cid = case Map.lookup cid directParentMap of
+          Just p | Set.notMember p seen -> resolveRoot (Set.insert cid seen) p
+          _ -> cid
+    in mapMaybe (parseOne defaultAgDir directParentMap resolveRoot) rows
+
+  parseOne defaultAgDir directParentMap resolveRoot
+    [ SqlText cid, SqlText rawTitle, stepVal, SqlText lastMod, SqlText wsUris
+    , SqlText statusStr, SqlText directParentCol, depthVal, notIdleVal, SqlText lastUser, SqlText appDir
+    ] =
+    let mDirectParent = nonEmptyText directParentCol `orElseMaybe` Map.lookup cid directParentMap
+        isSub = sqlInt depthVal > 0 || isJust mDirectParent
+        mRootParent = fmap (resolveRoot (Set.singleton cid)) mDirectParent
+        title = cleanTitle rawTitle ("Antigravity " <> Text.take 8 cid)
+        wsPaths = parseWorkspaceUris wsUris
+        isRunning = statusStr == "CASCADE_RUN_STATUS_RUNNING" || sqlInt notIdleVal /= 0
+        stTxt = if isRunning then "running" else "idle"
+        appDirStr = Text.unpack (Text.strip appDir)
+        baseDir
+          | null appDirStr = defaultAgDir
+          | isAbsolute appDirStr = appDirStr
+          | otherwise = takeDirectory defaultAgDir </> appDirStr
+        transcriptPath = baseDir </> "brain" </> Text.unpack cid </> ".system_generated" </> "logs" </> "transcript.jsonl"
+    in Just AntigravityConvRow
+        { agId = cid
+        , agTitle = title
+        , agStepCount = sqlMaybeInt stepVal
+        , agLastModifiedAt = normalizeAgTimestamp lastMod
+        , agLastUserAt = normalizeAgTimestamp lastUser
+        , agWorkspacePaths = wsPaths
+        , agStatus = stTxt
+        , agParentId = if isSub then mRootParent else Nothing
+        , agSpawnParentId = if isSub then mDirectParent else Nothing
+        , agIsSubagent = isSub
+        , agTranscriptPath = transcriptPath
+        }
+  parseOne _ _ _ _ = Nothing
+
+  matchesAgRepo convMap conv = do
+    ownHit <- anyWorkspaceMatches (agWorkspacePaths conv)
+    case ownHit of
+      Just b -> pure b
+      Nothing -> case agParentId conv >>= (`Map.lookup` convMap) of
+        Just parent | agIsSubagent conv -> fromMaybe False <$> anyWorkspaceMatches (agWorkspacePaths parent)
+        _ -> pure False
+
+  anyWorkspaceMatches [] = pure Nothing
+  anyWorkspaceMatches (p:ps) = do
+    r <- workspaceOwner p
+    case r of
+      Just True -> pure (Just True)
+      Just False -> do
+        rest <- anyWorkspaceMatches ps
+        pure (case rest of Just True -> Just True; _ -> Just False)
+      Nothing -> anyWorkspaceMatches ps
+
+indexAntigravityConv :: Database -> RepoRefMatcher -> Text -> FilePath -> AntigravityConvRow -> IO Int
+indexAntigravityConv idxDb matcher repoId canonMain conv = do
+  nowSec <- round <$> getPOSIXTime :: IO Int64
+  let tpath = agTranscriptPath conv
+  tExists <- doesFileExist tpath
+  let srcPathTxt = if tExists then Just (Text.pack tpath) else Nothing
+      lastMsg = agLastModifiedAt conv `orElseMaybe` agLastUserAt conv
+  upsertConversation idxDb
+    "antigravity" (agId conv) repoId (Text.pack canonMain) (agTitle conv) (agStatus conv)
+    False False (agLastUserAt conv) lastMsg (agLastModifiedAt conv)
+    Nothing (listToMaybe (agWorkspacePaths conv)) Nothing (agParentId conv) (agIsSubagent conv) (agSpawnParentId conv)
+    Nothing Nothing srcPathTxt (agStepCount conv) Nothing
+  if not tExists
+    then pure 0
+    else do
+      (didScan, _) <- scanJsonlConversation False (\_ _ -> pure True) idxDb matcher "antigravity" (agId conv) repoId tpath nowSec parseAntigravityJsonlLine
+      pure (if didScan then 1 else 0)
+
+parseWorkspaceUris :: Text -> [Text]
+parseWorkspaceUris raw =
+  case eitherDecodeStrict' (Text.encodeUtf8 raw) of
+    Right (Array arr) -> mapMaybe decodeUriVal (Vector.toList arr)
+    _ -> maybe [] pure (decodeFileUri raw)
+ where
+  decodeUriVal (String u) = decodeFileUri u
+  decodeUriVal _ = Nothing
+
+decodeFileUri :: Text -> Maybe Text
+decodeFileUri raw =
+  let s = Text.strip raw
+  in case Text.stripPrefix "file://" s of
+       Just rest -> nonEmptyText (percentDecodeText rest)
+       Nothing | "/" `Text.isPrefixOf` s -> nonEmptyText s
+       _ -> Nothing
+
+percentDecodeText :: Text -> Text
+percentDecodeText = decodeLenient . BS.pack . go . BS.unpack . Text.encodeUtf8
+ where
+  go [] = []
+  go (37 : a : b : rest)
+    | isHexDigit (toEnum (fromIntegral a)) && isHexDigit (toEnum (fromIntegral b)) =
+        let hi = digitToInt (toEnum (fromIntegral a))
+            lo = digitToInt (toEnum (fromIntegral b))
+        in fromIntegral (hi * 16 + lo) : go rest
+  go (c : rest) = c : go rest
+
+normalizeAgTimestamp :: Text -> Maybe Text
+normalizeAgTimestamp raw =
+  let s0 = Text.strip raw
+  in if Text.null s0 || "0001-" `Text.isPrefixOf` s0 || "1970-01-01" `Text.isPrefixOf` s0
+       then Nothing
+       else
+         let s1 = Text.replace " " "T" (Text.take 19 s0)
+         in if Text.length s1 == 19 then Just (s1 <> "Z") else nonEmptyText s0
+
+unwrapAntigravityUserRequest :: Text -> Text
+unwrapAntigravityUserRequest raw =
+  case extractXmlTag "USER_REQUEST" raw of
+    Just inner -> Text.strip inner
+    Nothing ->
+      let stripped = stripXmlBlock "CONTEXT_SUMMARY"
+            (stripXmlBlock "ADDITIONAL_METADATA"
+              (stripXmlBlock "SYSTEM_MESSAGE" raw))
+      in Text.strip stripped
+
+parseAntigravityJsonlLine :: BS.ByteString -> (Text, Maybe Text, Maybe Text, Text)
+parseAntigravityJsonlLine rawBytes = case eitherDecodeStrict' rawBytes of
+  Right (Object obj) ->
+    let recType = fromMaybe "" (lookupStr "type" obj)
+        ts = lookupStr "created_at" obj
+        stepTxt = case KeyMap.lookup "step_index" obj of
+          Just (Number n) -> Just (Text.pack (show (round n :: Integer)))
+          _ -> Nothing
+    in case recType of
+         "USER_INPUT" ->
+           let raw = fromMaybe "" (lookupStr "content" obj)
+               clean = unwrapAntigravityUserRequest raw
+           in if Text.null clean then ("system", ts, stepTxt, "") else ("user", ts, stepTxt, clean)
+         "PLANNER_RESPONSE" ->
+           -- Index visible assistant content; if absent, index tool_calls as "tool". Never index `thinking`!
+           let ans = fromMaybe "" (lookupStr "content" obj)
+           in if not (Text.null ans)
+                then ("assistant", ts, stepTxt, ans)
+                else case KeyMap.lookup "tool_calls" obj of
+                  Just v ->
+                    let tcTxt = decodeLenient (LBS.toStrict (encode v))
+                    in if Text.null tcTxt then ("thought", ts, stepTxt, "") else ("tool", ts, stepTxt, tcTxt)
+                  Nothing -> ("thought", ts, stepTxt, "")
+         "GENERIC" ->
+           let out = fromMaybe "" (lookupStr "content" obj)
+           in if Text.null out then ("system", ts, stepTxt, "") else ("tool", ts, stepTxt, out)
+         _ -> ("system", ts, stepTxt, "")
+  _ -> ("system", Nothing, Nothing, "")
+
+-- ============================================================================
+-- Adapter 4: T3 Code (~/.t3/userdata/statev2.sqlite or state.sqlite)
+-- ============================================================================
+
+data T3ThreadRow = T3ThreadRow
+  { t3Id :: !Text
+  , t3Title :: !Text
+  , t3WorkspaceRoot :: !(Maybe Text)
+  , t3WorktreePath :: !(Maybe Text)
+  , t3Branch :: !(Maybe Text)
+  , t3CreatedAt :: !(Maybe Text)
+  , t3UpdatedAt :: !(Maybe Text)
+  , t3Archived :: !Bool
+  , t3Pinned :: !Bool
+  , t3Status :: !Text
+  , t3ProviderSource :: !(Maybe Text)
+  , t3ProviderConvId :: !(Maybe Text)
+  , t3ParentId :: !(Maybe Text)
+  , t3SpawnParentId :: !(Maybe Text)
+  , t3IsSubagent :: !Bool
+  , t3IsV2 :: !Bool
+  }
+
+resolveT3DbPath :: FilePath -> IO (Maybe FilePath)
+resolveT3DbPath t3Dir = do
+  let v2 = t3Dir </> "userdata" </> "statev2.sqlite"
+      v1 = t3Dir </> "userdata" </> "state.sqlite"
+  hasV2 <- doesFileExist v2
+  if hasV2 then pure (Just v2) else do
+    hasV1 <- doesFileExist v1
+    pure (if hasV1 then Just v1 else Nothing)
+
+readT3EnvironmentId :: FilePath -> IO (Maybe Text)
+readT3EnvironmentId t3Dir = do
+  let envFile = t3Dir </> "userdata" </> "environment-id"
+  res <- tryIOError (BS.readFile envFile)
+  pure $ case res of
+    Right bs -> nonEmptyText (decodeLenient bs)
+    Left _ -> Nothing
+
+indexT3Repo
+  :: ConversationSourcePaths -> Database -> RepoRefMatcher -> Text -> FilePath
+  -> (Text -> IO (Maybe Bool)) -> IO Int
+indexT3Repo paths idxDb matcher repoId canonMain workspaceOwner = do
+  mDbPath <- resolveT3DbPath (pathsT3Dir paths)
+  case mDbPath of
+    Nothing -> pure 0
+    Just t3DbPath -> do
+      mEnvId <- readT3EnvironmentId (pathsT3Dir paths)
+      forM_ mEnvId $ \eid ->
+        execute idxDb "INSERT OR REPLACE INTO meta(key,value) VALUES ('t3_environment_id',?)" [SqlText eid]
+      threadsRes <- tryIOError $ withReadOnlyDatabase t3DbPath loadT3Threads
+      case threadsRes of
+        Left _ -> pure 0
+        Right threads -> do
+          let threadMap = Map.fromList [(t3Id t, t) | t <- threads]
+          matching <- filterM (matchesT3Repo threadMap) threads
+          if null matching
+            then pure 0
+            else do
+              scanned <- mapM (\th -> do
+                n <- indexT3Thread idxDb t3DbPath matcher repoId canonMain th
+                when (n > 0 && pathsPaceDelayMicros paths > 0) (threadDelay (pathsPaceDelayMicros paths))
+                pure n) matching
+              pure (sum scanned)
+ where
+  matchesT3Repo threadMap th = do
+    let pathsToCheck = catMaybes [t3WorktreePath th, t3WorkspaceRoot th]
+    own <- checkPaths pathsToCheck
+    case own of
+      Just b -> pure b
+      Nothing -> case t3ParentId th >>= (`Map.lookup` threadMap) of
+        Just parent | t3IsSubagent th ->
+          fromMaybe False <$> checkPaths (catMaybes [t3WorktreePath parent, t3WorkspaceRoot parent])
+        _ -> pure False
+
+  checkPaths [] = pure Nothing
+  checkPaths (p:ps) = do
+    r <- workspaceOwner p
+    case r of
+      Just True -> pure (Just True)
+      Just False -> do
+        rest <- checkPaths ps
+        pure (case rest of Just True -> Just True; _ -> Just False)
+      Nothing -> checkPaths ps
+
+loadT3Threads :: Database -> IO [T3ThreadRow]
+loadT3Threads t3Db = do
+  tblRows <- query t3Db "SELECT name FROM sqlite_master WHERE type='table'" []
+  let tables = Set.fromList [n | [SqlText n] <- tblRows]
+  projRows <- if Set.member "projection_projects" tables
+    then query t3Db "SELECT project_id,workspace_root FROM projection_projects WHERE deleted_at IS NULL" []
+    else pure []
+  let projMap = Map.fromList [(pid, root) | [SqlText pid, SqlText root] <- projRows]
+  runtimeMap <- if Set.member "provider_session_runtime" tables
+    then do
+      rs <- either (const []) id <$> tryIOError
+        (query t3Db "SELECT thread_id,provider_name,status,COALESCE(resume_cursor_json,'') FROM provider_session_runtime" [])
+      pure $ Map.fromList
+        [ (tid, (normalizeT3Provider pname, st, parseT3ResumeCursor cursorJson))
+        | [SqlText tid, SqlText pname, SqlText st, SqlText cursorJson] <- rs
+        ]
+    else pure Map.empty
+  v1SessMap <- if Set.member "projection_thread_sessions" tables
+    then do
+      rs <- either (const []) id <$> tryIOError
+        (query t3Db "SELECT thread_id,COALESCE(provider_name,''),COALESCE(status,''),COALESCE(provider_thread_id,''),COALESCE(provider_session_id,'') FROM projection_thread_sessions" [])
+      pure $ Map.fromList
+        [ (tid, (normalizeT3Provider pname, st, nonEmptyText ptid `orElseMaybe` nonEmptyText psid))
+        | [SqlText tid, SqlText pname, SqlText st, SqlText ptid, SqlText psid] <- rs
+        ]
+    else pure Map.empty
+  v2ProvMap <- if Set.member "orchestration_v2_projection_provider_threads" tables
+    then do
+      rs <- either (const []) id <$> tryIOError
+        (query t3Db "SELECT COALESCE(thread_id,''),provider,COALESCE(status,''),provider_thread_id FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL" [])
+      pure $ Map.fromList
+        [ (tid, (normalizeT3Provider pname, st, nonEmptyText ptid))
+        | [SqlText tid, SqlText pname, SqlText st, SqlText ptid] <- rs
+        , not (Text.null tid)
+        ]
+    else pure Map.empty
+
+  -- Prefer orchestration_v2_projection_threads when present and populated; otherwise use projection_threads.
+  v2Rows <- if Set.member "orchestration_v2_projection_threads" tables
+    then either (const []) id <$> tryIOError
+      (query t3Db
+        ("SELECT thread_id,project_id,title,default_provider,COALESCE(active_provider_thread_id,'')," <>
+         "created_at,updated_at,archived_at,payload_json " <>
+         "FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC") [])
+    else pure []
+  if not (null v2Rows)
+    then pure (parseV2Rows projMap runtimeMap v1SessMap v2ProvMap v2Rows)
+    else if Set.member "projection_threads" tables
+      then do
+        v1Rows <- either (const []) id <$> tryIOError
+          (query t3Db
+            ("SELECT thread_id,project_id,title,COALESCE(branch,''),COALESCE(worktree_path,'')," <>
+             "created_at,updated_at,archived_at " <>
+             "FROM projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC") [])
+        pure (mapMaybe (parseV1Row projMap runtimeMap v1SessMap) v1Rows)
+      else pure []
+ where
+  parseV2Rows projMap runtimeMap v1SessMap v2ProvMap rows =
+    let parsed0 = mapMaybe (parseV2One projMap runtimeMap v1SessMap v2ProvMap) rows
+        parentMap = Map.fromList [(t3Id t, p) | t <- parsed0, Just p <- [t3SpawnParentId t]]
+        resolveRoot seen tid = case Map.lookup tid parentMap of
+          Just p | Set.notMember p seen -> resolveRoot (Set.insert tid seen) p
+          _ -> tid
+    in [ if t3IsSubagent t
+           then t {t3ParentId = fmap (resolveRoot (Set.singleton (t3Id t))) (t3SpawnParentId t)}
+           else t
+       | t <- parsed0
+       ]
+
+  parseV2One projMap runtimeMap v1SessMap v2ProvMap
+    [ SqlText tid, SqlText pid, SqlText rawTitle, SqlText defProv, SqlText activeProvTid
+    , SqlText crAt, SqlText upAt, archVal, SqlText payloadJson
+    ] =
+    let mPayload = case eitherDecodeStrict' (Text.encodeUtf8 payloadJson) of
+          Right (Object o) -> Just o
+          _ -> Nothing
+        mWt = mPayload >>= lookupStr "worktreePath"
+        mBr = mPayload >>= lookupStr "branch"
+        pinned = isJust (mPayload >>= lookupStr "pinnedAt")
+        mLineage = mPayload >>= \o -> case KeyMap.lookup "lineage" o of Just (Object lo) -> Just lo; _ -> Nothing
+        isSub = (mLineage >>= lookupStr "relationshipToParent") == Just "subagent"
+        mDirectParent = mLineage >>= lookupStr "parentThreadId"
+        mRootFromJson = mLineage >>= lookupStr "rootThreadId"
+        v2Prov = Map.lookup tid v2ProvMap
+        rtProv = Map.lookup tid runtimeMap
+        v1Prov = Map.lookup tid v1SessMap
+        provSrc = (v2Prov >>= \(p, _, _) -> p)
+          `orElseMaybe` (rtProv >>= \(p, _, _) -> p)
+          `orElseMaybe` (v1Prov >>= \(p, _, _) -> p)
+          `orElseMaybe` normalizeT3Provider defProv
+        provId = nonEmptyText activeProvTid
+          `orElseMaybe` (v2Prov >>= \(_, _, cid) -> cid)
+          `orElseMaybe` (rtProv >>= \(_, _, cid) -> cid)
+          `orElseMaybe` (v1Prov >>= \(_, _, cid) -> cid)
+        rawSt = fromMaybe "idle" ((v2Prov >>= \(_, s, _) -> nonEmptyText s)
+          `orElseMaybe` (rtProv >>= \(_, s, _) -> nonEmptyText s)
+          `orElseMaybe` (v1Prov >>= \(_, s, _) -> nonEmptyText s))
+        isArch = archVal /= SqlNull
+        stTxt = if isArch then "archived" else if rawSt == "running" || rawSt == "active" then "running" else "idle"
+    in Just T3ThreadRow
+        { t3Id = tid
+        , t3Title = cleanTitle rawTitle ("T3 thread " <> Text.take 8 tid)
+        , t3WorkspaceRoot = Map.lookup pid projMap
+        , t3WorktreePath = mWt
+        , t3Branch = mBr
+        , t3CreatedAt = nonEmptyText crAt
+        , t3UpdatedAt = nonEmptyText upAt
+        , t3Archived = isArch
+        , t3Pinned = pinned
+        , t3Status = stTxt
+        , t3ProviderSource = provSrc
+        , t3ProviderConvId = provId
+        , t3ParentId = if isSub then mRootFromJson `orElseMaybe` mDirectParent else Nothing
+        , t3SpawnParentId = if isSub then mDirectParent else Nothing
+        , t3IsSubagent = isSub
+        , t3IsV2 = True
+        }
+  parseV2One _ _ _ _ _ = Nothing
+
+  parseV1Row projMap runtimeMap v1SessMap
+    [ SqlText tid, SqlText pid, SqlText rawTitle, SqlText brTxt, SqlText wtTxt
+    , SqlText crAt, SqlText upAt, archVal
+    ] =
+    let rtProv = Map.lookup tid runtimeMap
+        v1Prov = Map.lookup tid v1SessMap
+        provSrc = (rtProv >>= \(p, _, _) -> p) `orElseMaybe` (v1Prov >>= \(p, _, _) -> p)
+        provId = (rtProv >>= \(_, _, cid) -> cid) `orElseMaybe` (v1Prov >>= \(_, _, cid) -> cid)
+        rawSt = fromMaybe "idle" ((v1Prov >>= \(_, s, _) -> nonEmptyText s) `orElseMaybe` (rtProv >>= \(_, s, _) -> nonEmptyText s))
+        isArch = archVal /= SqlNull
+        stTxt = if isArch then "archived" else if rawSt == "running" || rawSt == "active" then "running" else "idle"
+    in Just T3ThreadRow
+        { t3Id = tid
+        , t3Title = cleanTitle rawTitle ("T3 thread " <> Text.take 8 tid)
+        , t3WorkspaceRoot = Map.lookup pid projMap
+        , t3WorktreePath = nonEmptyText wtTxt
+        , t3Branch = nonEmptyText brTxt
+        , t3CreatedAt = nonEmptyText crAt
+        , t3UpdatedAt = nonEmptyText upAt
+        , t3Archived = isArch
+        , t3Pinned = False
+        , t3Status = stTxt
+        , t3ProviderSource = provSrc
+        , t3ProviderConvId = provId
+        , t3ParentId = Nothing
+        , t3SpawnParentId = Nothing
+        , t3IsSubagent = False
+        , t3IsV2 = False
+        }
+  parseV1Row _ _ _ _ = Nothing
+
+normalizeT3Provider :: Text -> Maybe Text
+normalizeT3Provider raw =
+  let lo = Text.toLower (Text.strip raw)
+  in if "codex" `Text.isInfixOf` lo then Just "codex"
+     else if "claude" `Text.isInfixOf` lo then Just "claude"
+     else Nothing
+
+parseT3ResumeCursor :: Text -> Maybe Text
+parseT3ResumeCursor raw = case eitherDecodeStrict' (Text.encodeUtf8 raw) of
+  Right (Object obj) ->
+    lookupStr "threadId" obj `orElseMaybe` lookupStr "sessionId" obj `orElseMaybe` lookupStr "conversationId" obj
+  _ -> Nothing
+
+indexT3Thread :: Database -> FilePath -> RepoRefMatcher -> Text -> FilePath -> T3ThreadRow -> IO Int
+indexT3Thread idxDb t3DbPath matcher repoId canonMain th = do
+  nowSec <- round <$> getPOSIXTime :: IO Int64
+  let tid = t3Id th
+      srcKey = "t3:" <> tid
+      stampBytes = Text.encodeUtf8 (fromMaybe "" (t3UpdatedAt th))
+  stampHash <- BS.take 8 <$> sha256 stampBytes
+  -- Always keep conversation metadata fresh (including provider link for cross-tool dedup!).
+  upsertConversation idxDb
+    "t3" tid repoId (Text.pack canonMain) (t3Title th) (t3Status th)
+    (t3Archived th) (t3Pinned th) (t3CreatedAt th) (t3UpdatedAt th) (t3UpdatedAt th)
+    (t3Branch th) (t3WorktreePath th `orElseMaybe` t3WorkspaceRoot th) Nothing
+    (t3ParentId th) (t3IsSubagent th) (t3SpawnParentId th)
+    (t3ProviderSource th) (t3ProviderConvId th) (Just (Text.pack t3DbPath)) Nothing Nothing
+  wmRows <- query idxDb
+    "SELECT header_hash FROM source_watermarks WHERE repo_id=? AND source='t3' AND conv_id=? AND source_key=?"
+    [SqlText repoId, SqlText tid, SqlText srcKey]
+  case wmRows of
+    [[SqlBlob oldHash]] | oldHash == stampHash -> pure 0
+    _ -> do
+      msgsRes <- tryIOError $ withReadOnlyDatabase t3DbPath $ \t3Db ->
+        loadT3ThreadMessages t3Db (t3IsV2 th) tid
+      case msgsRes of
+        Left _ -> pure 0
+        Right msgs -> do
+          let stepMsg (!acc, !cmSet) (msgId, role, ts, bodyTxt) =
+                let hits = scanLineMentions matcher bodyTxt
+                    stepHit (!m, !cs) (tType, tId, matchedTok)
+                      | tType == "commit" && not (Set.member tId cs) && Set.size cs >= maxCommitsPerConversation =
+                          (m, cs)
+                      | otherwise =
+                          let !cs' = if tType == "commit" then Set.insert tId cs else cs
+                              !snip = snippetAroundToken matchedTok bodyTxt
+                              !newRec = LineMentionAcc 0 0 BS.empty (Just msgId) role ts ts 1 snip
+                              mergeRec fresh existing =
+                                let preferFresh = lmaFirstRole existing == "tool" && role /= "tool"
+                                in if preferFresh
+                                     then fresh
+                                       { lmaCount = lmaCount existing + 1
+                                       , lmaFirstAt = lmaFirstAt existing `orElseMaybe` lmaFirstAt fresh
+                                       , lmaLastAt = ts `orElseMaybe` lmaLastAt existing
+                                       }
+                                     else existing
+                                       { lmaCount = lmaCount existing + 1
+                                       , lmaLastAt = ts `orElseMaybe` lmaLastAt existing
+                                       }
+                              !m' = Map.insertWith mergeRec (tType, tId) newRec m
+                          in (m', cs')
+                in foldl' stepHit (acc, cmSet) hits
+              (mentionsMap, _) = foldl' stepMsg (Map.empty, Set.empty) msgs
+          execute idxDb "BEGIN IMMEDIATE" []
+          let writeAll = do
+                execute idxDb "DELETE FROM conversation_mentions WHERE repo_id=? AND source='t3' AND conv_id=?"
+                  [SqlText repoId, SqlText tid]
+                forM_ (Map.toList mentionsMap) $ \((tType, tId), LineMentionAcc {..}) ->
+                  execute idxDb
+                    ("INSERT OR REPLACE INTO conversation_mentions(source,conv_id,repo_id,target_type,target_id," <>
+                     "first_byte_offset,first_byte_len,first_line_hash,first_record_id,first_role,first_at,last_at,mention_count,snippet) " <>
+                     "VALUES ('t3',?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?)")
+                    [ SqlText tid, SqlText repoId, SqlText tType, SqlText tId
+                    , maybe SqlNull SqlText lmaFirstRecId, SqlText lmaFirstRole
+                    , maybe SqlNull SqlText lmaFirstAt, maybe SqlNull SqlText lmaLastAt
+                    , SqlInteger (fromIntegral lmaCount), SqlText lmaSnippet
+                    ]
+                execute idxDb
+                  ("INSERT OR REPLACE INTO source_watermarks(repo_id,source,conv_id,source_key,inode,size_bytes,mtime_ns,scanned_offset,header_hash,last_scanned_at) " <>
+                   "VALUES (?,'t3',?,?,0,?,0,0,?,?)")
+                  [ SqlText repoId, SqlText tid, SqlText srcKey
+                  , SqlInteger (fromIntegral (length msgs)), SqlBlob stampHash, SqlInteger nowSec
+                  ]
+                execute idxDb "COMMIT" []
+          writeAll `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
+          pure 1
+
+loadT3ThreadMessages :: Database -> Bool -> Text -> IO [(Text, Text, Maybe Text, Text)]
+loadT3ThreadMessages t3Db preferV2 tid = do
+  v2Rows <- if preferV2
+    then either (const []) id <$> tryIOError
+      (query t3Db
+        ("SELECT message_id,role,created_at,payload_json,COALESCE(search_text,'') " <>
+         "FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at ASC, message_id ASC")
+        [SqlText tid])
+    else pure []
+  if not (null v2Rows)
+    then pure (mapMaybe parseV2Msg v2Rows)
+    else do
+      v1Rows <- either (const []) id <$> tryIOError
+        (query t3Db
+          ("SELECT message_id,role,created_at,text " <>
+           "FROM projection_thread_messages WHERE thread_id=? ORDER BY created_at ASC, message_id ASC")
+          [SqlText tid])
+      pure
+        [ (mid, normalizeRole role, nonEmptyText crAt, txt)
+        | [SqlText mid, SqlText role, SqlText crAt, SqlText txt] <- v1Rows
+        , not (Text.null (Text.strip txt))
+        ]
+ where
+  parseV2Msg [SqlText mid, SqlText role, SqlText crAt, SqlText payloadJson, SqlText searchTxt] =
+    let mTxt = case eitherDecodeStrict' (Text.encodeUtf8 payloadJson) of
+          Right (Object o) -> lookupStr "text" o `orElseMaybe` nonEmptyText (extractVisibleText o)
+          _ -> Nothing
+        bodyTxt = fromMaybe searchTxt mTxt
+    in if Text.null (Text.strip bodyTxt) then Nothing else Just (mid, normalizeRole role, nonEmptyText crAt, bodyTxt)
+  parseV2Msg _ = Nothing
+
+-- ============================================================================
 -- Shared Streaming Byte-Offset JSONL Scanner + Self-Healing Peek
 -- ============================================================================
 
@@ -1331,6 +1910,7 @@ peekConversationMentionWith paths repo projectionDb repoId source convId targetT
   parseFn
     | source == "codex" = parseCodexJsonlMeta
     | source == "claude" = parseClaudeJsonlLine
+    | source == "antigravity" = parseAntigravityJsonlLine
     | otherwise = parseCodexJsonlMeta
 
   tryPeek idxDb alreadyHealed = do
@@ -1426,7 +2006,24 @@ queryConversationMentions maybeIdxPath repoId targetType targetId = do
               [ ((src, cid), (title, st, sqlInt arch /= 0, sqlInt pin /= 0, nonEmptySqlText cr, nonEmptySqlText lm, nonEmptySqlText lo, nonEmptySqlText br, nonEmptySqlText mdl))
               | [SqlText src, SqlText cid, SqlText title, SqlText st, arch, pin, cr, lm, lo, br, mdl] <- parentInfoRows
               ]
-        pure (foldSubagents parentMeta parsed)
+        envRows <- query idxDb "SELECT value FROM meta WHERE key='t3_environment_id' LIMIT 1" []
+        let mT3EnvId = case envRows of
+              [[SqlText eid]] -> nonEmptyText eid
+              _ -> Nothing
+        linkRows <- query idxDb
+          ("SELECT conv_id,provider_source,provider_conv_id FROM conversations " <>
+           "WHERE repo_id=? AND source='t3' AND provider_source IS NOT NULL AND provider_conv_id IS NOT NULL AND status<>'deleted'")
+          [SqlText repoId]
+        let t3ToProv = Map.fromList
+              [ (t3Cid, (pSrc, pCid))
+              | [SqlText t3Cid, SqlText pSrc, SqlText pCid] <- linkRows
+              , not (Text.null pSrc) && not (Text.null pCid)
+              ]
+            provToT3 = Map.fromList
+              [ ((pSrc, pCid), t3Cid)
+              | (t3Cid, (pSrc, pCid)) <- Map.toList t3ToProv
+              ]
+        pure (mergeCrossToolT3 mT3EnvId t3ToProv provToT3 (foldSubagents mT3EnvId parentMeta parsed))
  where
   parseRow
     [ SqlText src, SqlText cid, SqlText title, SqlText st, arch, pin
@@ -1444,7 +2041,7 @@ queryConversationMentions maybeIdxPath repoId targetType targetId = do
 
   -- One row per top-level conversation. When only its subagents mention the target, the row keeps
   -- the parent for display but points at the most recently active subagent's transcript.
-  foldSubagents parentMeta rows =
+  foldSubagents mT3EnvId parentMeta rows =
     let groupKey row@(src, cid, _, _, _, _, _, _, _, _, _, mParent, isSub, _, _, _, _, _) =
           case (isSub, mParent) of
             (True, Just pid) | Map.member (src, pid) parentMeta -> ((src, pid), row)
@@ -1463,6 +2060,7 @@ queryConversationMentions maybeIdxPath repoId targetType targetId = do
                 (_, _, title, st, arch, pin, cr, lm, lo, br, mdl, _, _, _, _, _, _, _) : _ ->
                   Just (title, st, arch, pin, cr, lm, lo, br, mdl)
                 [] -> Map.lookup (src, rootId) parentMeta
+              links = appLinksFor mT3EnvId src rootId Nothing Nothing
           in case (representative, rootMeta) of
                ( Just (_, mCid, mTitle, _, _, _, _, _, _, mBr, mMdl, _, _, off, len, role, _, snip)
                  , Just (title, st, arch, pin, cr, lm, lo, br, mdl) ) -> Just ConversationMention
@@ -1477,10 +2075,53 @@ queryConversationMentions maybeIdxPath repoId targetType targetId = do
                    , cmMatchConvId = mCid, cmMatchTitle = mTitle
                    , cmMentionCount = totalCount
                    , cmFirstRole = role, cmFirstByteOffset = off, cmFirstByteLen = len
-                   , cmSnippet = snip, cmDeepLink = deepLinkFor src rootId, cmResumeCommand = resumeCmdFor src rootId
+                   , cmSnippet = snip
+                   , cmDeepLink = snd <$> listToMaybe links
+                   , cmAppLinks = links
+                   , cmResumeCommand = resumeCmdFor src rootId
                    }
                _ -> Nothing
-        merged = catMaybes (Map.elems (Map.mapWithKey buildGroup grouped))
+    in catMaybes (Map.elems (Map.mapWithKey buildGroup grouped))
+
+  -- Merge T3 Code threads with their underlying Codex/Claude conversation into one row
+  -- carrying BOTH app links (Open in T3 Code + Open in Codex/Claude).
+  mergeCrossToolT3 mT3EnvId t3ToProv provToT3 items =
+    let keyOf cm = case cmSource cm of
+          "t3" -> case Map.lookup (cmConvId cm) t3ToProv of
+            Just (pSrc, pCid) -> (pSrc, pCid)
+            Nothing -> ("t3", cmConvId cm)
+          src -> (src, cmConvId cm)
+        combineOne a b =
+          let (primary, secondary) = if cmSource a == "t3" && cmSource b /= "t3" then (b, a) else (a, b)
+              t3Cid = if cmSource primary == "t3" then Just (cmConvId primary)
+                      else if cmSource secondary == "t3" then Just (cmConvId secondary)
+                      else Map.lookup (cmSource primary, cmConvId primary) provToT3
+              mProv = if cmSource primary /= "t3"
+                        then Just (cmSource primary, cmConvId primary)
+                        else t3Cid >>= (`Map.lookup` t3ToProv)
+              links = appLinksFor mT3EnvId (cmSource primary) (cmConvId primary) mProv t3Cid
+          in primary
+              { cmMentionCount = max (cmMentionCount primary) (cmMentionCount secondary)
+              , cmLastMessagedAt = max (cmLastMessagedAt primary) (cmLastMessagedAt secondary)
+              , cmLastOpenedAt = max (cmLastOpenedAt primary) (cmLastOpenedAt secondary)
+              , cmPinned = cmPinned primary || cmPinned secondary
+              , cmStatus = if cmStatus primary == "running" || cmStatus secondary == "running" then "running" else cmStatus primary
+              , cmDeepLink = snd <$> listToMaybe links
+              , cmAppLinks = links
+              , cmResumeCommand = cmResumeCommand primary `orElseMaybe` cmResumeCommand secondary
+              }
+        decorate cm =
+          let (mProv, mT3) = case cmSource cm of
+                "t3" -> (Map.lookup (cmConvId cm) t3ToProv, Just (cmConvId cm))
+                src -> (Nothing, Map.lookup (src, cmConvId cm) provToT3)
+              links = appLinksFor mT3EnvId (cmSource cm) (cmConvId cm) mProv mT3
+              resume = cmResumeCommand cm `orElseMaybe` (mProv >>= uncurry resumeCmdFor)
+          in cm
+              { cmDeepLink = snd <$> listToMaybe links
+              , cmAppLinks = links
+              , cmResumeCommand = resume
+              }
+        mergedMap = foldl' (\acc cm -> Map.insertWith combineOne (keyOf cm) (decorate cm) acc) Map.empty items
         rankItem cm =
           let archRank :: Int
               archRank = if cmArchived cm then 1 else 0
@@ -1489,13 +2130,40 @@ queryConversationMentions maybeIdxPath repoId targetType targetId = do
               pinRank :: Int
               pinRank = if cmPinned cm then 0 else 1
           in (archRank, runRank, pinRank, Down (fromMaybe "" (cmLastMessagedAt cm)))
-    in take 30 (sortOn rankItem merged)
+    in take 30 (sortOn rankItem (Map.elems mergedMap))
+
+sourceDisplayLabel :: Text -> Text
+sourceDisplayLabel "codex" = "Codex"
+sourceDisplayLabel "claude" = "Claude"
+sourceDisplayLabel "antigravity" = "Antigravity"
+sourceDisplayLabel "t3" = "T3 Code"
+sourceDisplayLabel s = s
+
+t3DeepLinkFor :: Maybe Text -> Text -> Text
+t3DeepLinkFor (Just envId) tid | not (Text.null envId) = "t3code://threads/" <> envId <> "/" <> tid
+t3DeepLinkFor _ tid = "t3code://threads/" <> tid
+
+appLinksFor :: Maybe Text -> Text -> Text -> Maybe (Text, Text) -> Maybe Text -> [(Text, Text)]
+appLinksFor mT3EnvId src cid mProv mWrappedT3 =
+  let nativeLink s i = case deepLinkFor s i of
+        Just u -> [(sourceDisplayLabel s, u)]
+        Nothing -> []
+      t3Link = case (src == "t3", mWrappedT3) of
+        (True, _) -> [("T3 Code", t3DeepLinkFor mT3EnvId cid)]
+        (False, Just t3Cid) -> [("T3 Code", t3DeepLinkFor mT3EnvId t3Cid)]
+        (False, Nothing) -> []
+      provLink = case (src == "t3", mProv) of
+        (True, Just (pSrc, pCid)) -> nativeLink pSrc pCid
+        (False, _) -> nativeLink src cid
+        _ -> []
+  in nub (t3Link <> provLink)
 
 deepLinkFor :: Text -> Text -> Maybe Text
 deepLinkFor "codex" cid = Just ("codex://threads/" <> cid)
 deepLinkFor "claude" cid
   | isUuid cid = Just ("claude://resume?session=" <> cid)
   | otherwise = Nothing
+deepLinkFor "t3" cid = Just (t3DeepLinkFor Nothing cid)
 deepLinkFor _ _ = Nothing
 
 isUuid :: Text -> Bool
@@ -1512,6 +2180,7 @@ isUuid t =
 resumeCmdFor :: Text -> Text -> Maybe Text
 resumeCmdFor "codex" cid = Just ("codex resume " <> cid)
 resumeCmdFor "claude" cid = Just ("claude --resume " <> cid)
+resumeCmdFor "antigravity" cid = Just ("agy --conversation " <> cid)
 resumeCmdFor _ _ = Nothing
 
 -- ============================================================================
@@ -1541,11 +2210,12 @@ loadConversationDetailFocused maybeIdxPath repoId source convId maybeTarget mayb
           metaRes <- withCurrentConversationIndex dbPath Nothing $ \idxDb -> do
             convRows <- query idxDb
               ("SELECT title,status,archived,pinned,created_at,last_messaged_at,last_opened_at," <>
-               "git_branch,model,source_path,parent_conv_id,is_subagent,spawn_parent_conv_id " <>
+               "git_branch,model,source_path,parent_conv_id,is_subagent,spawn_parent_conv_id," <>
+               "provider_source,provider_conv_id " <>
                "FROM conversations WHERE source=? AND conv_id=? AND repo_id=? LIMIT 1")
               [SqlText source, SqlText convId, SqlText repoId]
             case convRows of
-              [[SqlText title, SqlText st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, srcPathVal, parentVal, isSubVal, spawnVal]] -> do
+              [[SqlText title, SqlText st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, srcPathVal, parentVal, isSubVal, spawnVal, provSrcVal, provIdVal]] -> do
                 targetOff <- case maybeTarget of
                   Just (tType, tId) -> do
                     mRows <- query idxDb
@@ -1556,26 +2226,46 @@ loadConversationDetailFocused maybeIdxPath repoId source convId maybeTarget mayb
                       [[SqlInteger off]] -> Just off
                       _ -> Nothing
                   Nothing -> pure Nothing
-                let isSub = sqlInt isSubVal /= 0
+                envRows <- query idxDb "SELECT value FROM meta WHERE key='t3_environment_id' LIMIT 1" []
+                let mT3EnvId = case envRows of
+                      [[SqlText eid]] -> nonEmptyText eid
+                      _ -> Nothing
+                mWrappedT3 <- if source == "t3"
+                  then pure (Just convId)
+                  else do
+                    wRows <- query idxDb
+                      ("SELECT conv_id FROM conversations WHERE repo_id=? AND source='t3' " <>
+                       "AND provider_source=? AND provider_conv_id=? AND status<>'deleted' LIMIT 1")
+                      [SqlText repoId, SqlText source, SqlText convId]
+                    pure $ case wRows of
+                      [[SqlText t3Cid]] -> Just t3Cid
+                      _ -> Nothing
+                let mProv = (,) <$> nonEmptySqlText provSrcVal <*> nonEmptySqlText provIdVal
+                    appLinks = appLinksFor mT3EnvId source convId mProv mWrappedT3
+                    resumeCmd = resumeCmdFor source convId `orElseMaybe` (mProv >>= uncurry resumeCmdFor)
+                    isSub = sqlInt isSubVal /= 0
                 lineage <- if isSub
                   then conversationLineage idxDb repoId source convId (nonEmptySqlText spawnVal) (nonEmptySqlText parentVal)
                   else pure []
                 children <- conversationChildren idxDb repoId source convId
                 focusChild <- maybe (pure Nothing) (launchingChild idxDb repoId source convId) maybeLaunched
                 pure (Just ( title, st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, nonEmptySqlText srcPathVal
-                           , targetOff, isSub, lineage, children, focusChild ))
+                           , targetOff, isSub, lineage, children, focusChild, appLinks, resumeCmd ))
               _ -> pure Nothing
           case metaRes of
-            Just (title, st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, mSrcPath, targetOff, isSub, lineage, children, focusChild) -> do
+            Just (title, st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, mSrcPath, targetOff, isSub, lineage, children, focusChild, appLinks, resumeCmd) -> do
               launchOff <- case (focusChild >>= launchNeedle source, mSrcPath) of
-                (Just needle, Just p) -> findFirstLineContaining (Text.unpack p) needle
+                (Just needle, Just p) | source /= "t3" -> findFirstLineContaining (Text.unpack p) needle
                 _ -> pure Nothing
               let launchNeedles = [(clConvId c, n) | c <- children, Just n <- [launchNeedle source (clConvId c)]]
                   -- A launch point is focused instead of mentions, so mentions do not count as matches there.
                   (scanOff, scanTarget) = if isJust focusChild then (launchOff, Nothing) else (targetOff, maybeTarget)
-              (turns, clippedBefore, clippedAfter) <- case mSrcPath of
-                Nothing -> pure ([], False, False)
-                Just p -> parseStructuredTurns source (Text.unpack p) scanOff scanTarget launchNeedles showAll
+              (turns, clippedBefore, clippedAfter) <- case (source, mSrcPath) of
+                (_, Nothing) -> pure ([], False, False)
+                ("t3", Just p) -> do
+                  t3Turns <- loadT3StructuredTurns (Text.unpack p) convId scanTarget
+                  pure (t3Turns, False, False)
+                (_, Just p) -> parseStructuredTurns source (Text.unpack p) scanOff scanTarget launchNeedles showAll
               let matchedIdxs = case focusChild of
                     Just child -> take 1 [ctIndex t | t <- turns, ctMatchesTarget t || child `elem` ctLaunched t]
                     Nothing -> [ctIndex t | t <- turns, ctMatchesTarget t]
@@ -1591,8 +2281,9 @@ loadConversationDetailFocused maybeIdxPath repoId source convId maybeTarget mayb
                 , cdLastOpenedAt = nonEmptySqlText loVal
                 , cdGitBranch = nonEmptySqlText brVal
                 , cdModel = nonEmptySqlText mdlVal
-                , cdDeepLink = deepLinkFor source convId
-                , cdResumeCommand = resumeCmdFor source convId
+                , cdDeepLink = snd <$> listToMaybe appLinks
+                , cdAppLinks = appLinks
+                , cdResumeCommand = resumeCmd
                 , cdTurns = turns
                 , cdMatchedTurnIndices = matchedIdxs
                 , cdWindowClippedBefore = clippedBefore
@@ -1603,6 +2294,84 @@ loadConversationDetailFocused maybeIdxPath repoId source convId maybeTarget mayb
                 , cdLaunchFocus = focusChild
                 }
             _ -> pure (Left "Conversation not found in local index for this repository.")
+
+loadConversationStats :: Maybe FilePath -> Text -> IO ConversationIndexStats
+loadConversationStats maybeIdxPath repoId = do
+  dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+  exists <- doesFileExist dbPath
+  if not exists
+    then pure (ConversationIndexStats 0 0 [])
+    else withCurrentConversationIndex dbPath (ConversationIndexStats 0 0 []) $ \idxDb -> do
+      convRows <- query idxDb
+        "SELECT source,count(*) FROM conversations WHERE repo_id=? AND status<>'deleted' GROUP BY source ORDER BY source"
+        [SqlText repoId]
+      mentionRows <- query idxDb
+        "SELECT count(*) FROM conversation_mentions WHERE repo_id=?"
+        [SqlText repoId]
+      let bySrc = [(s, fromIntegral (sqlInt c)) | [SqlText s, c] <- convRows]
+          totalConvs = sum (map snd bySrc)
+          totalMentions = case mentionRows of
+            [[c]] -> fromIntegral (sqlInt c)
+            _ -> 0
+      pure (ConversationIndexStats totalConvs totalMentions bySrc)
+
+clearRepoConversationIndex :: Maybe FilePath -> Text -> IO ()
+clearRepoConversationIndex maybeIdxPath repoId = do
+  dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+  exists <- doesFileExist dbPath
+  when exists $ withConversationIndexWriter dbPath $
+    withDatabase dbPath Nothing $ \idxDb -> do
+      initializeConvIndexSchema idxDb
+      execute idxDb "BEGIN IMMEDIATE" []
+      let wipe = do
+            execute idxDb "DELETE FROM conversation_mentions WHERE repo_id=?" [SqlText repoId]
+            execute idxDb "DELETE FROM source_watermarks WHERE repo_id=?" [SqlText repoId]
+            execute idxDb "DELETE FROM conversations WHERE repo_id=?" [SqlText repoId]
+            execute idxDb "COMMIT" []
+      wipe `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
+
+loadT3StructuredTurns :: FilePath -> Text -> Maybe (Text, Text) -> IO [ConversationTurn]
+loadT3StructuredTurns t3DbPath tid maybeTarget = do
+  res <- tryIOError $ withReadOnlyDatabase t3DbPath $ \t3Db ->
+    loadT3ThreadMessages t3Db True tid
+  pure $ case res of
+    Left _ -> []
+    Right msgs ->
+      let targetNeedles = case maybeTarget of
+            Nothing -> []
+            Just (tType, tId) ->
+              let lower = Text.toLower tId
+                  minL = if tType == "commit" then 7 else 8
+              in [Text.take minL lower | Text.length lower >= minL]
+          matches txt =
+            let lo = Text.toLower txt
+            in any (`Text.isInfixOf` lo) targetNeedles
+          step (done, cur) (_, role, ts, body)
+            | role == "user" =
+                let done' = if hasTurnContent cur then cur : done else done
+                    fresh = emptyTurnBuilder
+                      { tbTriggerKind = "user"
+                      , tbUserPrompt = Just body
+                      , tbUserAt = ts
+                      , tbMatched = matches body
+                      }
+                in (done', fresh)
+            | role == "assistant" =
+                let cur' = cur
+                      { tbAssistantParts = body : tbAssistantParts cur
+                      , tbAssistantAt = ts `orElseMaybe` tbAssistantAt cur
+                      , tbMatched = tbMatched cur || matches body
+                      }
+                in (done, cur')
+            | otherwise =
+                let cur' = cur
+                      { tbTools = (role, truncateToolText body) : tbTools cur
+                      , tbMatched = tbMatched cur || matches body
+                      }
+                in (done, cur')
+          (doneRev, lastCur) = foldl' step ([], emptyTurnBuilder) msgs
+          builders = reverse (if hasTurnContent lastCur then lastCur : doneRev else doneRev)
+      in [finalizeTurn idx tb | (idx, tb) <- zip [1 :: Int ..] builders]
 
 -- | The conversations that launched a subagent, outermost first. A launcher this repository did not
 -- index is skipped in favour of the conversation the subagent folds under.
@@ -1988,12 +2757,17 @@ parseStructuredTurns source fpath targetOff maybeTarget launchNeedles showAll = 
     | source == "codex" =
         BS.isInfixOf "\"type\":\"response_item\"" rawLine || BS.isInfixOf "\"type\": \"response_item\"" rawLine ||
         BS.isInfixOf "\"type\":\"event_msg\"" rawLine || BS.isInfixOf "\"type\": \"event_msg\"" rawLine
+    | source == "antigravity" =
+        BS.isInfixOf "\"type\":\"USER_INPUT\"" rawLine || BS.isInfixOf "\"type\": \"USER_INPUT\"" rawLine ||
+        BS.isInfixOf "\"type\":\"PLANNER_RESPONSE\"" rawLine || BS.isInfixOf "\"type\": \"PLANNER_RESPONSE\"" rawLine ||
+        BS.isInfixOf "\"type\":\"GENERIC\"" rawLine || BS.isInfixOf "\"type\": \"GENERIC\"" rawLine
     | otherwise = True
 
-  -- Launch records (Codex SubAgentActivity events, Claude Agent results) carry one of these keys.
+  -- Launch records (Codex SubAgentActivity events, Claude Agent results, Antigravity invoke_subagent) carry one of these keys.
   launchLineHints
     | source == "claude" = ["agentId"]
     | source == "codex" = ["agent_thread_id", "spawn"]
+    | source == "antigravity" = ["invoke_subagent", "conversationId"]
     | otherwise = []
 
   launchedOnLine rawLine
@@ -2009,6 +2783,7 @@ parseStructuredTurns source fpath targetOff maybeTarget launchNeedles showAll = 
               else case source of
                 "claude" -> applyClaudeTurnLine offHit rawLine done cur
                 "codex" -> applyCodexTurnLine offHit rawLine done cur
+                "antigravity" -> applyAntigravityTurnLine offHit rawLine done cur
                 _ -> (done, cur)
             launched = launchedOnLine rawLine
         in if not offHit && null launched
@@ -2152,6 +2927,80 @@ parseStructuredTurns source fpath targetOff maybeTarget launchNeedles showAll = 
                   _ -> (done, cur)
            _ -> (done, cur)
     _ -> (done, cur)
+
+  applyAntigravityTurnLine offHit rawLine done cur = case eitherDecodeStrict' rawLine of
+    Right (Object obj) ->
+      let recType = fromMaybe "" (lookupStr "type" obj)
+          ts = lookupStr "created_at" obj
+      in case recType of
+           "USER_INPUT" ->
+             let raw = fromMaybe "" (lookupStr "content" obj)
+             in case extractXmlTag "USER_REQUEST" raw of
+                  Just inner ->
+                    let clean = Text.strip inner
+                    in if Text.null clean then (done, cur)
+                       else
+                         let done' = if hasTurnContent cur then cur : done else done
+                             fresh = emptyTurnBuilder
+                               { tbTriggerKind = "user"
+                               , tbUserPrompt = Just clean
+                               , tbUserAt = ts
+                               , tbMatched = offHit || textMentionsTarget clean
+                               }
+                         in (done', fresh)
+                  Nothing ->
+                    case extractXmlTag "SYSTEM_MESSAGE" raw of
+                      Just sysInner ->
+                        let summary = cleanTitle sysInner "System notification"
+                        in if null (tbAssistantParts cur) && hasTurnContent cur
+                             then (done, cur {tbTools = ("system-message", truncateToolText sysInner) : tbTools cur, tbMatched = tbMatched cur || offHit})
+                             else
+                               let done' = if hasTurnContent cur then cur : done else done
+                                   fresh = emptyTurnBuilder
+                                     { tbTriggerKind = "task-notification"
+                                     , tbTriggerMeta = Just "system"
+                                     , tbUserPrompt = Just summary
+                                     , tbUserAt = ts
+                                     , tbMatched = offHit || textMentionsTarget summary
+                                     }
+                               in (done', fresh)
+                      Nothing ->
+                        let clean = unwrapAntigravityUserRequest raw
+                        in if Text.null clean then (done, cur)
+                           else applyUserInput offHit ts clean [] done cur
+           "PLANNER_RESPONSE" ->
+             let mThought = lookupStr "thinking" obj
+                 mAns = lookupStr "content" obj
+                 toolList = case KeyMap.lookup "tool_calls" obj of
+                   Just (Array arr) -> mapMaybe parseAgToolCall (Vector.toList arr)
+                   _ -> []
+                 hit = offHit || maybe False textMentionsTarget mAns || any (\(_, b) -> textMentionsTarget b) toolList
+                 cur' = cur
+                   { tbThoughts = maybe (tbThoughts cur) (\th -> truncateToolText th : tbThoughts cur) mThought
+                   , tbTools = reverse toolList <> tbTools cur
+                   , tbAssistantParts = maybe (tbAssistantParts cur) (: tbAssistantParts cur) mAns
+                   , tbAssistantAt = if isJust mAns then ts `orElseMaybe` tbAssistantAt cur else tbAssistantAt cur
+                   , tbMatched = tbMatched cur || hit
+                   }
+             in (done, cur')
+           "GENERIC" ->
+             case lookupStr "content" obj of
+               Just out ->
+                 let body = truncateToolText out
+                     hit = offHit || textMentionsTarget out
+                 in (done, cur {tbTools = ("tool_output", body) : tbTools cur, tbMatched = tbMatched cur || hit})
+               Nothing -> (done, cur)
+           _ -> (done, cur)
+    _ -> (done, cur)
+
+  parseAgToolCall (Object o) =
+    let nm = fromMaybe "tool" (lookupStr "name" o `orElseMaybe` lookupStr "tool" o)
+        args = case KeyMap.lookup "arguments" o `orElseMaybe` KeyMap.lookup "args" o `orElseMaybe` KeyMap.lookup "input" o of
+          Just (String s) -> truncateToolText s
+          Just v -> truncateToolText (decodeLenient (LBS.toStrict (encode v)))
+          Nothing -> ""
+    in Just (nm, args)
+  parseAgToolCall _ = Nothing
 
 splitClaudeMessageBlocks :: KeyMap.KeyMap Value -> ([Text], [Text], [(Text, Text)])
 splitClaudeMessageBlocks mObj = case KeyMap.lookup "content" mObj of

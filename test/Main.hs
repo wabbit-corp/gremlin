@@ -98,6 +98,7 @@ main = do
     , ("web autolinks (URLs, issue/doc hashes, gremlin paths, commits)", testWebAutolinksAndCommits)
     , ("conversation index repository isolation", testConversationRepositoryScope)
     , ("conversation subagent lineage and launch points", testConversationSubagentLineage)
+    , ("Antigravity & T3 Code adapters, cross-tool merge, and index controls", testPhaseCConversations)
     , ("repository config and key versioning", testConfigAndVersioning)
     , ("dependency health, why, impact, bulk JSON, and mutation checks", testDependencyHealthAndMutations)
     , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
@@ -3048,3 +3049,209 @@ testConversationSubagentLineage = withScratch "conversation-lineage" $ \director
       (Just (fromIntegral (BS.length firstLine))) =<< findFirstLineContaining probe needle
     assertEqual "needle on the first line reports offset zero" (Just 0) =<< findFirstLineContaining probe "aaaa"
     assertEqual "missing needle reports nothing" Nothing =<< findFirstLineContaining probe "absent-needle"
+
+testPhaseCConversations :: IO ()
+testPhaseCConversations = withScratch "phase-c-conversations" $ \root ->
+  withTemporaryHome (root </> "home") $ do
+    let repoDir = root </> "repo"
+        idxPath = root </> "conversations-index.sqlite3"
+        codexDir = root </> "codex"
+        claudeDir = root </> "claude"
+        agDir = root </> "antigravity"
+        t3Dir = root </> "t3"
+        repoId = "repo-phase-c"
+        issueA = "3b13ccfd111122223333444455556666"
+        issueB = "99998888777766665555444433332222"
+        paths = ConversationSourcePaths idxPath codexDir claudeDir agDir t3Dir 0
+    createDirectoryIfMissing True repoDir
+    createDirectoryIfMissing True codexDir
+    createDirectoryIfMissing True claudeDir
+    createDirectoryIfMissing True (agDir </> "brain" </> "ag-parent" </> ".system_generated" </> "logs")
+    createDirectoryIfMissing True (agDir </> "brain" </> "ag-sub" </> ".system_generated" </> "logs")
+    createDirectoryIfMissing True (agDir </> "brain" </> "ag-other" </> ".system_generated" </> "logs")
+    createDirectoryIfMissing True (t3Dir </> "userdata")
+    callProcess "git" ["-C", repoDir, "init", "-q"]
+    writeFile (repoDir </> "README.md") "hello\n"
+    callProcess "git" ["-C", repoDir, "add", "README.md"]
+    callProcess "git" ["-C", repoDir, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init"]
+    repo <- discoverRepository (Just repoDir)
+    canonRepo <- canonicalizePath repoDir
+
+    -- 1. Antigravity fixture: conversation_summaries.db + transcript.jsonl (parent + subagent + other repo)
+    let agParentLog = agDir </> "brain" </> "ag-parent" </> ".system_generated" </> "logs" </> "transcript.jsonl"
+        agSubLog = agDir </> "brain" </> "ag-sub" </> ".system_generated" </> "logs" </> "transcript.jsonl"
+        agOtherLog = agDir </> "brain" </> "ag-other" </> ".system_generated" </> "logs" </> "transcript.jsonl"
+    writeFile agParentLog $ unlines
+      [ "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:00:00Z\",\"content\":\"<USER_REQUEST>\\nWork on issue 3b13ccfd please.\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>ignored 99998888</ADDITIONAL_METADATA>\"}"
+      , "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:01:00Z\",\"model\":\"gemini-4-neon-high\",\"thinking\":\"Private thinking mentioning 99998888 should never be indexed.\",\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":\"{\\\"Path\\\":\\\"README.md\\\"}\"}]}"
+      , "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:01:05Z\",\"content\":\"Read README.md successfully\"}"
+      , "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:02:00Z\",\"model\":\"gemini-4-neon-high\",\"content\":\"Implemented fix for 3b13ccfd and verified tests.\"}"
+      , "{\"step_index\":4,\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:03:00Z\",\"content\":\"Checkpoint mentioning 99998888\"}"
+      ]
+    writeFile agSubLog $ unlines
+      [ "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:02:30Z\",\"content\":\"Subagent confirmed 3b13ccfd edge cases.\"}"
+      ]
+    writeFile agOtherLog $ unlines
+      [ "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-28T08:02:30Z\",\"content\":\"Unrelated workspace mentioning 3b13ccfd.\"}"
+      ]
+    withDatabase (agDir </> "conversation_summaries.db") Nothing $ \agDb -> do
+      execute agDb
+        ("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, " <>
+         "step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT, " <>
+         "project_id TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, " <>
+         "not_fully_idle INTEGER, killed INTEGER, last_user_input_time TEXT, app_data_dir TEXT)") []
+      execute agDb "CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)" []
+      let repoUriJson = "[\"file://" <> canonRepo <> "\"]"
+      execute agDb "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        [ SqlText "ag-parent", SqlText "I/O Steward", SqlText "", SqlInteger 24
+        , SqlText "2026-11-28 08:57:42.791902+00:00", SqlText (Text.pack repoUriJson)
+        , SqlText "CASCADE_RUN_STATUS_IDLE", SqlText "", SqlText "", SqlText ""
+        , SqlText "", SqlInteger 0, SqlInteger 0, SqlInteger 0
+        , SqlText "2026-11-28 08:00:00+00:00", SqlText "antigravity"
+        ]
+      execute agDb "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        [ SqlText "ag-sub", SqlText "I/O Subagent", SqlText "", SqlInteger 5
+        , SqlText "2026-11-28 08:55:00+00:00", SqlText "[]"
+        , SqlText "CASCADE_RUN_STATUS_IDLE", SqlText "", SqlText "", SqlText ""
+        , SqlText "ag-parent", SqlInteger 1, SqlInteger 0, SqlInteger 0
+        , SqlText "2026-11-28 08:02:00+00:00", SqlText "antigravity"
+        ]
+      execute agDb "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        [ SqlText "ag-other", SqlText "Other Repo", SqlText "", SqlInteger 2
+        , SqlText "2026-11-28 08:56:00+00:00", SqlText "[\"file:///tmp/other-unrelated-repo\"]"
+        , SqlText "CASCADE_RUN_STATUS_IDLE", SqlText "", SqlText "", SqlText ""
+        , SqlText "", SqlInteger 0, SqlInteger 0, SqlInteger 0
+        , SqlText "2026-11-28 08:02:00+00:00", SqlText (Text.pack agDir)
+        ]
+      execute agDb "INSERT INTO conversation_parents VALUES ('ag-sub','ag-parent')" []
+
+    -- 2. Codex thread + T3 Code statev2.sqlite (one T3 thread wrapping that Codex thread, plus one standalone T3 thread)
+    let cxRollout = codexDir </> "cx-shared.jsonl"
+    writeFile cxRollout $ unlines
+      [ "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-28T09:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Investigate 3b13ccfd in Codex via T3\"}}"
+      , "{\"type\":\"response_item\",\"ordinal\":2,\"timestamp\":\"2026-11-28T09:01:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Found root cause for 3b13ccfd.\"}}"
+      ]
+    withDatabase (codexDir </> "state_5.sqlite") Nothing $ \cxDb -> do
+      execute cxDb
+        ("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, created_at_ms INTEGER, " <>
+         "updated_at INTEGER, updated_at_ms INTEGER, recency_at_ms INTEGER, cwd TEXT, title TEXT, name TEXT, " <>
+         "first_user_message TEXT, archived INTEGER, is_pinned INTEGER, git_branch TEXT, git_sha TEXT, " <>
+         "git_origin_url TEXT, model TEXT, tokens_used INTEGER, attached_thread_parent_id TEXT, agent_role TEXT, " <>
+         "source TEXT, thread_source TEXT)") []
+      execute cxDb "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)" []
+      execute cxDb "INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        [ SqlText "cx-shared", SqlText (Text.pack cxRollout), SqlInteger 1795856400, SqlInteger 1795856400000
+        , SqlInteger 1795856460, SqlInteger 1795856460000, SqlInteger 1795856460000, SqlText (Text.pack canonRepo)
+        , SqlText "Shared Codex Thread", SqlNull, SqlText "Investigate", SqlInteger 0, SqlInteger 0
+        , SqlText "master", SqlNull, SqlNull, SqlText "gpt-5", SqlInteger 1000, SqlNull, SqlNull
+        , SqlText "vscode", SqlText "user"
+        ]
+
+    writeFile (t3Dir </> "userdata" </> "environment-id") "env-test-123\n"
+    withDatabase (t3Dir </> "userdata" </> "statev2.sqlite") Nothing $ \t3Db -> do
+      execute t3Db "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, deleted_at TEXT)" []
+      execute t3Db
+        ("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, " <>
+         "default_provider TEXT, active_provider_thread_id TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, " <>
+         "deleted_at TEXT, payload_json TEXT)") []
+      execute t3Db
+        ("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, " <>
+         "created_at TEXT, payload_json TEXT, search_text TEXT)") []
+      execute t3Db
+        ("CREATE TABLE provider_session_runtime (thread_id TEXT PRIMARY KEY, provider_name TEXT, status TEXT, " <>
+         "resume_cursor_json TEXT)") []
+      execute t3Db "INSERT INTO projection_projects VALUES ('proj-1','Repo',?,NULL)" [SqlText (Text.pack canonRepo)]
+      execute t3Db "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?,?)"
+        [ SqlText "t3-wrapped", SqlText "proj-1", SqlText "T3 Wrapped Codex", SqlText "codex", SqlNull
+        , SqlText "2026-11-28T09:00:00Z", SqlText "2026-11-28T09:05:00Z", SqlNull, SqlNull
+        , SqlText "{\"branch\":\"master\"}"
+        ]
+      execute t3Db "INSERT INTO provider_session_runtime VALUES ('t3-wrapped','codex','stopped','{\"threadId\":\"cx-shared\"}')" []
+      execute t3Db "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?)"
+        [ SqlText "m1", SqlText "t3-wrapped", SqlText "user", SqlText "2026-11-28T09:00:00Z"
+        , SqlText "{\"text\":\"Investigate 3b13ccfd in T3\"}", SqlText ""
+        ]
+      execute t3Db "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?,?)"
+        [ SqlText "t3-solo", SqlText "proj-1", SqlText "Standalone T3 Thread", SqlText "codex", SqlNull
+        , SqlText "2026-11-28T10:00:00Z", SqlText "2026-11-28T10:05:00Z", SqlNull, SqlNull
+        , SqlText "{\"branch\":\"feat/t3\"}"
+        ]
+      execute t3Db "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?)"
+        [ SqlText "m2", SqlText "t3-solo", SqlText "user", SqlText "2026-11-28T10:00:00Z"
+        , SqlText "{\"text\":\"Check issue 3b13ccfd in standalone T3\"}", SqlText ""
+        ]
+      execute t3Db "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?)"
+        [ SqlText "m3", SqlText "t3-solo", SqlText "assistant", SqlText "2026-11-28T10:01:00Z"
+        , SqlText "{\"text\":\"All checks passed for 3b13ccfd.\"}", SqlText ""
+        ]
+
+    withDatabase (root </> "projection.sqlite3") Nothing $ \projection -> do
+      execute projection "CREATE TABLE issues(id TEXT,removed_at TEXT)" []
+      execute projection "CREATE TABLE documents(id TEXT,path TEXT)" []
+      execute projection "INSERT INTO issues VALUES (?,NULL)" [SqlText issueA]
+      execute projection "INSERT INTO issues VALUES (?,NULL)" [SqlText issueB]
+      scanned <- refreshRepoConversationsWith defaultConversationConfig paths repo projection repoId []
+      assert "Phase C refresh scanned Antigravity, Codex, and T3 conversations" (scanned >= 4)
+
+    -- Verify issueA mentions: 1 Antigravity (subagent folded), 1 merged Codex+T3, 1 standalone T3 = 3 total!
+    mentionsA <- queryConversationMentions (Just idxPath) repoId "issue" issueA
+    assertEqual "3 merged conversation rows (Antigravity + merged Codex/T3 + standalone T3)" 3 (length mentionsA)
+    assert "Antigravity parent folded subagent and excluded other workspace"
+      (any (\cm -> cmSource cm == "antigravity" && cmConvId cm == "ag-parent" && cmTitle cm == "I/O Steward"
+        && cmSubagentCount cm == 1 && cmResumeCommand cm == Just "agy --conversation ag-parent") mentionsA)
+    assert "Antigravity other workspace excluded" (not (any ((== "ag-other") . cmConvId) mentionsA))
+
+    -- Verify merged Codex+T3 row carries BOTH Open in T3 Code and Open in Codex links!
+    assert "Merged Codex+T3 row exposes BOTH T3 Code and Codex deeplinks" $
+      any (\cm -> cmConvId cm == "cx-shared"
+        && cmAppLinks cm == [("T3 Code", "t3code://threads/env-test-123/t3-wrapped"), ("Codex", "codex://threads/cx-shared")]) mentionsA
+    assert "Wrapped T3 thread is deduplicated (not duplicated as a separate row)"
+      (not (any ((== "t3-wrapped") . cmConvId) mentionsA))
+    assert "Standalone T3 thread exposes t3code://threads/<env>/<id> deeplink" $
+      any (\cm -> cmSource cm == "t3" && cmConvId cm == "t3-solo"
+        && cmAppLinks cm == [("T3 Code", "t3code://threads/env-test-123/t3-solo")]) mentionsA
+
+    -- Verify Antigravity thinking & CHECKPOINT & ADDITIONAL_METADATA did NOT create false mentions for issueB
+    mentionsB <- queryConversationMentions (Just idxPath) repoId "issue" issueB
+    assertEqual "Antigravity thinking/checkpoint/metadata do not create mentions" [] mentionsB
+
+    -- Verify Antigravity structured turns
+    agDetailRes <- loadConversationDetail (Just idxPath) repoId "antigravity" "ag-parent" (Just ("issue", issueA)) False
+    case agDetailRes of
+      Right d -> do
+        assertEqual "Antigravity CLI resume command" (Just "agy --conversation ag-parent") (cdResumeCommand d)
+        assert "Antigravity structured turn unwraps USER_REQUEST, captures thought/tool/answer, and matches target" $
+          any (\t -> ctMatchesTarget t
+            && ctUserPrompt t == Just "Work on issue 3b13ccfd please."
+            && any ("Private thinking" `Text.isInfixOf`) (ctThoughts t)
+            && any ((== "read_file") . fst) (ctToolCalls t)
+            && maybe False ("Implemented fix for 3b13ccfd" `Text.isInfixOf`) (ctAssistantAnswer t)) (cdTurns d)
+      Left err -> ioError (userError ("expected Antigravity detail Right, got: " <> Text.unpack err))
+
+    -- Verify Codex detail also carries BOTH T3 Code & Codex buttons on /conversation page!
+    cxDetailRes <- loadConversationDetail (Just idxPath) repoId "codex" "cx-shared" (Just ("issue", issueA)) False
+    case cxDetailRes of
+      Right d ->
+        assertEqual "Merged Codex detail header exposes BOTH T3 Code and Codex buttons"
+          [("T3 Code", "t3code://threads/env-test-123/t3-wrapped"), ("Codex", "codex://threads/cx-shared")]
+          (cdAppLinks d)
+      Left err -> ioError (userError ("expected Codex detail Right, got: " <> Text.unpack err))
+
+    -- Verify standalone T3 structured turns loaded read-only from statev2.sqlite
+    t3DetailRes <- loadConversationDetail (Just idxPath) repoId "t3" "t3-solo" (Just ("issue", issueA)) False
+    case t3DetailRes of
+      Right d -> do
+        assertEqual "T3 detail deeplink" [("T3 Code", "t3code://threads/env-test-123/t3-solo")] (cdAppLinks d)
+        assert "T3 structured turn has user prompt, assistant answer, and target match" $
+          any (\t -> ctMatchesTarget t
+            && maybe False ("Check issue 3b13ccfd" `Text.isInfixOf`) (ctUserPrompt t)
+            && maybe False ("All checks passed for 3b13ccfd." `Text.isInfixOf`) (ctAssistantAnswer t)) (cdTurns d)
+      Left err -> ioError (userError ("expected T3 detail Right, got: " <> Text.unpack err))
+
+    -- Verify stats & clearRepoConversationIndex
+    stats1 <- loadConversationStats (Just idxPath) repoId
+    assert "loadConversationStats reports indexed conversations and mentions"
+      (cisTotalConversations stats1 >= 4 && cisTotalMentions stats1 >= 4)
+    clearRepoConversationIndex (Just idxPath) repoId
+    stats2 <- loadConversationStats (Just idxPath) repoId
+    assertEqual "clearRepoConversationIndex wipes stats for that repo" (0, 0) (cisTotalConversations stats2, cisTotalMentions stats2)
