@@ -14,6 +14,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as TextEncoding
 import Data.Time (diffUTCTime, getCurrentTime)
 import Gremlin.Config
 import Gremlin.Conversations
@@ -2495,6 +2496,8 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
        isRepoConversationsEnabled (defaultConversationConfig {convDisabledRepos = ["repo-1"]}) "repo-2")
     assertEqual "encodeClaudeProjectDir matches Claude convention"
       "-Users-wabbit-ws-app-gremlin" (encodeClaudeProjectDir "/Users/wabbit/ws/app-gremlin")
+    assertEqual "encodeClaudeProjectDir encodes Windows drive colons and backslashes"
+      "C--Users-dev-repo" (encodeClaudeProjectDir "C:\\Users\\dev\\repo")
 
     withScratch "conv-phase-b" $ \convRoot -> withTemporaryHome (convRoot </> "home") $ do
       canonRepoRoot <- canonicalizePath directory
@@ -3101,10 +3104,13 @@ testPhaseCConversations = withScratch "phase-c-conversations" $ \root ->
          "project_id TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, " <>
          "not_fully_idle INTEGER, killed INTEGER, last_user_input_time TEXT, app_data_dir TEXT)") []
       execute agDb "CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)" []
-      let repoUriJson = "[\"file://" <> canonRepo <> "\"]"
+      let uriPath =
+            let slashPath = Text.replace "\\" "/" (Text.pack canonRepo)
+            in if "/" `Text.isPrefixOf` slashPath then "file://" <> slashPath else "file:///" <> slashPath
+          repoUriJson = TextEncoding.decodeUtf8 (LBS.toStrict (Aeson.encode [uriPath]))
       execute agDb "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         [ SqlText "ag-parent", SqlText "I/O Steward", SqlText "", SqlInteger 24
-        , SqlText "2026-11-28 08:57:42.791902+00:00", SqlText (Text.pack repoUriJson)
+        , SqlText "2026-11-28 08:57:42.791902+00:00", SqlText repoUriJson
         , SqlText "CASCADE_RUN_STATUS_IDLE", SqlText "", SqlText "", SqlText ""
         , SqlText "", SqlInteger 0, SqlInteger 0, SqlInteger 0
         , SqlText "2026-11-28 08:00:00+00:00", SqlText "antigravity"

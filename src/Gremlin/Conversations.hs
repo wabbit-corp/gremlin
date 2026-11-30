@@ -41,7 +41,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (digitToInt, isHexDigit)
+import Data.Char (digitToInt, isAscii, isHexDigit, isLetter)
 import Data.Int (Int64)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (mapAccumL, nub, sortOn)
@@ -68,7 +68,6 @@ import System.Directory
   , doesFileExist
   , doesPathExist
   , getFileSize
-  , getHomeDirectory
   , getModificationTime
   , listDirectory
   , removeFile
@@ -250,7 +249,7 @@ conversationsIndexPath = (\h -> h </> ".gremlin" </> "conversations-index.sqlite
 
 defaultConversationSourcePaths :: IO ConversationSourcePaths
 defaultConversationSourcePaths = do
-  home <- getHomeDirectory
+  home <- gremlinHomeDirectory
   idxPath <- conversationsIndexPath
   pure ConversationSourcePaths
     { pathsIndexDb = idxPath
@@ -722,7 +721,7 @@ parseCodexJsonlMeta rawBytes = case eitherDecodeStrict' rawBytes of
 
 encodeClaudeProjectDir :: FilePath -> Text
 encodeClaudeProjectDir path =
-  Text.map (\c -> if c == '/' || c == '\\' || c == '.' || c == '_' || c == ' ' then '-' else c)
+  Text.map (\c -> if c == '/' || c == '\\' || c == ':' || c == '.' || c == '_' || c == ' ' then '-' else c)
     (Text.pack path)
 
 data ClaudeLiveSession = ClaudeLiveSession
@@ -1190,9 +1189,14 @@ decodeFileUri :: Text -> Maybe Text
 decodeFileUri raw =
   let s = Text.strip raw
   in case Text.stripPrefix "file://" s of
-       Just rest -> nonEmptyText (percentDecodeText rest)
-       Nothing | "/" `Text.isPrefixOf` s -> nonEmptyText s
+       Just rest -> nonEmptyText (stripLeadingWindowsSlash (percentDecodeText rest))
+       Nothing | "/" `Text.isPrefixOf` s || isAbsolute (Text.unpack s) -> nonEmptyText s
        _ -> Nothing
+ where
+  -- RFC 8089 Windows file URIs look like file:///C:/Users/... -> strip leading '/' before drive letter.
+  stripLeadingWindowsSlash t = case Text.unpack (Text.take 3 t) of
+    ['/', drive, ':'] | isAscii drive && isLetter drive -> Text.drop 1 t
+    _ -> t
 
 percentDecodeText :: Text -> Text
 percentDecodeText = decodeLenient . BS.pack . go . BS.unpack . Text.encodeUtf8
@@ -3222,8 +3226,9 @@ normalizeGitUrl raw =
 
 takeFileNameOnly :: FilePath -> FilePath
 takeFileNameOnly p =
-  let stripped = reverse (dropWhile (== '/') (reverse p))
-  in reverse (takeWhile (/= '/') (reverse stripped))
+  let isSep c = c == '/' || c == '\\'
+      stripped = reverse (dropWhile isSep (reverse p))
+  in reverse (takeWhile (not . isSep) (reverse stripped))
 
 decodeLenient :: BS.ByteString -> Text
 decodeLenient = Text.decodeUtf8With TextError.lenientDecode
