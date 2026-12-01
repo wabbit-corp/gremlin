@@ -33,7 +33,8 @@ It is built in Haskell with `wabbit-cli` for fast local workflows, multi-agent c
 
 - **Git-native & encrypted by default:** Canonical signed events live in `refs/gremlin/*` (encrypted with XChaCha20-Poly1305 in private repos); the local SQLCipher index is completely disposable and rebuildable.
 - **Built for humans and coding agents:** Structured `--json` and `--message-format json-lines` output, machine-readable `gremlin schema`, atomic work claims/leases, and a bundled agent skill ([skills/gremlin/SKILL.md](skills/gremlin/SKILL.md)).
-- **Rich interactive views:** Read-only ncurses-style terminal browser (`gremlin tui`) and a live-updating, multi-repository loopback web UI (`gremlin serve`).
+- **Rich interactive views:** Read-only ncurses-style terminal browser (`gremlin tui`) and a live-updating, multi-repository loopback web UI (`gremlin serve`) with triage, Decisions inbox, Dependency Health, Repo & Trust inspector, `⌘P`/`⌘K` quick jump, and cross-artifact backlinks.
+- **File & AI conversation indexing:** Automatic `Mentioned in` backlinks across issues, docs, Git commits, tiered repository files, and local coding-agent transcripts (Codex, Claude Code, Antigravity, and T3 Code) with subagent lineage folding, O(1) peek, and native deep-links.
 - **Working memory & secrets:** Track actionable issues alongside virtual or repository-linked Markdown documents (`gremlin doc`) and encrypted secret values (`gremlin secret`).
 - **Explicit sync & trust governance:** Ordinary commands never touch remotes. `gremlin sync` validates remote history in isolation before updating canonical refs, backed by Ed25519 trust roots, key rotation, and rollback anchors.
 
@@ -76,10 +77,12 @@ How Gremlin compares with similar local-first, Git-native issue trackers and age
 | **Agent claims / leases** | **Yes** (signed TTL leases + contest resolution) | **Yes** (`bd update --claim`) | **Yes** (advisory TTL leases) | **Yes** (atomic local SQLite claims) | No | No | No |
 | **Source-anchor resolution lint** | **Yes** (blocks `resolve` on stale passages) | No | No | No | No | No | No |
 | **Durable Markdown docs / memory** | **Yes** (virtual `doc` tree + repo MD) | Partial (`bd remember` notes) | No | Partial (claim context & audit logs) | No | No | **Yes** (built-in wiki & technotes) |
+| **Backlinks & repo file index** | **Yes** (issues, docs, commits & tiered repo files + autolinks) | No (issue links only) | No | No | No | Partial (patch & commit refs) | Partial (wiki & commit links) |
+| **AI conversation indexing** | **Yes** (Codex, Claude Code, Antigravity & T3 Code: lineage, peek, deep-links) | No | No | No | No | No | No |
 | **Encrypted secrets store** | **Yes** (`gremlin secret`, never in UI/export) | No | No | No | No | No | No |
 | **Agent-friendly CLI & schema** | `--json`, `json-lines`, `schema` | `--json` + harness setup | `--json` | `--json` | `--format json` | CLI + JSON | CLI / SQL / HTTP |
 | **Terminal UI (TUI)** | Read-only Brick TUI (`gremlin tui`) | Community / external | No | No | **Interactive** view + edit | Community TUI | No |
-| **Web UI** | Live multi-repo view + comment/reject | External / optional | No | No | **Full** GraphQL UI + code | **Full** Explorer / Garden | **Full** built-in web UI |
+| **Web UI** | **Yes** (live multi-repo UI: triage, Decisions, Health, `⌘P`/`⌘K`) | External / optional | No | No | **Full** GraphQL UI + code | **Full** Explorer / Garden | **Full** built-in web UI |
 | **Sync & external bridges** | Explicit `gremlin sync` via Git remotes | **Dolt 3-way SQL** sync (`refs/dolt/*`) | Git refs sync | Local-only (no sync) | Git refs + **GH / GL / Jira bridges** | **P2P gossip** node (`rad sync`) | `fossil sync` (HTTP/SSH) |
 | **Language & license** | Haskell · AGPL-3.0 | Go · MIT | Rust · MIT/Apache | Rust · MIT | Go · GPL-3.0 | Rust · MIT/Apache | C · BSD-2 |
 
@@ -251,8 +254,9 @@ Narrow terminals automatically show one pane at a time. Search runs off the UI t
 `gremlin serve` registers the current repository with a single background, per-user loopback daemon and opens the browser UI. Running `gremlin serve` in additional repositories adds them to the same UI, with a top bar to switch between watched repositories (selection is pinned per tab).
 
 - **Live in-place updates:** Filesystem notifications (coalesced ~1/s, with a 30s reconciliation scan and polling fallback) stream over an authenticated, same-origin event stream and patch the page in place—preserving scroll position, sidebar state, filters, theme, focus, and in-progress drafts.
-- **Views & navigation:** Browse Open, Backlog, All, Archive, and Documents (both project-memory documents and repository Markdown). Status summaries filter in place, Previous/Next controls paginate queues beyond 300 issues, and filter/tag/view state lives in the URL.
-- **User actions:** Humans can post comments and reject issues (with a required explanation) directly from the browser. Browser actions emit signed events with explicit `user` provenance and never renew an agent claim; closed or archived issues keep obsolete drafts visible with submission disabled.
+- **Views & navigation:** Browse Open work (with `Updated`/`Impact` sort, Boolean `tags:(...)` filters, and quick-filter chips), **Decisions** waiting on human input, **Dependency Health**, Backlog, All, Archive, **Documents** (project memory + repo Markdown with TOC), **Repo & Trust**, and **Commits**. Press `⌘P` / `⌘K` (or `/` and `?`) for instant quick jump and keyboard navigation.
+- **Backlinks, file index & AI conversations:** Every issue, document, and commit surfaces `Mentioned in` backlinks across other issues/docs, Git commits, tiered repository files (docs + source code), and local coding-agent conversations (Codex, Claude Code, Antigravity, and T3 Code) with folded subagent lineage, fast byte-offset peek, native app deep-links, and per-source/per-repo indexing controls under `/repo`.
+- **User actions:** Humans can create, edit, re-tag, link/unlink, transition status, answer & unblock decisions, resolve (with live source-anchor checks), reopen, archive/unarchive, comment, and reject issues directly from the browser. Browser actions emit signed events with explicit `user` provenance and never renew an agent claim; closed or archived issues keep obsolete drafts visible with submission disabled.
 - **Daemon lifecycle:** The CLI verifies a daemon challenge before sending its control credential. Use `gremlin serve --no-open` to print the URL without opening a browser, `gremlin serve --remove` to unregister the current repository, and `gremlin serve --stop` to shut down the daemon. With no attached browser tabs, the daemon exits automatically after 15 minutes.
 
 ## Sync, Governance & Lifecycle
@@ -319,7 +323,7 @@ Build the `gremlin` executable first (or set `GREMLIN_BINARY` to select a prebui
 
 ### Current Scope & Future Work
 
-General browser editing, signed trust-fork merges, and signed snapshot compaction remain future work; the CLI does not expose placeholder commands for them.
+Signed trust-fork merges and signed snapshot compaction remain future work; the CLI does not expose placeholder commands for them.
 
 ## License
 
