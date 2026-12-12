@@ -14,11 +14,17 @@ module Gremlin.Conversations
   , PeekTurnResult (..)
   , defaultConversationConfig
   , defaultConversationSourcePaths
+  , defaultConversationSourcePathsWithEnv
   , conversationConfigPath
+  , conversationConfigPathWithEnv
   , conversationsIndexPath
+  , conversationsIndexPathWithEnv
   , tryLoadConversationConfig
+  , tryLoadConversationConfigWithEnv
   , loadConversationConfig
+  , loadConversationConfigWithEnv
   , saveConversationConfig
+  , saveConversationConfigWithEnv
   , isRepoConversationsEnabled
   , encodeClaudeProjectDir
   , refreshRepoConversations

@@ -5,9 +5,13 @@ module Gremlin.Commands
   , IssueAction (..)
   , ReviewTargetInput (..)
   , utcTimestamp
+  , utcTimestampWithEnv
   , withLockedMutation
+  , withLockedMutationWithEnv
   , appendAndRefresh
+  , appendAndRefreshWithEnv
   , appendAndRefreshChecked
+  , appendAndRefreshCheckedWithEnv
   , evaluatePendingHealth
   , normalizeIssueBody
   , normalizeDocPath
@@ -35,16 +39,16 @@ import Data.Char (isDigit)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Time (defaultTimeLocale, formatTime, getCurrentTime)
+import Data.Time (defaultTimeLocale, formatTime)
 import Gremlin.Anchor
   ( ensureLocalReplica
   , restoreRefs
   , tryGremlinOrIO
-  , validateAnchor
-  , validateGovernanceForWrite
+  , validateAnchorWithEnv
+  , validateGovernanceForWriteWithEnv
   , withRepositoryLockMode
   , withUsableCache
-  , writeAnchor
+  , writeAnchorWithEnv
   )
 import Gremlin.Anchors
   ( SourceAnchor (..)
@@ -71,6 +75,7 @@ import Gremlin.Health
   , virtSetStatus
   , virtTag
   )
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Identity (Identity)
 import Gremlin.Lease (activeLeases, leaseIssue, releaseIssue)
 import Gremlin.PathSafety (portableAbsolutePath)
@@ -139,7 +144,11 @@ data IssueAction
   deriving stock (Eq, Show)
 
 utcTimestamp :: IO Text
-utcTimestamp = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
+utcTimestamp = utcTimestampWithEnv defaultHostEnv
+
+utcTimestampWithEnv :: HostEnv -> IO Text
+utcTimestampWithEnv hostEnv =
+  Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> hostNow hostEnv
 
 -- | Execute a canonical mutation under Exclusive @writer.lock@ with full
 -- trust, writer-compatibility, rollback-anchor, governance-checkpoint, and
@@ -150,13 +159,22 @@ withLockedMutation
   -> Identity
   -> (Repository -> Identity -> TrustContext -> Database -> IO a)
   -> IO a
-withLockedMutation timeoutSeconds repo identity action =
+withLockedMutation = withLockedMutationWithEnv defaultHostEnv
+
+withLockedMutationWithEnv
+  :: HostEnv
+  -> Int
+  -> Repository
+  -> Identity
+  -> (Repository -> Identity -> TrustContext -> Database -> IO a)
+  -> IO a
+withLockedMutationWithEnv hostEnv timeoutSeconds repo identity action =
   withRepositoryLockMode timeoutSeconds Exclusive repo $ \lockedRepo -> do
     repoWithReplica <- ensureLocalReplica lockedRepo
     context <- loadTrust repoWithReplica identity
     ensureWriterCompatible context
-    validateAnchor repoWithReplica context
-    validateGovernanceForWrite context
+    validateAnchorWithEnv hostEnv repoWithReplica context
+    validateGovernanceForWriteWithEnv hostEnv context
     withUsableCache repoWithReplica context $ \database ->
       action repoWithReplica identity context database
 
@@ -168,8 +186,20 @@ appendAndRefresh
   -> Database
   -> Value
   -> IO Text
-appendAndRefresh agentId repo identity context database payload =
-  appendAndRefreshChecked repo identity context database (attachAgentId agentId payload) (const (pure ()))
+appendAndRefresh = appendAndRefreshWithEnv defaultHostEnv
+
+appendAndRefreshWithEnv
+  :: HostEnv
+  -> Maybe Text
+  -> Repository
+  -> Identity
+  -> TrustContext
+  -> Database
+  -> Value
+  -> IO Text
+appendAndRefreshWithEnv hostEnv agentId repo identity context database payload =
+  appendAndRefreshCheckedWithEnv hostEnv repo identity context database
+    (attachAgentId agentId payload) (const (pure ()))
  where
   attachAgentId Nothing value = value
   attachAgentId (Just agent) (Aeson.Object fields) =
@@ -184,7 +214,18 @@ appendAndRefreshChecked
   -> Value
   -> (Text -> IO ())
   -> IO Text
-appendAndRefreshChecked repo identity context database payload verify = do
+appendAndRefreshChecked = appendAndRefreshCheckedWithEnv defaultHostEnv
+
+appendAndRefreshCheckedWithEnv
+  :: HostEnv
+  -> Repository
+  -> Identity
+  -> TrustContext
+  -> Database
+  -> Value
+  -> (Text -> IO ())
+  -> IO Text
+appendAndRefreshCheckedWithEnv hostEnv repo identity context database payload verify = do
   originals <- listRefTips repo "refs/gremlin/"
   let rollback = do
         restoreRefs repo originals
@@ -194,7 +235,7 @@ appendAndRefreshChecked repo identity context database payload verify = do
     void (ensureProjection repo context database)
     verify identifier
     pure identifier) `onException` rollback
-  writeAnchor repo context
+  writeAnchorWithEnv hostEnv repo context
   pure eventId
 
 appendNoConflict

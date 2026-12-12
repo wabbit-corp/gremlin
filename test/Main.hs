@@ -17,6 +17,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import Data.Time (addUTCTime, diffUTCTime, getCurrentTime)
+import Gremlin.Anchor (anchorPathWithEnv, governanceHeadPathWithEnv)
 import Gremlin.Anchors
 import Gremlin.Commands
 import Gremlin.Config
@@ -24,7 +25,7 @@ import Gremlin.Conversations
 import Gremlin.Conversations.Turns (classifyUserMessage, parseAntigravityJsonlLine, stripXmlBlock, updateClaudeMeta)
 import Gremlin.Conversations.Types (ClassifiedUserMsg (..), ClaudeMetaAcc (..), emptyClaudeMetaAcc, isConfinedUnder)
 import Gremlin.Crypto
-import Gremlin.App (runGremlin)
+import Gremlin.App (runGremlin, runGremlinWithEnv)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
 import Gremlin.CLI.Types
 import Gremlin.Database
@@ -3896,6 +3897,43 @@ testPass3HostEnvAndLowFixes = withScratch "pass3-hostenv-low" $ \directory -> do
   writeIORef clockRef (addUTCTime 61 baseTime)
   liveAfter <- activeLeasesWithEnv testEnv repo view
   assertEqual "lease expires immediately when injected clock advances" 0 (length liveAfter)
+
+  -- Anchor & Conversations paths respect HostEnv with ZERO setEnv
+  aPath <- anchorPathWithEnv testEnv repo ctx
+  assert "anchorPathWithEnv lives under injected home" (take (length fakeHome) aPath == fakeHome)
+  gPath <- governanceHeadPathWithEnv testEnv ctx
+  assert "governanceHeadPathWithEnv lives under injected home" (take (length fakeHome) gPath == fakeHome)
+  saveConversationConfigWithEnv testEnv (defaultConversationConfig { convEnabled = True })
+  loadedConvCfg <- loadConversationConfigWithEnv testEnv
+  assert "conversation config round-trips under injected HostEnv" (convEnabled loadedConvCfg)
+  convPaths <- defaultConversationSourcePathsWithEnv testEnv
+  assertEqual "conversationsIndexPathWithEnv uses injected home"
+    (fakeHome </> ".gremlin" </> "conversations-index.sqlite3") (pathsIndexDb convPaths)
+
+  -- Concurrent runGremlinWithEnv across two isolated repos & homes without setEnv
+  let runIsolatedWorker label = do
+        let wHome = directory </> ("concurrent-home-" <> label)
+            wRepo = directory </> ("concurrent-repo-" <> label)
+        createDirectoryIfMissing True wHome
+        createDirectoryIfMissing True wRepo
+        callProcess "git" ["-C", wRepo, "init", "-q"]
+        let wEnv = defaultHostEnv { hostHomeDir = pure wHome }
+            wOpts = GlobalOptions (Just wRepo) Nothing (Just ("agent-" <> Text.pack label)) (Just Json) 5 False
+        rc1 <- runGremlinWithEnv wEnv (GremlinRequest wOpts (Init False False))
+        rc2 <- runGremlinWithEnv wEnv (GremlinRequest wOpts
+          (Issue (IssueAdd (Just ("Concurrent " <> Text.pack label)) (Just "Body") Nothing [] (Just "ready") False Nothing)))
+        rc3 <- runGremlinWithEnv wEnv (GremlinRequest wOpts (Issue (IssueClaim Nothing 300)))
+        keyExists <- doesFileExist (wHome </> ".gremlin" </> "keys" </> "id_default")
+        reposExists <- doesDirectoryExist (wHome </> ".gremlin" </> "repos")
+        pure (rc1 == 0 && rc2 == 0 && rc3 == 0 && keyExists && reposExists)
+  doneA <- newEmptyMVar
+  doneB <- newEmptyMVar
+  void $ forkFinally (runIsolatedWorker "a") (putMVar doneA)
+  void $ forkFinally (runIsolatedWorker "b") (putMVar doneB)
+  resA <- takeMVar doneA >>= either (throwIO :: SomeException -> IO Bool) pure
+  resB <- takeMVar doneB >>= either (throwIO :: SomeException -> IO Bool) pure
+  assert "concurrent runGremlinWithEnv worker A succeeded in isolated home" resA
+  assert "concurrent runGremlinWithEnv worker B succeeded in isolated home" resB
 
   -- 2. Watch.hs fallback inventory TTL when native watch is inactive vs active
   let watchRoot = directory </> "watch-fallback"

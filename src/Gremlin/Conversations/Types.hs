@@ -23,11 +23,17 @@ module Gremlin.Conversations.Types
   , TurnBuilder (..)
   , emptyTurnBuilder
   , conversationConfigPath
+  , conversationConfigPathWithEnv
   , conversationsIndexPath
+  , conversationsIndexPathWithEnv
   , defaultConversationSourcePaths
+  , defaultConversationSourcePathsWithEnv
   , tryLoadConversationConfig
+  , tryLoadConversationConfigWithEnv
   , loadConversationConfig
+  , loadConversationConfigWithEnv
   , saveConversationConfig
+  , saveConversationConfigWithEnv
   , isRepoConversationsEnabled
   , enabledConversationSources
   , isSafeSingleSegment
@@ -69,7 +75,7 @@ import Data.Time (UTCTime, defaultTimeLocale, formatTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified Data.Vector as Vector
 import Gremlin.Database (SqlValue (..))
-import Gremlin.Identity (gremlinHomeDirectory)
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import System.Directory
   ( canonicalizePath
   , createDirectoryIfMissing
@@ -328,15 +334,26 @@ emptyTurnBuilder :: TurnBuilder
 emptyTurnBuilder = TurnBuilder "user" Nothing Nothing Nothing [] [] [] Nothing False []
 
 conversationConfigPath :: IO FilePath
-conversationConfigPath = (\h -> h </> ".gremlin" </> "serve.json") <$> gremlinHomeDirectory
+conversationConfigPath = conversationConfigPathWithEnv defaultHostEnv
+
+conversationConfigPathWithEnv :: HostEnv -> IO FilePath
+conversationConfigPathWithEnv hostEnv =
+  (\h -> h </> ".gremlin" </> "serve.json") <$> hostHomeDir hostEnv
 
 conversationsIndexPath :: IO FilePath
-conversationsIndexPath = (\h -> h </> ".gremlin" </> "conversations-index.sqlite3") <$> gremlinHomeDirectory
+conversationsIndexPath = conversationsIndexPathWithEnv defaultHostEnv
+
+conversationsIndexPathWithEnv :: HostEnv -> IO FilePath
+conversationsIndexPathWithEnv hostEnv =
+  (\h -> h </> ".gremlin" </> "conversations-index.sqlite3") <$> hostHomeDir hostEnv
 
 defaultConversationSourcePaths :: IO ConversationSourcePaths
-defaultConversationSourcePaths = do
-  home <- gremlinHomeDirectory
-  idxPath <- conversationsIndexPath
+defaultConversationSourcePaths = defaultConversationSourcePathsWithEnv defaultHostEnv
+
+defaultConversationSourcePathsWithEnv :: HostEnv -> IO ConversationSourcePaths
+defaultConversationSourcePathsWithEnv hostEnv = do
+  home <- hostHomeDir hostEnv
+  idxPath <- conversationsIndexPathWithEnv hostEnv
   pure ConversationSourcePaths
     { pathsIndexDb = idxPath
     , pathsCodexDir = home </> ".codex"
@@ -349,8 +366,11 @@ defaultConversationSourcePaths = do
 -- | Honest config loader that distinguishes missing config (defaults) from
 -- unreadable or malformed @serve.json@ files.
 tryLoadConversationConfig :: IO (Either Text ConversationConfig)
-tryLoadConversationConfig = do
-  path <- conversationConfigPath
+tryLoadConversationConfig = tryLoadConversationConfigWithEnv defaultHostEnv
+
+tryLoadConversationConfigWithEnv :: HostEnv -> IO (Either Text ConversationConfig)
+tryLoadConversationConfigWithEnv hostEnv = do
+  path <- conversationConfigPathWithEnv hostEnv
   res <- tryIOError (BS.readFile path)
   pure $ case res of
     Right bytes -> case eitherDecodeStrict' bytes of
@@ -360,8 +380,11 @@ tryLoadConversationConfig = do
     Left err -> Left ("Unable to read " <> Text.pack path <> ": " <> Text.pack (show err))
 
 loadConversationConfig :: IO ConversationConfig
-loadConversationConfig = do
-  res <- tryLoadConversationConfig
+loadConversationConfig = loadConversationConfigWithEnv defaultHostEnv
+
+loadConversationConfigWithEnv :: HostEnv -> IO ConversationConfig
+loadConversationConfigWithEnv hostEnv = do
+  res <- tryLoadConversationConfigWithEnv hostEnv
   case res of
     Right cfg -> pure cfg
     Left err -> do
@@ -369,8 +392,11 @@ loadConversationConfig = do
       pure defaultConversationConfig {convEnabled = False}
 
 saveConversationConfig :: ConversationConfig -> IO ()
-saveConversationConfig cfg = do
-  path <- conversationConfigPath
+saveConversationConfig = saveConversationConfigWithEnv defaultHostEnv
+
+saveConversationConfigWithEnv :: HostEnv -> ConversationConfig -> IO ()
+saveConversationConfigWithEnv hostEnv cfg = do
+  path <- conversationConfigPathWithEnv hostEnv
   createDirectoryIfMissing True (takeDirectory path)
   bracket (openBinaryTempFile (takeDirectory path) "serve.json.tmp") cleanup $ \(temporary, handle) -> do
     LBS.hPut handle (encode cfg <> "\n")

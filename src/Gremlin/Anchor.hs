@@ -15,23 +15,35 @@ module Gremlin.Anchor
   , rebuildCacheAtomically
   , removeProjection
   , anchorPath
+  , anchorPathWithEnv
   , readAnchor
+  , readAnchorWithEnv
   , readAnchorAt
   , validateAnchor
+  , validateAnchorWithEnv
   , rollbackAnchorRevision
+  , rollbackAnchorRevisionWithEnv
   , writeAnchor
+  , writeAnchorWithEnv
   , writeAnchorWithReason
+  , writeAnchorWithReasonWithEnv
   , replaceAnchor
+  , replaceAnchorWithEnv
   , repairRollbackAnchor
+  , repairRollbackAnchorWithEnv
   , governanceHeadPath
+  , governanceHeadPathWithEnv
   , governancePendingPath
   , writeGovernancePendingAt
   , ensureNoGovernancePending
   , validateGovernanceHead
   , validateGovernanceForWrite
+  , validateGovernanceForWriteWithEnv
   , writeGovernanceHeadAt
   , advanceGovernanceHead
+  , advanceGovernanceHeadWithEnv
   , repairGovernanceCheckpoint
+  , repairGovernanceCheckpointWithEnv
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -56,7 +68,8 @@ import Gremlin.Event
   , rejectUnknownFields
   , signedDocumentId
   )
-import Gremlin.Identity (encodeBase64Url, gremlinHomeDirectory)
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
+import Gremlin.Identity (encodeBase64Url)
 import Gremlin.Projection (ensureProjection, newEntityId, rebuildProjection)
 import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
@@ -248,8 +261,11 @@ removeProjection repo = forM_ [databasePath repo, databasePath repo <> "-wal", d
 -- ---------------------------------------------------------------------------
 
 governanceHeadPath :: TrustContext -> IO FilePath
-governanceHeadPath context = do
-  home <- gremlinHomeDirectory
+governanceHeadPath = governanceHeadPathWithEnv defaultHostEnv
+
+governanceHeadPathWithEnv :: HostEnv -> TrustContext -> IO FilePath
+governanceHeadPathWithEnv hostEnv context = do
+  home <- hostHomeDir hostEnv
   pure (home </> ".gremlin" </> "repos" </>
     Text.unpack (trustStateRepository (trustContextState context)) </> "governance-head")
 
@@ -314,8 +330,11 @@ validateGovernanceHead path context = readGovernanceHeadAt path >>= \case
       "this clone is behind the local governance checkpoint; synchronize it before writing"
 
 validateGovernanceForWrite :: TrustContext -> IO ()
-validateGovernanceForWrite context = do
-  path <- governanceHeadPath context
+validateGovernanceForWrite = validateGovernanceForWriteWithEnv defaultHostEnv
+
+validateGovernanceForWriteWithEnv :: HostEnv -> TrustContext -> IO ()
+validateGovernanceForWriteWithEnv hostEnv context = do
+  path <- governanceHeadPathWithEnv hostEnv context
   createDirectoryIfMissing True (takeDirectory path)
   withFileLock (path <> ".lock") Shared $ \_ -> do
     ensureNoGovernancePending path
@@ -329,8 +348,11 @@ writeGovernanceHeadAt path context = do
   renameFile temporary path `finally` removeIfPresent temporary
 
 advanceGovernanceHead :: Repository -> TrustContext -> IO ()
-advanceGovernanceHead _repo context = do
-  path <- governanceHeadPath context
+advanceGovernanceHead = advanceGovernanceHeadWithEnv defaultHostEnv
+
+advanceGovernanceHeadWithEnv :: HostEnv -> Repository -> TrustContext -> IO ()
+advanceGovernanceHeadWithEnv hostEnv _repo context = do
+  path <- governanceHeadPathWithEnv hostEnv context
   createDirectoryIfMissing True (takeDirectory path)
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     ensureNoGovernancePending path
@@ -338,8 +360,11 @@ advanceGovernanceHead _repo context = do
     writeGovernanceHeadAt path context
 
 repairGovernanceCheckpoint :: Repository -> TrustContext -> IO [Text]
-repairGovernanceCheckpoint repo context = do
-  path <- governanceHeadPath context
+repairGovernanceCheckpoint = repairGovernanceCheckpointWithEnv defaultHostEnv
+
+repairGovernanceCheckpointWithEnv :: HostEnv -> Repository -> TrustContext -> IO [Text]
+repairGovernanceCheckpointWithEnv hostEnv repo context = do
+  path <- governanceHeadPathWithEnv hostEnv context
   createDirectoryIfMissing True (takeDirectory path)
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     pendingResult <- tryGremlinOrIO (readGovernancePendingAt path)
@@ -377,16 +402,22 @@ repairGovernanceCheckpoint repo context = do
 -- ---------------------------------------------------------------------------
 
 anchorPath :: Repository -> TrustContext -> IO FilePath
-anchorPath repo context = do
-  home <- gremlinHomeDirectory
+anchorPath = anchorPathWithEnv defaultHostEnv
+
+anchorPathWithEnv :: HostEnv -> Repository -> TrustContext -> IO FilePath
+anchorPathWithEnv hostEnv repo context = do
+  home <- hostHomeDir hostEnv
   cloneId <- encodeBase64Url <$> sha256 (Text.encodeUtf8 (Text.pack (repositoryCommonGitDir repo)))
   pure (home </> ".gremlin" </> "repos" </>
     Text.unpack (trustStateRepository (trustContextState context)) </> "clones" </>
     Text.unpack cloneId </> "anchor.json")
 
 readAnchor :: Repository -> TrustContext -> IO (Maybe RollbackAnchor)
-readAnchor repo context = do
-  path <- anchorPath repo context
+readAnchor = readAnchorWithEnv defaultHostEnv
+
+readAnchorWithEnv :: HostEnv -> Repository -> TrustContext -> IO (Maybe RollbackAnchor)
+readAnchorWithEnv hostEnv repo context = do
+  path <- anchorPathWithEnv hostEnv repo context
   readAnchorAt context path
 
 readAnchorAt :: TrustContext -> FilePath -> IO (Maybe RollbackAnchor)
@@ -406,12 +437,18 @@ readAnchorAt context path = do
         Just <$> (RollbackAnchor <$> fields .: "trust" <*> fields .: "data_frontier" <*> fields .:? "reason")) value)
 
 validateAnchor :: Repository -> TrustContext -> IO ()
-validateAnchor repo context = readAnchor repo context >>= \case
+validateAnchor = validateAnchorWithEnv defaultHostEnv
+
+validateAnchorWithEnv :: HostEnv -> Repository -> TrustContext -> IO ()
+validateAnchorWithEnv hostEnv repo context = readAnchorWithEnv hostEnv repo context >>= \case
   Nothing -> pure ()
-  Just anchored -> validateAnchorValue repo context anchored
+  Just anchored -> validateAnchorValue hostEnv repo context anchored
 
 rollbackAnchorRevision :: Repository -> TrustContext -> IO Text
-rollbackAnchorRevision repo context = readAnchor repo context >>= \case
+rollbackAnchorRevision = rollbackAnchorRevisionWithEnv defaultHostEnv
+
+rollbackAnchorRevisionWithEnv :: HostEnv -> Repository -> TrustContext -> IO Text
+rollbackAnchorRevisionWithEnv hostEnv repo context = readAnchorWithEnv hostEnv repo context >>= \case
   Nothing -> pure "missing"
   Just anchored -> rollbackAnchorDigest context anchored
 
@@ -423,29 +460,38 @@ rollbackAnchorDigest context anchored = encodeBase64Url <$> sha256 (canonicalJso
     , "reason" .= rollbackAnchorReason anchored
     ]))
 
-validateAnchorValue :: Repository -> TrustContext -> RollbackAnchor -> IO ()
-validateAnchorValue repo context anchored = do
+validateAnchorValue :: HostEnv -> Repository -> TrustContext -> RollbackAnchor -> IO ()
+validateAnchorValue hostEnv repo context anchored = do
   unless (Map.member (rollbackAnchorTrust anchored) (trustContextStates context)) $
     throwGremlinError ErrTrust
       "trust history is older than the local rollback anchor; inspect with `gremlin admin anchor show` and explicitly accept only if expected"
-  cached <- validateReachabilityCache repo context anchored
-  unless cached (validateAnchorByHistory repo context anchored)
+  cached <- validateReachabilityCache hostEnv repo context anchored
+  unless cached (validateAnchorByHistory hostEnv repo context anchored)
 
 writeAnchor :: Repository -> TrustContext -> IO ()
-writeAnchor repo context = writeAnchorWithReason repo context Nothing
+writeAnchor = writeAnchorWithEnv defaultHostEnv
+
+writeAnchorWithEnv :: HostEnv -> Repository -> TrustContext -> IO ()
+writeAnchorWithEnv hostEnv repo context = writeAnchorWithReasonWithEnv hostEnv repo context Nothing
 
 writeAnchorWithReason :: Repository -> TrustContext -> Maybe Text -> IO ()
-writeAnchorWithReason repo context reason = do
-  path <- anchorPath repo context
+writeAnchorWithReason = writeAnchorWithReasonWithEnv defaultHostEnv
+
+writeAnchorWithReasonWithEnv :: HostEnv -> Repository -> TrustContext -> Maybe Text -> IO ()
+writeAnchorWithReasonWithEnv hostEnv repo context reason = do
+  path <- anchorPathWithEnv hostEnv repo context
   createDirectoryIfMissing True (takeDirectory path)
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     current <- readAnchorAt context path
-    forM_ current (validateAnchorValue repo context)
+    forM_ current (validateAnchorValue hostEnv repo context)
     writeAnchorAt repo context path reason
 
 replaceAnchor :: Repository -> TrustContext -> Maybe RollbackAnchor -> Maybe Text -> IO ()
-replaceAnchor repo context expected reason = do
-  path <- anchorPath repo context
+replaceAnchor = replaceAnchorWithEnv defaultHostEnv
+
+replaceAnchorWithEnv :: HostEnv -> Repository -> TrustContext -> Maybe RollbackAnchor -> Maybe Text -> IO ()
+replaceAnchorWithEnv hostEnv repo context expected reason = do
+  path <- anchorPathWithEnv hostEnv repo context
   createDirectoryIfMissing True (takeDirectory path)
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     current <- readAnchorAt context path
@@ -454,15 +500,18 @@ replaceAnchor repo context expected reason = do
     writeAnchorAt repo context path reason
 
 repairRollbackAnchor :: Repository -> TrustContext -> IO [Text]
-repairRollbackAnchor repo context = do
-  path <- anchorPath repo context
+repairRollbackAnchor = repairRollbackAnchorWithEnv defaultHostEnv
+
+repairRollbackAnchorWithEnv :: HostEnv -> Repository -> TrustContext -> IO [Text]
+repairRollbackAnchorWithEnv hostEnv repo context = do
+  path <- anchorPathWithEnv hostEnv repo context
   createDirectoryIfMissing True (takeDirectory path)
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     result <- tryGremlinOrIO (readAnchorAt context path)
     case result of
       Right Nothing -> writeAnchorAt repo context path (Just "recovered missing local checkpoint") >>
         pure ["rollback-anchor-created"]
-      Right (Just anchor) -> validateAnchorValue repo context anchor >> pure []
+      Right (Just anchor) -> validateAnchorValue hostEnv repo context anchor >> pure []
       Left _ -> do
         quarantineLocalFile path
         writeAnchorAt repo context path (Just "explicitly recovered corrupt local checkpoint")
@@ -497,9 +546,9 @@ currentDataEvents repo = readEvents repo DataEvents >>= traverse location
   location (objectId, bytes) = (, objectId) <$> documentId bytes
   documentId bytes = either (throwGremlinError ErrTrust . Text.pack) signedDocumentId (decodeSignedDocument bytes)
 
-validateReachabilityCache :: Repository -> TrustContext -> RollbackAnchor -> IO Bool
-validateReachabilityCache repo context anchored = do
-  path <- anchorPath repo context
+validateReachabilityCache :: HostEnv -> Repository -> TrustContext -> RollbackAnchor -> IO Bool
+validateReachabilityCache hostEnv repo context anchored = do
+  path <- anchorPathWithEnv hostEnv repo context
   expected <- rollbackAnchorDigest context anchored
   readReachabilityCache path >>= \case
     Just cache
@@ -522,8 +571,8 @@ verifyReachabilityCache repo cache = do
     and <$> traverse (\(_eventId, anchoredObject) ->
       anyMIO (commitDescendsFrom repo anchoredObject) currentTips) locations
 
-validateAnchorByHistory :: Repository -> TrustContext -> RollbackAnchor -> IO ()
-validateAnchorByHistory repo context anchored = do
+validateAnchorByHistory :: HostEnv -> Repository -> TrustContext -> RollbackAnchor -> IO ()
+validateAnchorByHistory hostEnv repo context anchored = do
   reachable <- currentDataEvents repo
   let byIdentifier = Map.fromList reachable
       locations = traverse (\eventId -> (eventId,) <$> Map.lookup eventId byIdentifier)
@@ -531,7 +580,7 @@ validateAnchorByHistory repo context anchored = do
   case locations of
     Nothing -> rollbackFailure
     Just found -> do
-      path <- anchorPath repo context
+      path <- anchorPathWithEnv hostEnv repo context
       digest <- rollbackAnchorDigest context anchored
       writeReachabilityCache path (RollbackReachability digest found)
 
