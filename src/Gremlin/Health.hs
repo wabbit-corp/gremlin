@@ -1,11 +1,16 @@
 module Gremlin.Health
   ( HealthIssue (..)
   , HealthGraph (..)
+  , FindingKind (..)
+  , findingKindCode
   , HealthFinding (..)
+  , findingCode
   , WaitingOnUser (..)
   , HealthSummary (..)
   , HealthReport (..)
   , WhyDependency (..)
+  , WhyReason (..)
+  , renderWhyReasonText
   , WhyReport (..)
   , loadHealthGraph
   , loadHealthGraphWithLeases
@@ -101,8 +106,34 @@ data HealthGraph = HealthGraph
   }
   deriving stock (Eq, Show)
 
+data FindingKind
+  = FindingDeadEndMissing
+  | FindingDeadEndCancelled
+  | FindingDeadEndMisfiledQuestion
+  | FindingDeadEndParked
+  | FindingCycle
+  | FindingBlockedSatisfied
+  | FindingDoneWithOpenPrereq
+  | FindingInProgressUnclaimed
+  | FindingDecisionOutsideInbox
+  | FindingLeaseRefBloat
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+findingKindCode :: FindingKind -> Text
+findingKindCode = \case
+  FindingDeadEndMissing -> "dead-end.missing"
+  FindingDeadEndCancelled -> "dead-end.cancelled"
+  FindingDeadEndMisfiledQuestion -> "dead-end.misfiled-question"
+  FindingDeadEndParked -> "dead-end.parked"
+  FindingCycle -> "cycle"
+  FindingBlockedSatisfied -> "status.blocked-satisfied"
+  FindingDoneWithOpenPrereq -> "status.done-with-open-prerequisite"
+  FindingInProgressUnclaimed -> "status.in-progress-unclaimed"
+  FindingDecisionOutsideInbox -> "decision.outside-inbox"
+  FindingLeaseRefBloat -> "leases.ref-bloat"
+
 data HealthFinding = HealthFinding
-  { findingCode :: !Text
+  { findingKind :: !FindingKind
   , findingSeverity :: !HealthSeverity
   , findingRoot :: !Text
   , findingRootTitle :: !(Maybe Text)
@@ -112,6 +143,9 @@ data HealthFinding = HealthFinding
   , findingHint :: !(Maybe Text)
   }
   deriving stock (Eq, Show)
+
+findingCode :: HealthFinding -> Text
+findingCode = findingKindCode . findingKind
 
 data WaitingOnUser = WaitingOnUser
   { waitingDecisionId :: !Text
@@ -146,6 +180,24 @@ data WhyDependency = WhyDependency
   }
   deriving stock (Eq, Show)
 
+data WhyReason
+  = WhyRemoved
+  | WhyArchived !Text
+  | WhyWaitingOnUser !Text !Text
+  | WhyStatusNotReady !Text
+  | WhyClaimed !Text !UTCTime
+  | WhyUnsatisfiedDep !WhyDependency
+  deriving stock (Eq, Show)
+
+renderWhyReasonText :: WhyReason -> Text
+renderWhyReasonText = \case
+  WhyRemoved -> "issue has been removed"
+  WhyArchived st -> "issue is archived (status: " <> st <> ")"
+  WhyWaitingOnUser st tag -> "status is `" <> st <> "` (waiting on user via `" <> tag <> "` tag)"
+  WhyStatusNotReady st -> "status is `" <> st <> "` (must be `ready`)"
+  WhyClaimed agent expiresAt -> "claimed by " <> agent <> " until " <> renderUtc expiresAt
+  WhyUnsatisfiedDep dep -> summarizeDepReason dep
+
 data WhyReport = WhyReport
   { whyIssueId :: !Text
   , whyIssueTitle :: !Text
@@ -153,7 +205,7 @@ data WhyReport = WhyReport
   , whyIssueArchived :: !Bool
   , whyIssueRemoved :: !Bool
   , whyReady :: !Bool
-  , whyReasons :: ![Text]
+  , whyReasons :: ![WhyReason]
   , whyClaims :: ![Lease]
   , whyUnsatisfiedDeps :: ![WhyDependency]
   , whySelfFindings :: ![HealthFinding]
@@ -344,23 +396,23 @@ isPassThrough cfg graph issue =
     && not (isWaitingOnUser cfg issue)
     && isNothing (classifyDeadEnd cfg graph (healthIssueId issue))
 
-classifyDeadEnd :: RepoConfig -> HealthGraph -> Text -> Maybe (Text, Text)
+classifyDeadEnd :: RepoConfig -> HealthGraph -> Text -> Maybe (FindingKind, Text)
 classifyDeadEnd cfg graph targetId = case Map.lookup targetId (healthGraphIssues graph) of
-  Nothing -> Just ("dead-end.missing", "does not exist")
+  Nothing -> Just (FindingDeadEndMissing, "does not exist")
   Just issue
     | healthIssueRemoved issue ->
-        Just ("dead-end.missing", "has been removed")
+        Just (FindingDeadEndMissing, "has been removed")
     | healthIssueStatus issue == "cancelled" ->
-        Just ("dead-end.cancelled", "is cancelled")
+        Just (FindingDeadEndCancelled, "is cancelled")
     | Just decTag <- configDecisionTag cfg
     , decTag `Set.member` healthIssueTags issue
     , healthIssueStatus issue /= issueStatusText (configUserWaitStatus cfg)
     , healthIssueStatus issue /= "done" ->
-        Just ("dead-end.misfiled-question",
+        Just (FindingDeadEndMisfiledQuestion,
           "is tagged `" <> decTag <> "` in `" <> healthIssueStatus issue <>
           "` (neither in `" <> issueStatusText (configUserWaitStatus cfg) <> "` nor `done`)")
     | healthIssueStatus issue == "backlog" && not (isClaimed issue) ->
-        Just ("dead-end.parked", "is in backlog with no claim")
+        Just (FindingDeadEndParked, "is in backlog with no claim")
     | otherwise -> Nothing
 
 -- Reverse BFS from rootIdx through passThroughSet to find every node in
@@ -421,9 +473,9 @@ buildDeadEndFinding
   -> IntMap.IntMap [Int]
   -> IntSet.IntSet
   -> IntSet.IntSet
-  -> (Int, Text, Text, Text)
+  -> (Int, Text, FindingKind, Text)
   -> Maybe HealthFinding
-buildDeadEndFinding cfg graph idxToId revDeps startingActiveSet passThroughSet (rootIdx, rootId, code, reason) =
+buildDeadEndFinding cfg graph idxToId revDeps startingActiveSet passThroughSet (rootIdx, rootId, kind, reason) =
   case reverseReachActive idxToId revDeps startingActiveSet passThroughSet rootIdx of
     ([], _) -> Nothing
     (waitingIds, path) ->
@@ -432,9 +484,9 @@ buildDeadEndFinding cfg graph idxToId revDeps startingActiveSet passThroughSet (
           n = length waitingIds
           plural = if n == 1 then "active issue waits" else "active issues wait"
           message = shortId rootId <> " " <> reason <> "; " <> Text.pack (show n) <> " " <> plural <> " on it"
-          hint = deadEndHint cfg code rootId
+          hint = deadEndHint cfg kind rootId
       in Just HealthFinding
-          { findingCode = code
+          { findingKind = kind
           , findingSeverity = SeverityError
           , findingRoot = rootId
           , findingRootTitle = title
@@ -444,24 +496,24 @@ buildDeadEndFinding cfg graph idxToId revDeps startingActiveSet passThroughSet (
           , findingHint = hint
           }
 
-deadEndHint :: RepoConfig -> Text -> Text -> Maybe Text
-deadEndHint cfg code rootId =
+deadEndHint :: RepoConfig -> FindingKind -> Text -> Maybe Text
+deadEndHint cfg kind rootId =
   let sid = shortId rootId
       waitStatus = issueStatusText (configUserWaitStatus cfg)
-  in case code of
-      "dead-end.parked" ->
+  in case kind of
+      FindingDeadEndParked ->
         let decPart = case configDecisionTag cfg of
               Just tag -> ", or if it is a question for the user, tag it `" <> tag <>
                 "` and set it `" <> waitStatus <> "`"
               Nothing -> ""
         in Just ("Schedule it (`gremlin issue edit " <> sid <> " --status ready`), claim it" <> decPart <> ".")
-      "dead-end.cancelled" ->
+      FindingDeadEndCancelled ->
         Just ("Unlink the cancelled dependency (`gremlin issue unlink <dependent> depends-on " <> sid <> "`) or reopen " <> sid <> ".")
-      "dead-end.misfiled-question" ->
+      FindingDeadEndMisfiledQuestion ->
         Just ("Move it to `" <> waitStatus <> "` (`gremlin issue edit " <> sid <>
           " --status " <> waitStatus <> "`) if waiting on the user, resolve it if answered, or untag `" <>
           fromMaybe "decision" (configDecisionTag cfg) <> "`.")
-      "dead-end.missing" ->
+      FindingDeadEndMissing ->
         Just ("Unlink the missing or removed prerequisite (`gremlin issue unlink <dependent> depends-on " <> sid <> "`).")
       _ -> Nothing
 
@@ -513,7 +565,7 @@ detectCycles graph idToIdx startingActiveSet passThroughSet =
                   n = length activeInGroup
                   plural = if n == 1 then "active issue is" else "active issues are"
               in Just HealthFinding
-                  { findingCode = "cycle"
+                  { findingKind = FindingCycle
                   , findingSeverity = SeverityError
                   , findingRoot = rootId
                   , findingRootTitle = title
@@ -558,7 +610,7 @@ checkPerIssue cfg graph includeArchived issue =
     , not (null deps)
     , all (maybe False isSatisfiedIssue) depIssues =
         [ HealthFinding
-            { findingCode = "status.blocked-satisfied"
+            { findingKind = FindingBlockedSatisfied
             , findingSeverity = SeverityWarning
             , findingRoot = iid
             , findingRootTitle = title
@@ -583,7 +635,7 @@ checkPerIssue cfg graph includeArchived issue =
     , includeArchived || not (healthIssueArchived issue)
     , not (null openOrParkedDeps) =
         [ HealthFinding
-            { findingCode = "status.done-with-open-prerequisite"
+            { findingKind = FindingDoneWithOpenPrereq
             , findingSeverity = SeverityWarning
             , findingRoot = iid
             , findingRootTitle = title
@@ -600,7 +652,7 @@ checkPerIssue cfg graph includeArchived issue =
     | status == "in_progress"
     , not (isClaimed issue) =
         [ HealthFinding
-            { findingCode = "status.in-progress-unclaimed"
+            { findingKind = FindingInProgressUnclaimed
             , findingSeverity = SeverityWarning
             , findingRoot = iid
             , findingRootTitle = title
@@ -618,7 +670,7 @@ checkPerIssue cfg graph includeArchived issue =
       , decTag `Set.member` healthIssueTags issue
       , status `notElem` [waitStatus, "done", "cancelled"] ->
           [ HealthFinding
-              { findingCode = "decision.outside-inbox"
+              { findingKind = FindingDecisionOutsideInbox
               , findingSeverity = SeverityWarning
               , findingRoot = iid
               , findingRootTitle = title
@@ -639,7 +691,7 @@ checkPerIssue cfg graph includeArchived issue =
 leaseBloatFinding :: RepoConfig -> HealthGraph -> Maybe HealthFinding
 leaseBloatFinding cfg graph
   | threshold > 0 && total >= threshold = Just HealthFinding
-      { findingCode = "leases.ref-bloat"
+      { findingKind = FindingLeaseRefBloat
       , findingSeverity = SeverityWarning
       , findingRoot = "refs/gremlin/leases/"
       , findingRootTitle = Nothing
@@ -707,10 +759,10 @@ diffHealthFindings :: HealthReport -> HealthReport -> [HealthFinding]
 diffHealthFindings before after = mapMaybe diffOne (reportFindings after)
  where
   beforeByKey = Map.fromList
-    [((findingCode f, findingRoot f), f) | f <- reportFindings before]
+    [((findingKind f, findingRoot f), f) | f <- reportFindings before]
   diffOne f
-    | findingCode f == "leases.ref-bloat" = Nothing
-    | otherwise = case Map.lookup (findingCode f, findingRoot f) beforeByKey of
+    | findingKind f == FindingLeaseRefBloat = Nothing
+    | otherwise = case Map.lookup (findingKind f, findingRoot f) beforeByKey of
         Nothing -> Just f
         Just prior ->
           let priorWaiting = Set.fromList (findingWaiting prior)
@@ -738,16 +790,15 @@ explainWhy cfg graph issueId = do
       selfFindings = if removed then [] else checkPerIssue cfg graph True issue
       unsatisfiedDeps = if removed then [] else mapMaybe (inspectDirectDep cfg graph issueId) (healthIssueDependsOn issue)
       statusReasons
-        | removed = ["issue has been removed"]
-        | archived = ["issue is archived (status: " <> status <> ")"]
-        | waitingUser = ["status is `" <> status <> "` (waiting on user via `" <>
-            fromMaybe "decision" (configDecisionTag cfg) <> "` tag)"]
-        | status /= "ready" = ["status is `" <> status <> "` (must be `ready`)"]
+        | removed = [WhyRemoved]
+        | archived = [WhyArchived status]
+        | waitingUser = [WhyWaitingOnUser status (fromMaybe "decision" (configDecisionTag cfg))]
+        | status /= "ready" = [WhyStatusNotReady status]
         | otherwise = []
       claimReasons = case activeClaim of
-        Just lease -> ["claimed by " <> leaseAgentId lease <> " until " <> renderUtc (leaseExpiresAt lease)]
+        Just lease -> [WhyClaimed (leaseAgentId lease) (leaseExpiresAt lease)]
         Nothing -> []
-      depReasons = map summarizeDepReason unsatisfiedDeps
+      depReasons = map WhyUnsatisfiedDep unsatisfiedDeps
       reasons = statusReasons <> claimReasons <> depReasons
   pure WhyReport
     { whyIssueId = issueId
@@ -790,17 +841,17 @@ walkBranch cfg graph startId firstDep =
     | otherwise =
         let visited' = Set.insert cur visited
         in case classifyDeadEnd cfg graph cur of
-            Just (code, reason) ->
+            Just (kind, reason) ->
               let mIssue = Map.lookup cur issues
                   f = HealthFinding
-                    { findingCode = code
+                    { findingKind = kind
                     , findingSeverity = SeverityError
                     , findingRoot = cur
                     , findingRootTitle = healthIssueTitle <$> mIssue
                     , findingWaiting = [startId]
                     , findingPath = path
                     , findingMessage = shortId cur <> " " <> reason
-                    , findingHint = deadEndHint cfg code cur
+                    , findingHint = deadEndHint cfg kind cur
                     }
               in go rest visited' (f : foundF) foundD
             Nothing -> case Map.lookup cur issues of
@@ -818,7 +869,7 @@ walkBranch cfg graph startId firstDep =
   stepNext path (cfs, q) nxt
     | nxt `elem` path =
         let f = HealthFinding
-              { findingCode = "cycle"
+              { findingKind = FindingCycle
               , findingSeverity = SeverityError
               , findingRoot = nxt
               , findingRootTitle = healthIssueTitle <$> Map.lookup nxt issues
@@ -852,8 +903,8 @@ severityText SeverityError = "error"
 severityText SeverityWarning = "warning"
 
 findingToJson :: HealthFinding -> Value
-findingToJson HealthFinding {..} = object
-  [ "code" .= findingCode
+findingToJson f@HealthFinding {..} = object
+  [ "code" .= findingCode f
   , "severity" .= severityText findingSeverity
   , "root" .= findingRoot
   , "root_title" .= findingRootTitle
@@ -892,7 +943,7 @@ whyReportToJson allLeases WhyReport {..} = object
   , "archived" .= whyIssueArchived
   , "removed" .= whyIssueRemoved
   , "ready" .= whyReady
-  , "reasons" .= whyReasons
+  , "reasons" .= map renderWhyReasonText whyReasons
   , "claims" .= map (leaseJsonSummary allLeases) whyClaims
   , "unsatisfied_prerequisites" .= map depToJson whyUnsatisfiedDeps
   , "self_findings" .= map findingToJson whySelfFindings
@@ -971,7 +1022,7 @@ renderWhyHuman WhyReport {..} =
       verdict = if whyReady
         then "ready: yes (available in `gremlin issue ready`)"
         else "ready: no"
-      reasonLines = map ("  - " <>) whyReasons
+      reasonLines = map (("  - " <>) . renderWhyReasonText) whyReasons
       selfLines = if null whySelfFindings then [] else
         "notes:" : map (\f -> "  - warning[" <> findingCode f <> "]: " <> findingMessage f) whySelfFindings
   in Text.intercalate "\n" (header : verdict : reasonLines <> selfLines)

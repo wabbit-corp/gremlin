@@ -1,0 +1,954 @@
+module Gremlin.Commands
+  ( HealthRefused (..)
+  , SaveDocOutcome (..)
+  , SaveIssueBodyOutcome (..)
+  , IssueAction (..)
+  , ReviewTargetInput (..)
+  , utcTimestamp
+  , withLockedMutation
+  , appendAndRefresh
+  , appendAndRefreshChecked
+  , evaluatePendingHealth
+  , normalizeIssueBody
+  , normalizeDocPath
+  , normalizeTags
+  , looksCompound
+  , validateEditableStatus
+  , cmdCreateIssue
+  , cmdSaveIssueBody
+  , cmdCreateDoc
+  , cmdSaveDoc
+  , cmdLinkUnlinkedMention
+  , cmdIssueAction
+  , cmdOpenReview
+  , cmdReplyReview
+  , cmdResolveReview
+  , cmdReopenReview
+  ) where
+
+import Control.Exception (Exception, onException, throwIO)
+import Control.Monad (forM_, unless, void, when)
+import Data.Aeson (Value, object, (.=))
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as AesonKeyMap
+import Data.Char (isDigit)
+import Data.Maybe (isJust)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import Data.Time (defaultTimeLocale, formatTime, getCurrentTime)
+import Gremlin.Anchor
+  ( ensureLocalReplica
+  , restoreRefs
+  , tryGremlinOrIO
+  , validateAnchor
+  , validateGovernanceForWrite
+  , withRepositoryLockMode
+  , withUsableCache
+  , writeAnchor
+  )
+import Gremlin.Anchors
+  ( SourceAnchor (..)
+  , extractIssueAnchors
+  , failingAnchorPaths
+  , issueAnchorsJson
+  , validateSourceReference
+  )
+import Gremlin.Config
+  ( RepoConfig
+  , configOnMutation
+  , loadRepoConfig
+  , resolveRelationKind
+  )
+import Gremlin.Database (Database, SqlValue (..), query)
+import Gremlin.Health
+  ( HealthFinding (..)
+  , HealthGraph
+  , analyzeHealthFiltered
+  , diffHealthFindings
+  , loadHealthGraph
+  , virtAddIssue
+  , virtLink
+  , virtSetStatus
+  , virtTag
+  )
+import Gremlin.Identity (Identity)
+import Gremlin.Lease (activeLeases, leaseIssue, releaseIssue)
+import Gremlin.PathSafety (portableAbsolutePath)
+import Gremlin.Projection (appendPayload, ensureProjection, newEntityId)
+import Gremlin.Query
+  ( repositoryGitState
+  , requireReviewsEnabled
+  , resolveIssueRef
+  , resolveReviewRef
+  , resolveReviewTarget
+  , resolveTypedReviewTarget
+  , validateDependencyAddition
+  )
+import Gremlin.Repository (Repository (..), listRefTips)
+import Gremlin.Trust
+  ( TrustContext
+  , ensureWriterCompatible
+  , loadTrust
+  , trustVerificationView
+  )
+import Gremlin.Types
+  ( ErrorCode (..)
+  , HealthOnMutation (..)
+  , HealthSeverity (..)
+  , RelationKind (..)
+  , ReviewTargetKind
+  , isEditableIssueStatus
+  , parseIssueStatus
+  , parseReviewTargetKind
+  , reviewTargetKindText
+  , throwGremlinError
+  )
+import System.FileLock (SharedExclusive (Exclusive))
+import System.FilePath (isAbsolute, makeRelative, normalise)
+
+data HealthRefused = HealthRefused ![HealthFinding]
+  deriving stock (Show)
+
+instance Exception HealthRefused
+
+data SaveDocOutcome
+  = DocSaved !Text !Text
+  | DocSaveConflict !Text !Text !Text
+  deriving stock (Eq, Show)
+
+data SaveIssueBodyOutcome
+  = IssueBodySaved !Text !Text !Text
+  | IssueBodyConflict !Text !Text !Text !Text
+  deriving stock (Eq, Show)
+
+data IssueAction
+  = ActReleaseClaim !Text
+  | ActUnarchive
+  | ActComment !Text !Text
+  | ActReject !Text !Text
+  | ActAnswer !Text !Text
+  | ActSetStatus !Text
+  | ActEdit !Text !Text
+  | ActResolve !Bool !(Maybe Text)
+  | ActReopen
+  | ActArchive
+  | ActTagAdd ![Text]
+  | ActTagRemove ![Text]
+  | ActLinkAdd !Text !Text
+  | ActLinkRemove !Text !Text !Text
+  deriving stock (Eq, Show)
+
+utcTimestamp :: IO Text
+utcTimestamp = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
+
+-- | Execute a canonical mutation under Exclusive @writer.lock@ with full
+-- trust, writer-compatibility, rollback-anchor, governance-checkpoint, and
+-- disposable-cache validation.
+withLockedMutation
+  :: Int
+  -> Repository
+  -> Identity
+  -> (Repository -> Identity -> TrustContext -> Database -> IO a)
+  -> IO a
+withLockedMutation timeoutSeconds repo identity action =
+  withRepositoryLockMode timeoutSeconds Exclusive repo $ \lockedRepo -> do
+    repoWithReplica <- ensureLocalReplica lockedRepo
+    context <- loadTrust repoWithReplica identity
+    ensureWriterCompatible context
+    validateAnchor repoWithReplica context
+    validateGovernanceForWrite context
+    withUsableCache repoWithReplica context $ \database ->
+      action repoWithReplica identity context database
+
+appendAndRefresh
+  :: Maybe Text
+  -> Repository
+  -> Identity
+  -> TrustContext
+  -> Database
+  -> Value
+  -> IO Text
+appendAndRefresh agentId repo identity context database payload =
+  appendAndRefreshChecked repo identity context database (attachAgentId agentId payload) (const (pure ()))
+ where
+  attachAgentId Nothing value = value
+  attachAgentId (Just agent) (Aeson.Object fields) =
+    Aeson.Object (AesonKeyMap.insert "agent_id" (Aeson.toJSON agent) fields)
+  attachAgentId _ value = value
+
+appendAndRefreshChecked
+  :: Repository
+  -> Identity
+  -> TrustContext
+  -> Database
+  -> Value
+  -> (Text -> IO ())
+  -> IO Text
+appendAndRefreshChecked repo identity context database payload verify = do
+  originals <- listRefTips repo "refs/gremlin/"
+  let rollback = do
+        restoreRefs repo originals
+        void (tryGremlinOrIO (void (ensureProjection repo context database)))
+  eventId <- (do
+    identifier <- appendPayload repo identity context payload
+    void (ensureProjection repo context database)
+    verify identifier
+    pure identifier) `onException` rollback
+  writeAnchor repo context
+  pure eventId
+
+appendNoConflict
+  :: Maybe Text
+  -> Repository
+  -> Identity
+  -> TrustContext
+  -> Database
+  -> Value
+  -> IO Text
+appendNoConflict agentId repo identity context database payload =
+  appendAndRefreshChecked repo identity context database (attachAgentId agentId payload) $ \eventId -> do
+    conflicts <- query database "SELECT detail FROM conflicts WHERE event_id=?" [SqlText eventId]
+    case conflicts of
+      [] -> pure ()
+      ([SqlText detail] : _) ->
+        throwGremlinError ErrConflict detail
+      _ ->
+        throwGremlinError ErrConflict "entity changed while the action was being submitted; reload and retry"
+ where
+  attachAgentId Nothing value = value
+  attachAgentId (Just agent) (Aeson.Object fields) =
+    Aeson.Object (AesonKeyMap.insert "agent_id" (Aeson.toJSON agent) fields)
+  attachAgentId _ value = value
+
+evaluatePendingHealth
+  :: RepoConfig
+  -> Repository
+  -> TrustContext
+  -> Database
+  -> Bool
+  -> (HealthGraph -> HealthGraph)
+  -> IO [HealthFinding]
+evaluatePendingHealth cfg repo context database force transform = case configOnMutation cfg of
+  HealthOff -> pure []
+  mode -> do
+    graphBefore <- loadHealthGraph repo (trustVerificationView context) database
+    let graphAfter = transform graphBefore
+        beforeRep = analyzeHealthFiltered cfg Nothing False False graphBefore
+        afterRep = analyzeHealthFiltered cfg Nothing False False graphAfter
+        newFindings = diffHealthFindings beforeRep afterRep
+        newErrors = filter ((== SeverityError) . findingSeverity) newFindings
+    when (mode == HealthRefuse && not force && not (null newErrors)) $
+      throwIO (HealthRefused newErrors)
+    pure newFindings
+
+-- ---------------------------------------------------------------------------
+-- Normalization & validation helpers (shared by CLI and Web)
+-- ---------------------------------------------------------------------------
+
+normalizeIssueBody :: Repository -> Text -> IO Text
+normalizeIssueBody repo body = do
+  let root = Text.pack (repositoryRoot repo)
+      aliases = if "/private/" `Text.isPrefixOf` root then [root, Text.drop 8 root] else [root]
+      replaceAlias current alias = Text.replace (Text.replace "/" "\\" alias <> "\\") ""
+        (Text.replace (alias <> "/") "" current)
+      normalized = foldl replaceAlias body aliases
+      linkTargets = markdownTargets normalized
+      absolutePaths = filter rawAbsolutePath (candidatePaths normalized) <>
+        filter portableAbsolutePath linkTargets
+      traversingLinks = filter traversesParent linkTargets
+      unsafePaths = unique (absolutePaths <> traversingLinks)
+  unless (null unsafePaths) $ throwGremlinError ErrValidation
+    ("issue contains an absolute or traversing path outside this repository: " <>
+      Text.intercalate ", " unsafePaths <>
+      "; use normalized repository-relative paths, and use non-path identifiers for agents or other logical names")
+  forM_ (extractIssueAnchors normalized) $ \anchor ->
+    validateSourceReference repo (sourceAnchorPath anchor)
+  pure normalized
+ where
+  traversesParent path = ".." `elem` Text.splitOn "/" (Text.replace "\\" "/" path)
+  rawAbsolutePath path =
+    let stripped = Text.strip path
+    in Text.any (`notElem` ("/\\" :: String)) stripped &&
+      not ("\\" `Text.isPrefixOf` stripped) && portableAbsolutePath stripped
+  unique [] = []
+  unique (value : rest) = value : unique (filter (/= value) rest)
+
+normalizeDocPath :: Repository -> FilePath -> IO FilePath
+normalizeDocPath repo path
+  | "gremlin:/" `Text.isPrefixOf` portable = validateRelative (Text.drop 9 portable) >> pure (Text.unpack portable)
+  | portableAbsolutePath portable && not (isAbsolute path) =
+      throwGremlinError ErrValidation "document path uses an absolute path from another platform"
+  | isAbsolute path = do
+      let relative = Text.replace "\\" "/" (Text.pack (normalise (makeRelative (repositoryRoot repo) path)))
+      validateRelative relative
+      pure (Text.unpack relative)
+  | otherwise = validateRelative portable >> pure (Text.unpack portable)
+ where
+  portable = Text.replace "\\" "/" (Text.pack path)
+  validateRelative value = when (any (`elem` ["", ".", ".."]) (Text.splitOn "/" value))
+    (throwGremlinError ErrValidation "document path must be a normalized repository-relative or gremlin:/ path")
+
+looksCompound :: Text -> Bool
+looksCompound body = length issueHeadings > 1 || length issueLines > 1
+ where
+  linesOfBody = Text.lines body
+  issueHeadings = filter isIssueHeading linesOfBody
+  issueLines = filter isIssueLine linesOfBody
+  isIssueHeading line = case Text.stripPrefix "## " line of
+    Nothing -> False
+    Just heading -> any (`Text.isPrefixOf` Text.toCaseFold (Text.stripStart heading))
+      ["issue ", "issue:", "bug ", "bug:", "finding ", "finding:",
+       "problem ", "problem:", "task ", "task:"]
+  isIssueLine line =
+    let stripped = Text.stripStart line
+        listItem = any (`Text.isPrefixOf` stripped) ["- ", "* ", "+ "] ||
+          maybe False (isDigit . fst) (Text.uncons stripped)
+    in stripped == line && not listItem && " — " `Text.isInfixOf` line &&
+      Text.length line < 240
+
+normalizeTags :: [Text] -> [Text]
+normalizeTags = unique . filter (not . Text.null) . map (Text.toLower . Text.strip)
+ where
+  unique [] = []
+  unique (value : rest) = value : unique (filter (/= value) rest)
+
+validateEditableStatus :: Text -> IO ()
+validateEditableStatus status = case parseIssueStatus status of
+  Just parsed | isEditableIssueStatus parsed -> pure ()
+  _ -> throwGremlinError ErrValidation
+    "issue edit status must be backlog, ready, in_progress, blocked, or cancelled; use issue resolve to mark work done"
+
+candidatePaths :: Text -> [Text]
+candidatePaths body =
+  [ path
+  | (path, nearby) <- tokenContexts [] tokens
+  , not (Text.null path)
+  , not (numericSeparator path)
+  , not (logicalPointer nearby path)
+  ]
+ where
+  tokens = map clean (Text.words body)
+  tokenContexts _ [] = []
+  tokenContexts preceding remaining@(path : rest) =
+    (path, Text.toCaseFold (Text.unwords (reverse preceding <> take 7 remaining))) :
+      tokenContexts (take 6 (path : preceding)) rest
+  numericSeparator path = case Text.stripPrefix "/" path of
+    Just value -> Text.any isDigit value && Text.all (\c -> isDigit c || c `elem` (",._%+-" :: String)) value
+    Nothing -> False
+  logicalPointer nearby path = "/" `Text.isPrefixOf` path &&
+    not ("//" `Text.isPrefixOf` path) &&
+    not (Text.any (`elem` ("\\.:" :: String)) path) &&
+    any (`Text.isInfixOf` nearby) ["json pointer", "json-pointer", "coordinate"]
+  clean raw = Text.dropAround (`elem` ("`'\"()[]{}<>,;" :: String)) $
+    case Text.breakOnEnd "](" raw of
+      (prefix, rest) | not (Text.null prefix) && not (Text.null rest) -> rest
+      _ -> raw
+
+markdownTargets :: Text -> [Text]
+markdownTargets = go
+ where
+  go input = case Text.breakOn "](" input of
+    (_, found) | Text.null found -> []
+    (_, found) ->
+      let afterOpen = Text.drop 2 found
+          (rawTarget, closing) = Text.breakOn ")" afterOpen
+          target = cleanTarget rawTarget
+          rest = if Text.null closing then "" else Text.drop 1 closing
+      in if Text.null target then go rest else target : go rest
+  cleanTarget raw =
+    let stripped = Text.strip raw
+    in if "<" `Text.isPrefixOf` stripped
+      then Text.takeWhile (/= '>') (Text.drop 1 stripped)
+      else Text.takeWhile (not . (`elem` [' ', '\t', '\n', '\r'])) stripped
+
+-- ---------------------------------------------------------------------------
+-- Single-authority typed commands (all execute under Exclusive writer.lock)
+-- ---------------------------------------------------------------------------
+
+cmdCreateIssue
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Text
+  -> Text
+  -> [Text]
+  -> Maybe Text
+  -> Bool
+  -> IO (Text, [HealthFinding])
+cmdCreateIssue timeoutSeconds repo identity agentId rawTitle rawBody rawStatus rawTags maybeDepRef force = do
+  let issueTitle = Text.strip rawTitle
+      cleanStatus = Text.strip rawStatus
+      tags = normalizeTags rawTags
+  when (Text.null issueTitle) $
+    throwGremlinError ErrValidation "Enter a title for the issue."
+  when (Text.length issueTitle > 300) $
+    throwGremlinError ErrValidation "Issue titles must be 300 characters or fewer."
+  when (cleanStatus `notElem` ["backlog", "ready", "in_progress", "blocked"]) $
+    throwGremlinError ErrValidation "Status must be backlog, ready, in_progress, or blocked."
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    issueBody <- normalizeIssueBody lockedRepo (Text.strip rawBody)
+    mDepId <- traverse (resolveIssueRef database) (filterNonEmpty maybeDepRef)
+    identifier <- newEntityId
+    cfg <- loadRepoConfig database
+    let virt = maybe id (\depId -> virtLink True identifier depId) mDepId
+             . virtAddIssue identifier issueTitle cleanStatus tags
+    warnings <- evaluatePendingHealth cfg lockedRepo context database force virt
+    now <- utcTimestamp
+    state <- repositoryGitState lockedRepo
+    let payloadFields =
+          [ "operation" .= ("issue.add" :: Text)
+          , "id" .= identifier
+          , "title" .= issueTitle
+          , "body" .= issueBody
+          , "tags" .= tags
+          , "anchors" .= issueAnchorsJson issueBody
+          , "created_at" .= now
+          , "repository_state" .= state
+          ] <> if cleanStatus == "backlog"
+                 then []
+                 else ["schema" .= (2 :: Int), "status" .= cleanStatus]
+    void (appendNoConflict agentId lockedRepo lockedIdentity context database (object payloadFields))
+    forM_ mDepId $ \depId -> do
+      validateDependencyAddition database identifier depId
+      void (appendNoConflict agentId lockedRepo lockedIdentity context database (object
+        [ "operation" .= ("issue.link" :: Text)
+        , "id" .= identifier
+        , "add" .= True
+        , "kind" .= ("depends-on" :: Text)
+        , "target" .= depId
+        , "updated_at" .= now
+        ]))
+    pure (identifier, warnings)
+ where
+  filterNonEmpty (Just t) | not (Text.null (Text.strip t)) = Just (Text.strip t)
+  filterNonEmpty _ = Nothing
+
+-- | Save an issue's body (and optional title) atomically under Exclusive lock.
+-- Intentionally omits @status@ from @issue.edit@ so editing a @done@ issue's
+-- body or title never triggers an invalid-status conflict.
+cmdSaveIssueBody
+  :: Int
+  -> Repository
+  -> Identity
+  -> Text
+  -> Text
+  -> Maybe Text
+  -> Text
+  -> IO SaveIssueBodyOutcome
+cmdSaveIssueBody timeoutSeconds repo identity identifier baseRevision maybeTitle nextBodyRaw =
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    rows <- query database
+      "SELECT title,body,revision,updated_at,archived_at,removed_at FROM issues WHERE id=?"
+      [SqlText identifier]
+    case rows of
+      [[SqlText currentTitle, SqlText currentBody, SqlText currentRev, SqlText currentUpdated, archivedAt, removedAt]]
+        | removedAt /= SqlNull || archivedAt /= SqlNull ->
+            throwGremlinError ErrConflict "Archived or removed issues cannot be edited."
+        | currentRev /= baseRevision ->
+            pure (IssueBodyConflict currentTitle currentBody currentRev currentUpdated)
+        | otherwise -> do
+            let nextTitle = case maybeTitle of
+                  Just t | not (Text.null (Text.strip t)) -> Text.strip t
+                  _ -> currentTitle
+            when (Text.length nextTitle > 300) $
+              throwGremlinError ErrValidation "Issue titles must be 300 characters or fewer."
+            normalizedBody <- normalizeIssueBody lockedRepo nextBodyRaw
+            now <- utcTimestamp
+            let payload = object
+                  [ "operation" .= ("issue.edit" :: Text)
+                  , "id" .= identifier
+                  , "title" .= nextTitle
+                  , "body" .= normalizedBody
+                  , "anchors" .= issueAnchorsJson normalizedBody
+                  , "status" .= (Nothing :: Maybe Text)
+                  , "base_revision" .= baseRevision
+                  , "updated_at" .= now
+                  ]
+            newRev <- appendNoConflict Nothing lockedRepo lockedIdentity context database payload
+            pure (IssueBodySaved nextTitle newRev now)
+      _ -> throwGremlinError ErrNotFound "Issue not found."
+
+cmdCreateDoc
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Maybe Text
+  -> Text
+  -> [Text]
+  -> IO Text
+cmdCreateDoc timeoutSeconds repo identity agentId rawPath rawTitle content rawTags = do
+  let strippedPath = Text.strip rawPath
+      maybeTitle = case fmap Text.strip rawTitle of
+        Just t | not (Text.null t) -> Just t
+        _ -> Nothing
+      tags = normalizeTags rawTags
+  when (Text.null strippedPath) $
+    throwGremlinError ErrValidation "Enter a document path (e.g. gremlin:/notes/plan.md)."
+  when (Text.length strippedPath > 240) $
+    throwGremlinError ErrValidation "Document path is too long."
+  when (maybe False ((> 240) . Text.length) maybeTitle) $
+    throwGremlinError ErrValidation "Document title is too long."
+  let candidatePath = if "gremlin:/" `Text.isPrefixOf` strippedPath
+        then strippedPath
+        else "gremlin:/" <> Text.dropWhile (== '/') strippedPath
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    normalizedPath <- Text.pack <$> normalizeDocPath lockedRepo (Text.unpack candidatePath)
+    existing <- query database "SELECT id FROM documents WHERE path=?" [SqlText normalizedPath]
+    unless (null existing) $
+      throwGremlinError ErrConflict "A tracked document already exists at that path."
+    identifier <- newEntityId
+    now <- utcTimestamp
+    void (appendNoConflict agentId lockedRepo lockedIdentity context database (object
+      [ "operation" .= ("doc.add" :: Text)
+      , "id" .= identifier
+      , "path" .= normalizedPath
+      , "title" .= maybeTitle
+      , "content" .= content
+      , "tags" .= tags
+      , "updated_at" .= now
+      ]))
+    pure identifier
+
+cmdSaveDoc
+  :: Int
+  -> Repository
+  -> Identity
+  -> Text
+  -> Text
+  -> Text
+  -> IO SaveDocOutcome
+cmdSaveDoc timeoutSeconds repo identity identifier baseRevision nextContent =
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    rows <- query database
+      "SELECT content,revision,updated_at FROM documents WHERE id=?"
+      [SqlText identifier]
+    case rows of
+      [[SqlText currentContent, SqlText currentRev, SqlText currentUpdated]]
+        | currentRev /= baseRevision ->
+            pure (DocSaveConflict currentRev currentContent currentUpdated)
+        | otherwise -> do
+            now <- utcTimestamp
+            let payload = object
+                  [ "operation" .= ("doc.edit" :: Text)
+                  , "id" .= identifier
+                  , "content" .= nextContent
+                  , "base_revision" .= baseRevision
+                  , "updated_at" .= now
+                  ]
+            newRev <- appendNoConflict Nothing lockedRepo lockedIdentity context database payload
+            pure (DocSaved newRev now)
+      _ -> throwGremlinError ErrNotFound "Document not found."
+
+cmdLinkUnlinkedMention
+  :: Int
+  -> Repository
+  -> Identity
+  -> Text
+  -> Text
+  -> (Text -> Maybe Text)
+  -> IO ()
+cmdLinkUnlinkedMention timeoutSeconds repo identity sourceKind sourceId replaceFirst =
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database ->
+    case sourceKind of
+      "doc" -> do
+        rows <- query database "SELECT content,revision FROM documents WHERE id=?" [SqlText sourceId]
+        case rows of
+          [[SqlText currentContent, SqlText currentRev]] ->
+            case replaceFirst currentContent of
+              Nothing -> throwGremlinError ErrConflict "No unlinked occurrence remained to link."
+              Just nextContent -> do
+                now <- utcTimestamp
+                void (appendNoConflict Nothing lockedRepo lockedIdentity context database (object
+                  [ "operation" .= ("doc.edit" :: Text)
+                  , "id" .= sourceId
+                  , "content" .= nextContent
+                  , "base_revision" .= currentRev
+                  , "updated_at" .= now
+                  ]))
+          _ -> throwGremlinError ErrNotFound "Source document not found."
+      "issue" -> do
+        rows <- query database
+          "SELECT title,body,revision,archived_at,removed_at FROM issues WHERE id=?"
+          [SqlText sourceId]
+        case rows of
+          [[SqlText currentTitle, SqlText currentBody, SqlText currentRev, archivedAt, removedAt]]
+            | removedAt /= SqlNull || archivedAt /= SqlNull ->
+                throwGremlinError ErrConflict "Archived or removed issues cannot be modified."
+            | otherwise ->
+                case replaceFirst currentBody of
+                  Nothing -> throwGremlinError ErrConflict "No unlinked occurrence remained to link."
+                  Just rawNextBody -> do
+                    nextBody <- normalizeIssueBody lockedRepo rawNextBody
+                    now <- utcTimestamp
+                    void (appendNoConflict Nothing lockedRepo lockedIdentity context database (object
+                      [ "operation" .= ("issue.edit" :: Text)
+                      , "id" .= sourceId
+                      , "title" .= currentTitle
+                      , "body" .= nextBody
+                      , "anchors" .= issueAnchorsJson nextBody
+                      , "status" .= (Nothing :: Maybe Text)
+                      , "base_revision" .= currentRev
+                      , "updated_at" .= now
+                      ]))
+          _ -> throwGremlinError ErrNotFound "Source issue not found."
+      _ -> throwGremlinError ErrValidation "Unsupported source kind."
+
+-- | Execute any Web issue form action atomically under Exclusive @writer.lock@.
+cmdIssueAction
+  :: Int
+  -> Repository
+  -> Identity
+  -> Text
+  -> IssueAction
+  -> IO ()
+cmdIssueAction timeoutSeconds repo identity identifier action =
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    rows <- query database
+      "SELECT revision,status,archived_at,removed_at FROM issues WHERE id=?"
+      [SqlText identifier]
+    (baseRevision, currentStatus, archivedAt, removedAt) <- case rows of
+      [[SqlText rev, SqlText st, arch, remAt]] -> pure (rev, st, arch, remAt)
+      _ -> throwGremlinError ErrNotFound "This issue no longer exists."
+    when (removedAt /= SqlNull) $
+      throwGremlinError ErrConflict "Removed issues cannot be changed in the browser."
+    let isArchived = archivedAt /= SqlNull
+    now <- utcTimestamp
+    let runPayload = void . appendNoConflict Nothing lockedRepo lockedIdentity context database
+    case action of
+      ActReleaseClaim rawAgent -> do
+        let targetAgent = Text.strip rawAgent
+        when (Text.null targetAgent) $
+          throwGremlinError ErrValidation "Missing agent ID for claim release."
+        void (releaseIssue lockedRepo (trustVerificationView context) lockedIdentity targetAgent identifier)
+      ActUnarchive ->
+        when isArchived $ runPayload (object
+          [ "operation" .= ("issue.unarchive" :: Text)
+          , "id" .= identifier
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      _ | isArchived ->
+          throwGremlinError ErrConflict "Archived or removed issues cannot be changed in the browser."
+      ActComment actionId commentBody -> do
+        when (Text.null commentBody) $
+          throwGremlinError ErrValidation "Write a response before submitting."
+        runPayload (object
+          [ "operation" .= ("issue.comment" :: Text)
+          , "id" .= identifier
+          , "comment_id" .= actionId
+          , "body" .= commentBody
+          , "origin" .= ("user" :: Text)
+          , "created_at" .= now
+          ])
+      ActReject actionId commentBody -> do
+        when (Text.null commentBody) $
+          throwGremlinError ErrValidation "Write a response before submitting."
+        runPayload (object
+          [ "operation" .= ("issue.reject" :: Text)
+          , "id" .= identifier
+          , "comment_id" .= actionId
+          , "body" .= commentBody
+          , "origin" .= ("user" :: Text)
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActAnswer actionId commentBody -> do
+        when (Text.null commentBody) $
+          throwGremlinError ErrValidation "Write your answer before marking ready."
+        runPayload (object
+          [ "operation" .= ("issue.comment" :: Text)
+          , "id" .= identifier
+          , "comment_id" .= actionId
+          , "body" .= commentBody
+          , "origin" .= ("user" :: Text)
+          , "created_at" .= now
+          ])
+        runPayload (object
+          [ "operation" .= ("issue.edit" :: Text)
+          , "id" .= identifier
+          , "title" .= (Nothing :: Maybe Text)
+          , "body" .= (Nothing :: Maybe Text)
+          , "anchors" .= (Nothing :: Maybe [Value])
+          , "status" .= ("ready" :: Text)
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActSetStatus nextStatus -> do
+        validateEditableStatus nextStatus
+        when (nextStatus /= currentStatus) $ do
+          cfg <- loadRepoConfig database
+          void (evaluatePendingHealth cfg lockedRepo context database False (virtSetStatus identifier nextStatus False))
+          runPayload (object
+            [ "operation" .= ("issue.edit" :: Text)
+            , "id" .= identifier
+            , "title" .= (Nothing :: Maybe Text)
+            , "body" .= (Nothing :: Maybe Text)
+            , "anchors" .= (Nothing :: Maybe [Value])
+            , "status" .= nextStatus
+            , "base_revision" .= baseRevision
+            , "updated_at" .= now
+            ])
+      ActEdit rawTitle rawBody -> do
+        let nextTitle = Text.strip rawTitle
+        when (Text.null nextTitle) $
+          throwGremlinError ErrValidation "Title cannot be empty."
+        nextBody <- normalizeIssueBody lockedRepo (Text.strip rawBody)
+        runPayload (object
+          [ "operation" .= ("issue.edit" :: Text)
+          , "id" .= identifier
+          , "title" .= nextTitle
+          , "body" .= nextBody
+          , "anchors" .= issueAnchorsJson nextBody
+          , "status" .= (Nothing :: Maybe Text)
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActResolve forceResolve maybeReason -> do
+        anchorRows <- query database
+          "SELECT path,snippet FROM issue_anchors WHERE issue_id=? AND predicate='absent'"
+          [SqlText identifier]
+        let anchorPairs = [(p, s) | [SqlText p, SqlText s] <- anchorRows]
+        failures <- failingAnchorPaths lockedRepo anchorPairs
+        let reason = case fmap Text.strip maybeReason of
+              Just r | not (Text.null r) -> Just r
+              _ -> Nothing
+        when (not (null failures) && not forceResolve) $
+          throwGremlinError ErrConflict
+            ("Source snippets still exist: " <> Text.intercalate ", " failures <>
+              ". Update the source or force resolve with a reason.")
+        when (forceResolve && not (isJust reason)) $
+          throwGremlinError ErrValidation
+            "Provide a reason when force-resolving with failing source anchors."
+        cfg <- loadRepoConfig database
+        void (evaluatePendingHealth cfg lockedRepo context database forceResolve (virtSetStatus identifier "done" False))
+        runPayload (object
+          [ "operation" .= ("issue.resolve" :: Text)
+          , "id" .= identifier
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          , "force" .= forceResolve
+          , "reason" .= reason
+          , "failed_anchors" .= failures
+          ])
+      ActReopen -> do
+        cfg <- loadRepoConfig database
+        void (evaluatePendingHealth cfg lockedRepo context database False (virtSetStatus identifier "ready" True))
+        runPayload (object
+          [ "operation" .= ("issue.reopen" :: Text)
+          , "id" .= identifier
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActArchive -> do
+        when (currentStatus `notElem` ["done", "cancelled"]) $
+          throwGremlinError ErrConflict "Only done or cancelled issues can be archived."
+        leases <- activeLeases lockedRepo (trustVerificationView context)
+        when (any ((== identifier) . leaseIssue) leases) $
+          throwGremlinError ErrConflict "Claimed issues cannot be archived."
+        runPayload (object
+          [ "operation" .= ("issue.archive" :: Text)
+          , "id" .= identifier
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActTagAdd rawTags -> do
+        let tags = normalizeTags rawTags
+        when (null tags) $ throwGremlinError ErrValidation "Enter at least one tag to add."
+        cfg <- loadRepoConfig database
+        void (evaluatePendingHealth cfg lockedRepo context database False (virtTag True identifier tags))
+        runPayload (object
+          [ "operation" .= ("issue.tag" :: Text)
+          , "id" .= identifier
+          , "add" .= True
+          , "tags" .= tags
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActTagRemove rawTags -> do
+        let tags = normalizeTags rawTags
+        when (null tags) $ throwGremlinError ErrValidation "Missing tag name."
+        cfg <- loadRepoConfig database
+        void (evaluatePendingHealth cfg lockedRepo context database False (virtTag False identifier tags))
+        runPayload (object
+          [ "operation" .= ("issue.tag" :: Text)
+          , "id" .= identifier
+          , "add" .= False
+          , "tags" .= tags
+          , "base_revision" .= baseRevision
+          , "updated_at" .= now
+          ])
+      ActLinkAdd rawKind rawTarget -> do
+        let targetRef = Text.strip rawTarget
+        when (Text.null targetRef) $
+          throwGremlinError ErrValidation "Enter an issue ID prefix to link."
+        targetId <- resolveIssueRef database targetRef
+        when (targetId == identifier) $
+          throwGremlinError ErrValidation "An issue cannot link to itself."
+        cfg <- loadRepoConfig database
+        relKind <- either (throwGremlinError ErrValidation) pure (resolveRelationKind cfg rawKind)
+        let (srcId, normKind, dstId) = case relKind of
+              Blocks -> (targetId, "depends-on" :: Text, identifier)
+              other -> (identifier, Text.pack (show other), targetId)
+        when (normKind == "depends-on") $ do
+          validateDependencyAddition database srcId dstId
+          void (evaluatePendingHealth cfg lockedRepo context database False (virtLink True srcId dstId))
+        runPayload (object
+          [ "operation" .= ("issue.link" :: Text)
+          , "id" .= srcId
+          , "add" .= True
+          , "kind" .= normKind
+          , "target" .= dstId
+          , "updated_at" .= now
+          ])
+      ActLinkRemove rawKind targetId direction -> do
+        let cleanKind = Text.strip rawKind
+            cleanTarget = Text.strip targetId
+            (srcId, dstId) = if direction == "in" then (cleanTarget, identifier) else (identifier, cleanTarget)
+        when (Text.null cleanKind || Text.null cleanTarget) $
+          throwGremlinError ErrValidation "Missing relation details."
+        cfg <- loadRepoConfig database
+        relKind <- either (throwGremlinError ErrValidation) pure (resolveRelationKind cfg cleanKind)
+        let normKind = Text.pack (show relKind)
+        when (normKind == "depends-on") $
+          void (evaluatePendingHealth cfg lockedRepo context database False (virtLink False srcId dstId))
+        runPayload (object
+          [ "operation" .= ("issue.link" :: Text)
+          , "id" .= srcId
+          , "add" .= False
+          , "kind" .= normKind
+          , "target" .= dstId
+          , "updated_at" .= now
+          ])
+
+-- ---------------------------------------------------------------------------
+-- Margin review commands (shared by CLI and Web, atomic under writer.lock)
+-- ---------------------------------------------------------------------------
+
+data ReviewTargetInput
+  = ReviewTargetAuto !Text
+  | ReviewTargetExplicit !ReviewTargetKind !Text
+  deriving stock (Eq, Show)
+
+cmdOpenReview
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> ReviewTargetInput
+  -> Text
+  -> Text
+  -> Text
+  -> Text
+  -> IO (Text, ReviewTargetKind, Text)
+cmdOpenReview timeoutSeconds repo identity agentId targetInput quote prefix suffix body = do
+  let cleanQuote = Text.strip quote
+      cleanBody = Text.strip body
+  when (Text.null cleanQuote) $
+    throwGremlinError ErrValidation "Review quote must not be empty."
+  when (Text.null cleanBody) $
+    throwGremlinError ErrValidation "Review comment body must not be empty."
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    requireReviewsEnabled database
+    (tkind, tid) <- case targetInput of
+      ReviewTargetAuto rawTarget -> resolveReviewTarget lockedRepo database rawTarget
+      ReviewTargetExplicit kind targetId -> resolveTypedReviewTarget lockedRepo database kind targetId
+    rid <- newEntityId
+    now <- utcTimestamp
+    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+      [ "operation" .= ("review.open" :: Text)
+      , "id" .= rid
+      , "target_kind" .= reviewTargetKindText tkind
+      , "target_id" .= tid
+      , "quote" .= quote
+      , "prefix" .= prefix
+      , "suffix" .= suffix
+      , "body" .= cleanBody
+      , "created_at" .= now
+      ]))
+    pure (rid, tkind, tid)
+
+lookupReviewTargetKind :: Database -> Text -> IO (ReviewTargetKind, Text)
+lookupReviewTargetKind database rid = do
+  rows <- query database "SELECT target_kind,target_id FROM margin_reviews WHERE id=?" [SqlText rid]
+  case rows of
+    [[SqlText k, SqlText t]] ->
+      maybe (throwGremlinError ErrInternal ("invalid margin review target_kind: " <> k))
+        (\kind -> pure (kind, t))
+        (parseReviewTargetKind k)
+    _ -> throwGremlinError ErrNotFound "Margin review not found."
+
+cmdReplyReview
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Text
+  -> IO (Text, Text, ReviewTargetKind, Text)
+cmdReplyReview timeoutSeconds repo identity agentId reviewRef body = do
+  let cleanBody = Text.strip body
+  when (Text.null cleanBody) $
+    throwGremlinError ErrValidation "Reply body must not be empty."
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    requireReviewsEnabled database
+    rid <- resolveReviewRef database reviewRef
+    (tkind, tid) <- lookupReviewTargetKind database rid
+    replyId <- newEntityId
+    now <- utcTimestamp
+    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+      [ "operation" .= ("review.reply" :: Text)
+      , "id" .= replyId
+      , "review_id" .= rid
+      , "body" .= cleanBody
+      , "created_at" .= now
+      ]))
+    pure (replyId, rid, tkind, tid)
+
+cmdResolveReview
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Maybe Text
+  -> IO (Text, ReviewTargetKind, Text)
+cmdResolveReview timeoutSeconds repo identity agentId reviewRef maybeNote =
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    requireReviewsEnabled database
+    rid <- resolveReviewRef database reviewRef
+    (tkind, tid) <- lookupReviewTargetKind database rid
+    now <- utcTimestamp
+    let cleanNote = case fmap Text.strip maybeNote of
+          Just t | not (Text.null t) -> Just t
+          _ -> Nothing
+    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+      [ "operation" .= ("review.resolve" :: Text)
+      , "id" .= rid
+      , "resolution_note" .= cleanNote
+      , "resolved_at" .= now
+      ]))
+    pure (rid, tkind, tid)
+
+cmdReopenReview
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> IO (Text, ReviewTargetKind, Text)
+cmdReopenReview timeoutSeconds repo identity agentId reviewRef =
+  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+    requireReviewsEnabled database
+    rid <- resolveReviewRef database reviewRef
+    (tkind, tid) <- lookupReviewTargetKind database rid
+    now <- utcTimestamp
+    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+      [ "operation" .= ("review.reopen" :: Text)
+      , "id" .= rid
+      , "reopened_at" .= now
+      ]))
+    pure (rid, tkind, tid)

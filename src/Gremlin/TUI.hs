@@ -1,6 +1,6 @@
 module Gremlin.TUI
   ( TuiQuery (..), TuiIssue (..), TuiResult (..), TuiDetail (..), TuiBackend (..)
-  , runTui, requireTerminal, readTuiIssues, readTuiDetail, initialQuery
+  , runTui, requireTerminal, readTuiIssues, readTuiDetail, initialQuery, setTuiTags
   ) where
 
 import Brick hiding (style)
@@ -16,31 +16,29 @@ import Control.Exception (IOException, bracket, displayException, try)
 import Control.Monad (forever, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (findIndex)
-import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Vector as Vec
 import qualified Graphics.Vty as V
 import qualified Graphics.Vty.CrossPlatform as V
-import Gremlin.Database
-import Gremlin.TagExpression (TagExpression (..), TagFilter, combinedTagExpression, parseTagExpression)
-import Gremlin.TUI.Markdown (Block, Span (..), Style (..), parseMarkdown, safeText, terminalLines)
+import Gremlin.Query
+  ( TuiDetail (..)
+  , TuiIssue (..)
+  , TuiQuery (..)
+  , TuiResult (..)
+  , initialTuiQuery
+  , readTuiDetail
+  , readTuiIssues
+  , setTuiTags
+  )
+import Gremlin.TagExpression (TagFilter)
+import Gremlin.TUI.Markdown (Block, Span (..), Style (..), safeText, terminalLines)
 import Gremlin.Types (ArchiveSelection (..))
 import Lens.Micro (Lens', lens)
 import System.Environment (lookupEnv)
 import System.IO (hIsTerminalDevice, stdin, stdout)
 
-data TuiQuery = TuiQuery
-  { tuiSearch :: !Text, tuiTags :: !Text, tuiStatus :: !(Maybe Text), tuiArchives :: !ArchiveSelection }
-  deriving stock (Eq, Show)
-data TuiIssue = TuiIssue
-  { tuiId :: !Text, tuiTitle :: !Text, tuiIssueStatus :: !Text, tuiUpdated :: !Text, tuiIssueTags :: ![Text] }
-  deriving stock (Eq, Show)
-data TuiResult = TuiResult {tuiIssues :: ![TuiIssue], tuiCount :: !Int}
-  deriving stock (Eq, Show)
-data TuiDetail = TuiDetail {detailIssue :: !TuiIssue, detailBlocks :: ![Block]}
-  deriving stock (Eq, Show)
 data TuiBackend = TuiBackend
   { backendIssues :: TuiQuery -> IO TuiResult
   , backendDetail :: Text -> IO (Maybe TuiDetail)
@@ -48,12 +46,7 @@ data TuiBackend = TuiBackend
   }
 
 initialQuery :: Text -> TagFilter -> Maybe Text -> ArchiveSelection -> TuiQuery
-initialQuery search tags status archives = TuiQuery search (maybe "" expressionText (combinedTagExpression tags))
-  (case (status, archives) of (Nothing, ExcludeArchived) -> Just "open"; _ -> status) archives
- where
-  expressionText (TagName name) = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" name) <> "\""
-  expressionText (TagAnd left right) = "(" <> expressionText left <> " AND " <> expressionText right <> ")"
-  expressionText (TagOr left right) = "(" <> expressionText left <> " OR " <> expressionText right <> ")"
+initialQuery = initialTuiQuery
 
 requireTerminal :: IO ()
 requireTerminal = do
@@ -62,74 +55,6 @@ requireTerminal = do
   terminal <- lookupEnv "TERM"
   unless (input && output && terminal /= Just "dumb") $
     ioError (userError "gremlin tui requires an interactive terminal; use `gremlin issue list` or `gremlin issue grep` in scripts")
-
--- These run only inside the application's ordinary validated context. Never
--- retain a database handle or a shared writer lock while awaiting input.
-readTuiIssues :: Database -> TuiQuery -> IO TuiResult
-readTuiIssues database TuiQuery {..} = do
-  tags <- if T.null (T.strip tuiTags) then pure Nothing else
-    either (ioError . userError . T.unpack) (pure . Just) (parseTagExpression tuiTags)
-  let tagPredicate Nothing = ("1=1", [])
-      tagPredicate (Just expression) = compile expression
-      compile (TagName tag) =
-        ("EXISTS (SELECT 1 FROM issue_tags t WHERE t.issue_id=i.id AND t.tag=?)", [SqlText tag])
-      compile (TagAnd left right) = combine " AND " left right
-      compile (TagOr left right) = combine " OR " left right
-      combine operator left right =
-        let (l, lp) = compile left; (r, rp) = compile right
-        in ("(" <> l <> operator <> r <> ")", lp <> rp)
-      (tagSql, tagParameters) = tagPredicate tags
-      archiveSql = case tuiArchives of
-        ExcludeArchived -> " AND i.archived_at IS NULL"
-        IncludeArchived -> ""
-        OnlyArchived -> " AND i.archived_at IS NOT NULL"
-      (statusSql, statusParameters) = case tuiStatus of
-        Nothing -> ("", [])
-        Just "open" -> (" AND i.status IN ('backlog','ready','in_progress','blocked')", [])
-        Just status -> (" AND i.status=?", [SqlText status])
-      -- Literal substring words: partial titles, IDs, paths and punctuation
-      -- work without requiring users to learn FTS syntax. Bind every operand.
-      terms = T.words (T.toCaseFold (T.strip tuiSearch))
-      searchSql = T.concat (map (const
-        (" AND (instr(lower(i.id || ' ' || i.title || ' ' || i.body),?)>0 OR " <>
-         "EXISTS (SELECT 1 FROM issue_tags s WHERE s.issue_id=i.id AND instr(lower(s.tag),?)>0))")) terms)
-      scope = " FROM issues i WHERE i.removed_at IS NULL AND " <> tagSql <> archiveSql <> statusSql <> searchSql
-      parameters = tagParameters <> statusParameters <> concatMap (\term -> [SqlText term, SqlText term]) terms
-  counts <- query database ("SELECT COUNT(*)" <> scope) parameters
-  rows <- query database
-    ("SELECT i.id,i.title,i.status,i.updated_at" <> scope <>
-     " ORDER BY CASE i.status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'ready' THEN 2 WHEN 'backlog' THEN 3 ELSE 4 END,i.updated_at DESC,i.id LIMIT 500") parameters
-  let ids = [identifier | [SqlText identifier, _, _, _] <- rows]
-  tagRows <- if null ids then pure [] else query database
-    ("SELECT issue_id,tag FROM issue_tags WHERE issue_id IN (" <> T.intercalate "," (map (const "?") ids) <> ") ORDER BY tag") (map SqlText ids)
-  let byIssue = Map.fromListWith (<>) [(identifier, [tag]) | [SqlText identifier, SqlText tag] <- tagRows]
-      issues = [TuiIssue identifier title status updated (Map.findWithDefault [] identifier byIssue)
-               | [SqlText identifier, SqlText title, SqlText status, SqlText updated] <- rows]
-  pure (TuiResult issues (case counts of [[SqlInteger count]] -> fromIntegral count; _ -> 0))
-
-readTuiDetail :: Database -> Text -> IO (Maybe TuiDetail)
-readTuiDetail database identifier = do
-  rows <- query database
-    "SELECT title,body,status,updated_at,creation_branch,creation_commit,creation_dirty FROM issues WHERE id=? AND removed_at IS NULL"
-    [SqlText identifier]
-  tags <- query database "SELECT tag FROM issue_tags WHERE issue_id=? ORDER BY tag" [SqlText identifier]
-  comments <- query database "SELECT body,actor,agent_id,created_at FROM issue_comments WHERE issue_id=? ORDER BY created_at,id" [SqlText identifier]
-  relations <- query database "SELECT kind,target_id FROM issue_relations WHERE source_id=? ORDER BY kind,target_id" [SqlText identifier]
-  pure $ case rows of
-    [[SqlText title, SqlText body, SqlText status, SqlText updated, branch, commit, dirty]] ->
-      let tagNames = [tag | [SqlText tag] <- tags]
-          context = T.intercalate " · " [value | SqlText value <- [branch, commit]] <>
-            (if dirty == SqlInteger 1 then " · work in progress" else "")
-          relationText = ["- " <> kind <> " → " <> target | [SqlText kind, SqlText target] <- relations]
-          commentText [SqlText content, SqlText actor, agent, SqlText created] =
-            ["", "### " <> (case agent of SqlText name -> name; _ -> actor) <> " · " <> created, "", content]
-          commentText _ = []
-          markdown = T.intercalate "\n" $
-            [body] <> (if T.null context then [] else ["", "---", "## Source state", context]) <>
-            (if null relations then [] else ["", "## Relations"] <> relationText) <>
-            (if null comments then [] else ["", "---", "## Comments"] <> concatMap commentText comments)
-      in Just (TuiDetail (TuiIssue identifier title status updated tagNames) (parseMarkdown markdown))
-    _ -> Nothing
 
 data Name = Results | Reader | Search | Tags deriving stock (Eq, Ord, Show)
 data Focus = ListFocus | ReaderFocus | SearchFocus | TagsFocus deriving stock (Eq)
@@ -194,12 +119,12 @@ loadSelection = do
 reload :: EventM Name State ()
 reload = do
   state <- get
-  let queryValue = (filters state) {tuiSearch = T.intercalate " " (E.getEditContents (searchEditor state)),
-                                  tuiTags = T.intercalate " " (E.getEditContents (tagsEditor state))}
+  let searchText = T.intercalate " " (E.getEditContents (searchEditor state))
+      rawTags = T.intercalate " " (E.getEditContents (tagsEditor state))
       serial = generation state + 1
-  case if T.null (T.strip (tuiTags queryValue)) then Right Nothing else Just <$> parseTagExpression (tuiTags queryValue) of
+  case setTuiTags rawTags ((filters state) {tuiSearch = searchText}) of
     Left message -> modify (\s -> s {errorText = Just message, busy = False, generation = serial})
-    Right _ -> do
+    Right queryValue -> do
       put state {filters = queryValue, generation = serial, busy = True, errorText = Nothing}
       enqueue (Find serial queryValue)
 

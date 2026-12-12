@@ -9,6 +9,7 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (digitToInt)
+import Data.Either (isLeft)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -17,6 +18,7 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import Data.Time (diffUTCTime, getCurrentTime)
 import Gremlin.Anchors
+import Gremlin.Commands
 import Gremlin.Config
 import Gremlin.Conversations
 import Gremlin.Crypto
@@ -109,6 +111,7 @@ main = do
     , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
     , ("Layer A2 security invariants and parentless lease sync", testLayerA2SecurityAndStorage)
     , ("Layer B path safety, fail-closed anchors, and projection hardening", testLayerBProjectionAndAnchors)
+    , ("Layer C typed Health, Query, and single-authority Commands", testLayerCCommandsAndHealth)
     ]
   unless (and results) exitFailure
 
@@ -404,7 +407,8 @@ testTui = withScratch "tui" $ \directory -> do
     execute database "INSERT INTO issue_comments(id,issue_id,body,actor,created_at) VALUES('comment','backlog','A user comment','user','2026-01-02')" []
     open <- readTuiIssues database base
     assertEqual "TUI open includes ready and backlog, not closed" (Set.fromList ["ready", "backlog"]) (Set.fromList (map tuiId (tuiIssues open)))
-    filteredResult <- readTuiIssues database base {tuiSearch = "pars src/Main", tuiTags = "bug OR task"}
+    filteredQuery <- either (fail . Text.unpack) pure (setTuiTags "bug OR task" base {tuiSearch = "pars src/Main"})
+    filteredResult <- readTuiIssues database filteredQuery
     assertEqual "TUI matches partial words and Boolean tags" ["backlog"] (map tuiId (tuiIssues filteredResult))
     quoted <- readTuiIssues database base {tuiSearch = "' OR 1=1 --"}
     assertEqual "TUI search operands are bound literals" [] (tuiIssues quoted)
@@ -413,7 +417,7 @@ testTui = withScratch "tui" $ \directory -> do
     details <- readTuiDetail database "backlog"
     assert "TUI reader includes comments" (maybe False (any (== Terminal.Prose "A user comment") . detailBlocks) details)
     assertEqual "TUI reader hides tombstones" Nothing =<< readTuiDetail database "removed"
-    assertThrows "invalid TUI tag expressions are actionable" (readTuiIssues database base {tuiTags = "bug AND"})
+    assert "invalid TUI tag expressions are rejected at boundary" (isLeft (setTuiTags "bug AND" base))
 
 testAead :: IO ()
 testAead = do
@@ -3469,3 +3473,91 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     assert "projectionRevision returns revision" (isJust rev)
     dupRefs <- query database "SELECT value FROM metadata WHERE key='projection_refs'" []
     assertEqual "duplicate projection_refs metadata key removed" [] dupRefs
+
+testLayerCCommandsAndHealth :: IO ()
+testLayerCCommandsAndHealth = withScratch "layer-c" $ \directory -> do
+  withTemporaryHome (directory </> "home") $ do
+    (repo, identity, context) <- initializedRepository directory "c"
+    writeFile (repositoryRoot repo </> "src.txt") "legacy_marker\n"
+
+    -- 1. cmdCreateIssue + ActResolve + cmdSaveIssueBody on a DONE issue must succeed
+    (issueId, _) <- cmdCreateIssue 5 repo identity Nothing "Done issue edit test"
+      "Initial body" "ready" ["core"] Nothing False
+    cmdIssueAction 5 repo identity issueId (ActResolve False Nothing)
+    revDone <- withProjection directory repo context "layer-c-done" $ \database -> do
+      rows <- query database "SELECT revision,status FROM issues WHERE id=?" [SqlText issueId]
+      case rows of
+        [[SqlText r, SqlText st]] -> do
+          assertEqual "issue resolved to done" "done" st
+          pure r
+        other -> fail ("unexpected issue row: " <> show other)
+    saveRes <- cmdSaveIssueBody 5 repo identity issueId revDone (Just "Done issue updated title") "Edited body on done issue"
+    case saveRes of
+      IssueBodySaved newTitle newRev _ -> do
+        assertEqual "done issue title updated" "Done issue updated title" newTitle
+        assert "done issue got new revision" (newRev /= revDone)
+        -- Stale base revision must return IssueBodyConflict
+        staleRes <- cmdSaveIssueBody 5 repo identity issueId revDone Nothing "Stale write"
+        case staleRes of
+          IssueBodyConflict curTitle curBody curRev _ -> do
+            assertEqual "conflict reports current title" "Done issue updated title" curTitle
+            assertEqual "conflict reports current body" "Edited body on done issue" curBody
+            assertEqual "conflict reports current revision" newRev curRev
+          other -> fail ("expected IssueBodyConflict, got " <> show other)
+      other -> fail ("expected IssueBodySaved on done issue, got " <> show other)
+
+    -- 2. cmdCreateDoc + cmdSaveDoc clean save + stale conflict
+    docId <- cmdCreateDoc 5 repo identity Nothing "gremlin:/notes/layer-c.md" (Just "Layer C") "v1" ["design"]
+    docRev1 <- withProjection directory repo context "layer-c-doc" $ \database -> do
+      rows <- query database "SELECT revision FROM documents WHERE id=?" [SqlText docId]
+      case rows of
+        [[SqlText r]] -> pure r
+        other -> fail ("unexpected doc row: " <> show other)
+    docSaved <- cmdSaveDoc 5 repo identity docId docRev1 "v2"
+    case docSaved of
+      DocSaved docRev2 _ -> do
+        docConflict <- cmdSaveDoc 5 repo identity docId docRev1 "v3-stale"
+        case docConflict of
+          DocSaveConflict curRev curContent _ -> do
+            assertEqual "doc conflict returns latest rev" docRev2 curRev
+            assertEqual "doc conflict returns latest content" "v2" curContent
+          other -> fail ("expected DocSaveConflict, got " <> show other)
+      other -> fail ("expected DocSaved, got " <> show other)
+
+    -- 3. cmdIssueAction honors configured relation aliases and fails closed on source anchors
+    (issueA, _) <- cmdCreateIssue 5 repo identity Nothing "Issue A"
+      "See [src.txt](src.txt). Passage: \"legacy_marker\"" "ready" [] Nothing False
+    (issueB, _) <- cmdCreateIssue 5 repo identity Nothing "Issue B" "Dep" "ready" [] Nothing False
+    -- Configure a custom depends-on alias
+    _ <- appendPayload repo identity context (object
+      [ "operation" .= ("config.set" :: Text.Text)
+      , "key" .= ("relations.depends_on_aliases" :: Text.Text)
+      , "key_version" .= (1 :: Int)
+      , "reset" .= False
+      , "value" .= (["needs"] :: [Text.Text])
+      , "updated_at" .= ("2026-01-01T00:00:00Z" :: Text.Text)
+      ])
+    cmdIssueAction 5 repo identity issueA (ActLinkAdd "needs" issueB)
+    withProjection directory repo context "layer-c-alias" $ \database -> do
+      rels <- query database
+        "SELECT source_id,kind,target_id FROM issue_relations WHERE source_id=?" [SqlText issueA]
+      assertEqual "cmdIssueAction resolved configured relation alias"
+        [[SqlText issueA, SqlText "depends-on", SqlText issueB]] rels
+    -- Resolve must fail while snippet still exists in src.txt
+    assertThrows "cmdIssueAction ActResolve fails while anchor snippet exists"
+      (cmdIssueAction 5 repo identity issueA (ActResolve False Nothing))
+
+    -- 4. Typed Health FindingKind + WhyReason (WhyClaimed carries UTCTime)
+    lease <- claimIssue repo (trustVerificationView context) identity "agent-c" issueB 600
+    withProjection directory repo context "layer-c-why" $ \database -> do
+      graph <- loadHealthGraph repo (trustVerificationView context) database
+      cfg <- loadRepoConfig database
+      case explainWhy cfg graph issueB of
+        Nothing -> fail "expected WhyReport for issueB"
+        Just rep -> do
+          assert "claimed issue is not ready" (not (whyReady rep))
+          assert "whyReasons includes typed WhyClaimed with UTCTime"
+            (WhyClaimed "agent-c" (leaseExpiresAt lease) `elem` whyReasons rep)
+      -- Verify FindingKind <-> findingCode alignment
+      assertEqual "FindingCycle code" "cycle" (findingKindCode FindingCycle)
+      assertEqual "FindingLeaseRefBloat code" "leases.ref-bloat" (findingKindCode FindingLeaseRefBloat)

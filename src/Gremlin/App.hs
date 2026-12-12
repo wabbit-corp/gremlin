@@ -2,7 +2,6 @@ module Gremlin.App
   ( runGremlin
   ) where
 
-import Control.Concurrent (threadDelay)
 import Control.Applicative ((<|>))
 import Control.Exception (Exception, Handler (..), IOException, bracket, catch, catches, finally, onException, throwIO, try)
 import Control.Monad (filterM, forM_, unless, void, when)
@@ -14,7 +13,6 @@ import Data.Aeson.Types (Pair)
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isDigit)
 import Data.Graph (SCC (..), stronglyConnComp)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (find, nub, sortOn)
@@ -27,12 +25,54 @@ import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as TextIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime,
   getCurrentTime, parseTimeM)
+import Gremlin.Anchor
+  ( RollbackAnchor (..)
+  , advanceGovernanceHead
+  , cacheLockPath
+  , databasePath
+  , ensureLocalReplica
+  , ensureNoGovernancePending
+  , ensureUsableCache
+  , governanceHeadPath
+  , governancePendingPath
+  , projectionKey
+  , readAnchor
+  , rebuildCacheAtomically
+  , removeIfPresent
+  , removeProjection
+  , repairGovernanceCheckpoint
+  , repairRollbackAnchor
+  , replaceAnchor
+  , restoreRefs
+  , tryGremlinOrIO
+  , validateAnchor
+  , validateGovernanceForWrite
+  , validateGovernanceHead
+  , withRepositoryLockMode
+  , withUsableCache
+  , writeAnchor
+  , writeGovernanceHeadAt
+  , writeGovernancePendingAt
+  )
 import Gremlin.Anchors
-  ( SourceAnchor (..)
-  , extractIssueAnchors
-  , failingAnchorPaths
+  ( failingAnchorPaths
   , issueAnchorsJson
-  , validateSourceReference
+  )
+import Gremlin.Commands
+  ( HealthRefused (..)
+  , ReviewTargetInput (..)
+  , appendAndRefresh
+  , cmdOpenReview
+  , cmdReopenReview
+  , cmdReplyReview
+  , cmdResolveReview
+  , evaluatePendingHealth
+  , looksCompound
+  , normalizeDocPath
+  , normalizeIssueBody
+  , normalizeTags
+  , utcTimestamp
+  , validateEditableStatus
   )
 import Gremlin.Config
 import Gremlin.Crypto
@@ -42,18 +82,30 @@ import Gremlin.Crypto
   , aeadNonceBytes
   , generateAeadNonce
   , mkAeadNonce
-  , sha256
   )
 import Gremlin.CLI (gremlinCommand)
 import Gremlin.CLI.Types
 import Gremlin.Database
-import Gremlin.Event (canonicalJson, decodeJsonStrict, decodeSignedDocument, signedDocumentId)
+import Gremlin.Event (canonicalJson, decodeJsonStrict)
 import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
-import Gremlin.PathSafety (portableAbsolutePath)
 import Gremlin.Projection
 import Gremlin.Projection.Schema (initializeSchema)
+import Gremlin.Query
+  ( entityRevision
+  , loadMarginReviewById
+  , loadMarginReviews
+  , marginReviewToJson
+  , repositoryGitState
+  , requireReviewsEnabled
+  , resolveAnyIssueRef
+  , resolveDocRef
+  , resolveIssueRef
+  , resolveReviewRef
+  , resolveReviewTarget
+  , validateDependencyAddition
+  )
 import Gremlin.Repository
 import Gremlin.TagExpression (combinedTagExpression)
 import Gremlin.Trust
@@ -76,8 +128,8 @@ import System.Directory
   , removeFile
   , renameFile
   )
-import System.FileLock (SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile, withFileLock)
-import System.FilePath ((</>), isAbsolute, makeRelative, normalise, takeDirectory)
+import System.FileLock (SharedExclusive (Exclusive, Shared), withFileLock)
+import System.FilePath ((</>), takeDirectory)
 import System.IO (hIsTerminalDevice, stderr, stdin)
 import System.IO.Error (ioeGetErrorString)
 import System.Process (callProcess)
@@ -101,24 +153,6 @@ data AppEnv = AppEnv
 data BatchSpec = BatchSpec ![BatchIssue] ![BatchRelation]
 data BatchIssue = BatchIssue !Text !Text !Text !(Maybe Text) ![Text]
 data BatchRelation = BatchRelation !Text !Text !Text
-
-data RollbackAnchor = RollbackAnchor
-  { rollbackAnchorTrust :: !Text
-  , rollbackAnchorData :: ![Text]
-  , rollbackAnchorReason :: !(Maybe Text)
-  }
-  deriving stock (Eq, Show)
-
-data RollbackReachability = RollbackReachability
-  { rollbackReachabilityAnchor :: !Text
-  , rollbackReachabilityEvents :: ![(Text, Text)]
-  }
-
-data GovernancePending = GovernancePending
-  { governancePendingBase :: !Text
-  , governancePendingClone :: !FilePath
-  }
-  deriving stock (Eq, Show)
 
 data DeinitMarker = DeinitMarker
   { deinitRepositoryId :: !Text
@@ -145,11 +179,6 @@ data HealthCheckFailure = HealthCheckFailure
   deriving stock (Show)
 
 instance Exception HealthCheckFailure
-
-data HealthRefused = HealthRefused ![HealthFinding]
-  deriving stock (Show)
-
-instance Exception HealthRefused
 
 instance FromJSON BatchSpec where
   parseJSON = withObject "Gremlin issue batch" $ \value -> do
@@ -225,13 +254,6 @@ classifyFailure message = GremlinError code message hint
   hint
     | compoundIssue = Just "Split independent concerns with `gremlin issue batch`, or use --allow-compound --reason TEXT for one intentionally structured issue."
     | otherwise = defaultErrorHint code
-
-tryGremlinOrIO :: IO a -> IO (Either (Either GremlinError IOException) a)
-tryGremlinOrIO action =
-  (Right <$> action) `catches`
-    [ Handler (\(err :: GremlinError) -> pure (Left (Left err)))
-    , Handler (\(err :: IOException) -> pure (Left (Right err)))
-    ]
 
 exitCodeFor :: GremlinError -> Int
 exitCodeFor = errorCodeExitCode . gremlinErrorCode
@@ -320,9 +342,7 @@ dispatchCommand env = \case
     context <- loadTrust repo identity
     unless (globalHistorical (envOptions env)) (validateAnchor repo context)
     ensureUsableCache repo context
-    serveGremlin repo identity (trustStateRepository (trustContextState context))
-      port noOpen validateAnchor rollbackAnchorRevision
-      (webMutation (envOptions env))
+    serveGremlin repo identity (trustStateRepository (trustContextState context)) port noOpen
   Tui searchText tags status archives -> do
     requireTerminal
     repo <- withContext env (\repository _ _ _ -> pure repository)
@@ -525,63 +545,6 @@ cleanupStaleRefLocks repo = do
             else pure []
   exists <- doesDirectoryExist root
   if exists then visit root else pure []
-
-repairRollbackAnchor :: Repository -> TrustContext -> IO [Text]
-repairRollbackAnchor repo context = do
-  path <- anchorPath repo context
-  createDirectoryIfMissing True (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    result <- try (readAnchorAt context path)
-    case result of
-      Right Nothing -> writeAnchorAt repo context path (Just "recovered missing local checkpoint") >>
-        pure ["rollback-anchor-created"]
-      Right (Just anchor) -> validateAnchorValue repo context anchor >> pure []
-      Left (_ :: IOException) -> do
-        quarantineLocalFile path
-        writeAnchorAt repo context path (Just "explicitly recovered corrupt local checkpoint")
-        pure ["rollback-anchor-quarantined"]
-
-repairGovernanceCheckpoint :: Repository -> TrustContext -> IO [Text]
-repairGovernanceCheckpoint repo context = do
-  path <- governanceHeadPath context
-  createDirectoryIfMissing True (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    pendingResult <- try (readGovernancePendingAt path)
-    pendingRepairs <- case pendingResult of
-      Right Nothing -> pure []
-      Right (Just pending) -> do
-        unless (governancePendingClone pending == repositoryCommonGitDir repo) $
-          ioError (userError ("an interrupted governance transition belongs to " <>
-            governancePendingClone pending <> "; run `gremlin doctor --repair` in that clone"))
-        unless (Map.member (governancePendingBase pending) (trustContextStates context)) $
-          ioError (userError "the interrupted governance transition has an unknown base state")
-        removeIfPresent (governancePendingPath path)
-        pure ["governance-transition-recovered"]
-      Left (_ :: IOException) -> do
-        quarantineLocalFile (governancePendingPath path)
-        pure ["governance-transition-quarantined"]
-    result <- try (readGovernanceHeadAt path)
-    checkpointRepairs <- case result of
-      Right Nothing -> writeGovernanceHeadAt path context >> pure ["governance-checkpoint-created"]
-      Right (Just checkpoint) -> do
-        unless (Map.member checkpoint (trustContextStates context)) $
-          ioError (userError
-            "this clone is behind the local governance checkpoint; synchronize before repairing it")
-        if checkpoint == trustStateId (trustContextState context)
-          then pure []
-          else writeGovernanceHeadAt path context >> pure ["governance-checkpoint-advanced"]
-      Left (_ :: IOException) -> do
-        quarantineLocalFile path
-        writeGovernanceHeadAt path context
-        pure ["governance-checkpoint-quarantined"]
-    pure (pendingRepairs <> checkpointRepairs)
-
-quarantineLocalFile :: FilePath -> IO ()
-quarantineLocalFile path = do
-  exists <- doesFileExist path
-  when exists $ do
-    suffix <- Text.unpack <$> newEntityId
-    renameFile path (path <> ".corrupt-" <> suffix)
 
 runConfig :: AppEnv -> ConfigCommand -> IO ()
 runConfig env command = case command of
@@ -1314,175 +1277,56 @@ docSimple env reference operation fields = withMutationIdentity env $ \repo iden
       "updated_at" .= now] <> fields))
   emit env (object ["id" .= identifier, "updated" .= True])
 
-requireReviewsEnabled :: Database -> IO ()
-requireReviewsEnabled database = do
-  cfg <- loadRepoConfig database
-  unless (configReviewsEnabled cfg) $
-    ioError (userError "margin reviews are disabled for this repository; run `gremlin config set reviews.enabled true` to enable them")
-
-resolveReviewTarget :: Repository -> Database -> Text -> IO (Text, Text)
-resolveReviewTarget repo database rawRef = do
-  let ref = Text.strip rawRef
-  docExact <- query database "SELECT id FROM documents WHERE id=? OR path=? OR path=?"
-    [SqlText ref, SqlText ref, SqlText ("gremlin:" <> ref)]
-  case docExact of
-    [[SqlText did]] -> pure ("doc", did)
-    _ -> do
-      docPrefix <- query database "SELECT id FROM documents WHERE id LIKE ?" [SqlText (ref <> "%")]
-      case docPrefix of
-        [[SqlText did]] -> pure ("doc", did)
-        _ -> do
-          issueExact <- query database "SELECT id FROM issues WHERE removed_at IS NULL AND (id=? OR id LIKE ?)"
-            [SqlText ref, SqlText (ref <> "%")]
-          case issueExact of
-            [[SqlText iid]] -> pure ("issue", iid)
-            _ -> do
-              fileExists <- doesFileExist (repositoryRoot repo </> Text.unpack ref)
-              if fileExists && not (".." `Text.isInfixOf` ref) && not ("/" `Text.isPrefixOf` ref)
-                then pure ("file", ref)
-                else ioError (userError ("unknown review target (expected doc ID/path, issue ID, or repository file path): " <> Text.unpack ref))
-
-resolveReviewId :: Database -> Text -> IO Text
-resolveReviewId database ref = do
-  exact <- query database "SELECT id FROM margin_reviews WHERE id=?" [SqlText ref]
-  case exact of
-    [[SqlText rid]] -> pure rid
-    _ -> do
-      rows <- query database "SELECT id FROM margin_reviews WHERE id LIKE ? ORDER BY id" [SqlText (ref <> "%")]
-      case rows of
-        [[SqlText rid]] -> pure rid
-        [] -> ioError (userError ("unknown margin review: " <> Text.unpack ref))
-        _ -> ioError (userError ("ambiguous margin review prefix: " <> Text.unpack ref))
-
-loadReviewJson :: Database -> [SqlValue] -> IO Value
-loadReviewJson database row = case row of
-  [SqlText rid, SqlText tkind, SqlText tid, SqlText quote, SqlText prefix, SqlText suffix,
-   SqlText body, SqlText actor, agentId, SqlText status, resNote, SqlText createdAt,
-   SqlText updatedAt, resolvedAt, resolvedBy] -> do
-    replyRows <- query database
-      "SELECT id,body,actor,agent_id,created_at FROM margin_review_replies WHERE review_id=? ORDER BY created_at,id"
-      [SqlText rid]
-    let replies =
-          [ object
-              [ "id" .= rplId
-              , "body" .= rplBody
-              , "actor" .= rplActor
-              , "agent_id" .= sqlMaybeText rplAgent
-              , "created_at" .= rplCreated
-              ]
-          | [SqlText rplId, SqlText rplBody, SqlText rplActor, rplAgent, SqlText rplCreated] <- replyRows
-          ]
-    pure $ object
-      [ "id" .= rid
-      , "short_id" .= Text.take 8 rid
-      , "target_kind" .= tkind
-      , "target_id" .= tid
-      , "status" .= status
-      , "quote" .= quote
-      , "prefix" .= prefix
-      , "suffix" .= suffix
-      , "body" .= body
-      , "actor" .= actor
-      , "agent_id" .= sqlMaybeText agentId
-      , "resolution_note" .= sqlMaybeText resNote
-      , "created_at" .= createdAt
-      , "updated_at" .= updatedAt
-      , "resolved_at" .= sqlMaybeText resolvedAt
-      , "resolved_by" .= sqlMaybeText resolvedBy
-      , "replies" .= replies
-      ]
-  _ -> ioError (userError "invalid margin_reviews row")
- where
-  sqlMaybeText (SqlText t) = Just t
-  sqlMaybeText _ = Nothing
-
 runReview :: AppEnv -> ReviewCommand -> IO ()
 runReview env command = case command of
   ReviewList maybeTarget maybeStatus includeAll -> withContext env $ \repo _ context database -> do
     refresh repo context database
     requireReviewsEnabled database
-    targetClause <- case maybeTarget of
-      Nothing -> pure ("", [])
-      Just rawTarget -> do
-        (tkind, tid) <- resolveReviewTarget repo database rawTarget
-        pure (" AND target_kind=? AND target_id=?", [SqlText tkind, SqlText tid])
-    let statusClause = case (includeAll, maybeStatus) of
-          (True, _) -> ("", [])
-          (False, Just st) -> (" AND status=?", [SqlText st])
-          (False, Nothing) -> (" AND status='open'", [])
-    rows <- query database
-      ("SELECT id,target_kind,target_id,quote,prefix,suffix,body,actor,agent_id,status,resolution_note,created_at,updated_at,resolved_at,resolved_by " <>
-       "FROM margin_reviews WHERE 1=1" <> fst targetClause <> fst statusClause <> " ORDER BY created_at ASC, id ASC")
-      (snd targetClause <> snd statusClause)
-    items <- mapM (loadReviewJson database) rows
+    resolvedTarget <- traverse (resolveReviewTarget repo database) maybeTarget
+    items <- map marginReviewToJson <$> loadMarginReviews database resolvedTarget maybeStatus includeAll
     emit env (Aeson.toJSON items)
   ReviewShow reference -> withContext env $ \repo _ context database -> do
     refresh repo context database
     requireReviewsEnabled database
-    rid <- resolveReviewId database reference
-    rows <- query database
-      "SELECT id,target_kind,target_id,quote,prefix,suffix,body,actor,agent_id,status,resolution_note,created_at,updated_at,resolved_at,resolved_by FROM margin_reviews WHERE id=?"
-      [SqlText rid]
-    case rows of
-      [row] -> loadReviewJson database row >>= emit env
-      _ -> ioError (userError ("unknown margin review: " <> Text.unpack reference))
-  ReviewOpen rawTarget quote maybePrefix maybeSuffix body -> withMutationIdentity env $ \repo identity context database -> do
+    rid <- resolveReviewRef database reference
+    maybeRecord <- loadMarginReviewById database rid
+    case maybeRecord of
+      Just record -> emit env (marginReviewToJson record)
+      Nothing -> throwGremlinError ErrNotFound ("unknown margin review: " <> reference)
+  ReviewOpen rawTarget quote maybePrefix maybeSuffix body -> do
     let options = envOptions env
-    requireReviewsEnabled database
-    when (Text.null (Text.strip quote)) (ioError (userError "review quote must not be empty"))
-    when (Text.null (Text.strip body)) (ioError (userError "review body must not be empty"))
-    (tkind, tid) <- resolveReviewTarget repo database rawTarget
-    rid <- newEntityId
-    now <- timestamp
-    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
-      [ "operation" .= ("review.open" :: Text)
-      , "id" .= rid
-      , "target_kind" .= tkind
+    repo <- discoverRepository (globalRepo options)
+    identity <- selectedIdentity options
+    (rid, tkind, tid) <- cmdOpenReview (globalLockTimeoutSeconds options) repo identity
+      (globalAgentId options) (ReviewTargetAuto rawTarget)
+      quote (fromMaybe "" maybePrefix) (fromMaybe "" maybeSuffix) body
+    emit env (object
+      [ "id" .= rid
+      , "short_id" .= Text.take 8 rid
+      , "target_kind" .= reviewTargetKindText tkind
       , "target_id" .= tid
-      , "quote" .= quote
-      , "prefix" .= fromMaybe "" maybePrefix
-      , "suffix" .= fromMaybe "" maybeSuffix
-      , "body" .= body
-      , "created_at" .= now
+      , "status" .= ("open" :: Text)
       ])
-    emit env (object ["id" .= rid, "short_id" .= Text.take 8 rid, "target_kind" .= tkind, "target_id" .= tid, "status" .= ("open" :: Text)])
-  ReviewReply reference body -> withMutationIdentity env $ \repo identity context database -> do
+  ReviewReply reference body -> do
     let options = envOptions env
-    requireReviewsEnabled database
-    when (Text.null (Text.strip body)) (ioError (userError "reply body must not be empty"))
-    rid <- resolveReviewId database reference
-    replyId <- newEntityId
-    now <- timestamp
-    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
-      [ "operation" .= ("review.reply" :: Text)
-      , "id" .= replyId
-      , "review_id" .= rid
-      , "body" .= body
-      , "created_at" .= now
-      ])
+    repo <- discoverRepository (globalRepo options)
+    identity <- selectedIdentity options
+    (replyId, rid, _, _) <- cmdReplyReview (globalLockTimeoutSeconds options) repo identity
+      (globalAgentId options) reference body
     emit env (object ["id" .= replyId, "review_id" .= rid, "replied" .= True])
-  ReviewResolve reference note -> withMutationIdentity env $ \repo identity context database -> do
+  ReviewResolve reference note -> do
     let options = envOptions env
-    requireReviewsEnabled database
-    rid <- resolveReviewId database reference
-    now <- timestamp
-    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
-      [ "operation" .= ("review.resolve" :: Text)
-      , "id" .= rid
-      , "resolution_note" .= note
-      , "resolved_at" .= now
-      ])
+    repo <- discoverRepository (globalRepo options)
+    identity <- selectedIdentity options
+    (rid, _, _) <- cmdResolveReview (globalLockTimeoutSeconds options) repo identity
+      (globalAgentId options) reference note
     emit env (object ["id" .= rid, "status" .= ("resolved" :: Text), "resolved" .= True])
-  ReviewReopen reference -> withMutationIdentity env $ \repo identity context database -> do
+  ReviewReopen reference -> do
     let options = envOptions env
-    requireReviewsEnabled database
-    rid <- resolveReviewId database reference
-    now <- timestamp
-    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
-      [ "operation" .= ("review.reopen" :: Text)
-      , "id" .= rid
-      , "reopened_at" .= now
-      ])
+    repo <- discoverRepository (globalRepo options)
+    identity <- selectedIdentity options
+    (rid, _, _) <- cmdReopenReview (globalLockTimeoutSeconds options) repo identity
+      (globalAgentId options) reference
     emit env (object ["id" .= rid, "status" .= ("open" :: Text), "reopened" .= True])
 
 runSecret :: AppEnv -> SecretCommand -> IO ()
@@ -1947,14 +1791,7 @@ withRepositoryMode env mode action = do
 
 withRepositoryModeAt :: GlobalOptions -> SharedExclusive -> Repository ->
   (Repository -> IO a) -> IO a
-withRepositoryModeAt options mode repo action = do
-  ensureRuntimeLayout repo
-  let path = repositoryCommonGitDir repo </> "gremlin" </> "writer.lock"
-      attempts = max 1 (globalLockTimeoutSeconds options * 10)
-      acquire 0 = ioError (userError "timed out waiting for Gremlin writer lock")
-      acquire remaining = tryLockFile path mode >>= maybe
-        (threadDelay 100000 >> acquire (remaining - 1)) pure
-  bracket (acquire attempts) unlockFile (const (action repo))
+withRepositoryModeAt options = withRepositoryLockMode (globalLockTimeoutSeconds options)
 
 selectedIdentity :: GlobalOptions -> IO Identity
 selectedIdentity options = do
@@ -1963,205 +1800,21 @@ selectedIdentity options = do
     Nothing -> ensureDefaultIdentity
   loadIdentity path
 
-ensureLocalReplica :: Repository -> IO Repository
-ensureLocalReplica repo@Repository {repositoryReplicaId = Just replica}
-  | validReplicaId replica = pure repo
-  | otherwise = newEntityId >>= replaceReplica repo
-ensureLocalReplica repo = newEntityId >>= ensureReplica repo
-
-restoreRefs :: Repository -> [(Text, Text)] -> IO ()
-restoreRefs repo originals = do
-  current <- listRefTips repo "refs/gremlin/"
-  let originalMap = Map.fromList originals
-  forM_ current $ \(refName, currentOid) -> case Map.lookup refName originalMap of
-    Nothing -> void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack currentOid])
-    Just originalOid -> when (originalOid /= currentOid) $
-      void (gitText repo ["update-ref", Text.unpack refName, Text.unpack originalOid, Text.unpack currentOid])
-  forM_ originals $ \(refName, originalOid) -> unless (refName `elem` map fst current) $
-    void (gitText repo ["update-ref", Text.unpack refName, Text.unpack originalOid])
-
-projectionKey :: TrustContext -> IO (Maybe BS.ByteString)
-projectionKey context = case trustStateVisibility (trustContextState context) of
-  Private -> Just <$> deriveDatabaseKey context
-  Public -> pure Nothing
-
-databasePath :: Repository -> FilePath
-databasePath repo = repositoryRuntimeDir repo </> "db.sqlite3"
-
-cacheLockPath :: Repository -> FilePath
-cacheLockPath repo = repositoryCommonGitDir repo </> "gremlin" </> "cache.lock"
-
-ensureUsableCache :: Repository -> TrustContext -> IO ()
-ensureUsableCache repo context = withUsableCache repo context (const (pure ()))
-
--- Authenticate and prepare the cache on the same connection used by the
--- command. Only failures before entering the command may rebuild and retry;
--- an action (or close) failure must never replay a mutation.
-withUsableCache :: Repository -> TrustContext -> (Database -> IO a) -> IO a
-withUsableCache repo context action = do
-  ensureRuntimeLayout repo
-  exists <- doesFileExist (databasePath repo)
-  unless exists (void (rebuildCacheAtomically repo context))
-  key <- projectionKey context
-  enteredAction <- newIORef False
-  let openAndUse = withFileLock (cacheLockPath repo) Shared $ \_ ->
-        withDatabase (databasePath repo) key $ \database -> do
-          initializeSchema database
-          void (ensureProjection repo context database)
-          writeIORef enteredAction True
-          action database
-  result <- tryGremlinOrIO openAndUse
-  case result of
-    Right value -> pure value
-    Left failure -> do
-      entered <- readIORef enteredAction
-      if entered
-        then either throwIO throwIO failure
-        else do
-          void (rebuildCacheAtomically repo context)
-          openAndUse
-
-rebuildCacheAtomically :: Repository -> TrustContext -> IO Int
-rebuildCacheAtomically repo context = do
-  ensureRuntimeLayout repo
-  withFileLock (cacheLockPath repo) Exclusive $ \_ -> do
-    suffix <- Text.unpack <$> newEntityId
-    let target = databasePath repo
-        temporary = target <> ".rebuild-" <> suffix
-        previous = target <> ".previous-" <> suffix
-        cleanup = forM_ [temporary, temporary <> "-wal", temporary <> "-shm"] removeIfPresent
-    key <- projectionKey context
-    count <- (withDatabase temporary key $ \database -> do
-        initializeSchema database
-        rebuildProjection repo context database) `onException` cleanup
-    targetExists <- doesFileExist target
-    (do
-      forM_ [target <> "-wal", target <> "-shm"] removeIfPresent
-      when targetExists (renameFile target previous)
-      renameFile temporary target
-      removeIfPresent previous) `onException` do
-        removeIfPresent target
-        previousExists <- doesFileExist previous
-        when previousExists (renameFile previous target)
-        cleanup
-    cleanup
-    pure count
-
-removeIfPresent :: FilePath -> IO ()
-removeIfPresent path = doesFileExist path >>= \exists -> when exists (removeFile path)
-
 refresh :: Repository -> TrustContext -> Database -> IO ()
 refresh repo context database = void (ensureProjection repo context database)
-
-appendAndRefresh :: Maybe Text -> Repository -> Identity -> TrustContext -> Database -> Value -> IO Text
-appendAndRefresh agentId repo identity context database payload =
-  appendAndRefreshChecked repo identity context database (withAgentId agentId payload) (const (pure ()))
-
-withAgentId :: Maybe Text -> Value -> Value
-withAgentId Nothing payload = payload
-withAgentId (Just agentId) (Aeson.Object fields) =
-  Aeson.Object (AesonKeyMap.insert "agent_id" (Aeson.toJSON agentId) fields)
-withAgentId (Just _) payload = payload
-
-appendAndRefreshChecked
-  :: Repository -> Identity -> TrustContext -> Database -> Value -> (Text -> IO ()) -> IO Text
-appendAndRefreshChecked repo identity context database payload check = do
-  originals <- listRefTips repo "refs/gremlin/"
-  (do
-    eventId <- appendPayload repo identity context payload
-    void (ensureProjection repo context database)
-    check eventId
-    writeAnchor repo context
-    pure eventId) `onException` do
-      restoreRefs repo originals
-      -- Restore the disposable cache when possible, but preserve the original
-      -- exception if rebuilding the previous state also fails.
-      void (tryGremlinOrIO (refresh repo context database))
-
-webMutation :: GlobalOptions -> Repository -> Identity -> Value -> IO ()
-webMutation options repo identity payload = do
-  let webOptions = options
-        { globalRepo = Just (repositoryRoot repo)
-        , globalIdentity = Just (identityPath identity)
-        , globalAgentId = Nothing
-        , globalHistorical = False
-        }
-  formatRef <- newIORef (fromMaybe Human (globalMessageFormat webOptions))
-  let webEnv = AppEnv webOptions formatRef
-  withMutationIdentity webEnv $ \lockedRepo lockedIdentity context database ->
-    void $ appendAndRefreshChecked lockedRepo lockedIdentity context database payload $ \eventId -> do
-      conflicts <- query database "SELECT detail FROM conflicts WHERE event_id=?" [SqlText eventId]
-      unless (null conflicts) $
-        ioError (userError "issue changed while the browser action was being submitted; reload and retry")
 
 validateServeControlOptions :: Int -> Bool -> IO ()
 validateServeControlOptions port noOpen = when (port /= 0 || noOpen) $
   ioError (userError "--port and --no-open cannot be used with serve --remove or serve --stop")
 
-entityRevision :: Database -> Text -> Text -> IO Text
-entityRevision database table identifier = do
-  rows <- query database ("SELECT revision FROM " <> table <> " WHERE id=?") [SqlText identifier]
-  case rows of
-    [[SqlText revision]] -> pure revision
-    _ -> ioError (userError ("unknown " <> Text.unpack table <> " entity: " <> Text.unpack identifier))
-
-validateDependencyAddition :: Database -> Text -> Text -> IO ()
-validateDependencyAddition database source target = do
-  when (source == target) (ioError (userError "an issue cannot depend on itself"))
-  cycleRows <- query database
-    "WITH RECURSIVE reachable(id) AS (SELECT target_id FROM issue_relations WHERE source_id=? AND kind='depends-on' UNION SELECT r.target_id FROM issue_relations r JOIN reachable p ON r.source_id=p.id WHERE r.kind='depends-on') SELECT 1 FROM reachable WHERE id=? LIMIT 1"
-    [SqlText target, SqlText source]
-  unless (null cycleRows) (ioError (userError "dependency relation would create a cycle"))
-
-removeProjection :: Repository -> IO ()
-removeProjection repo = forM_ [databasePath repo, databasePath repo <> "-wal", databasePath repo <> "-shm"] $ \path ->
-  doesFileExist path >>= \exists -> when exists (removeFile path)
-
 resolveIssue :: Database -> Text -> IO Text
-resolveIssue = resolveIssueReference False
+resolveIssue = resolveIssueRef
 
 resolveAnyIssue :: Database -> Text -> IO Text
-resolveAnyIssue = resolveIssueReference True
-
-resolveIssueReference :: Bool -> Database -> Text -> IO Text
-resolveIssueReference includeRemoved database reference = do
-  let visibility = if includeRemoved then "" else " AND removed_at IS NULL"
-  exact <- query database ("SELECT id FROM issues WHERE id=?" <> visibility)
-    [SqlText reference]
-  case exact of
-    [[SqlText identifier]] -> pure identifier
-    [] -> do
-      rows <- query database
-        ("SELECT id FROM issues WHERE id LIKE ?" <> visibility <> " ORDER BY id")
-        [SqlText (reference <> "%")]
-      case rows of
-        [[SqlText identifier]] -> pure identifier
-        [] -> ioError (userError ("unknown reference: " <> Text.unpack reference))
-        _ -> ioError (userError ("ambiguous reference: " <> Text.unpack reference))
-    _ -> ioError (userError ("ambiguous reference: " <> Text.unpack reference))
+resolveAnyIssue = resolveAnyIssueRef
 
 resolveDocument :: Database -> Text -> IO Text
-resolveDocument database reference = do
-  exact <- query database "SELECT id FROM documents WHERE id=? OR path=?" [SqlText reference, SqlText reference]
-  case exact of
-    [[SqlText identifier]] -> pure identifier
-    [] | "/" `Text.isPrefixOf` reference -> do
-      virtual <- query database "SELECT id FROM documents WHERE path=?" [SqlText ("gremlin:" <> reference)]
-      case virtual of
-        [[SqlText identifier]] -> pure identifier
-        [] -> resolveBy database "documents" "id" reference
-        _ -> ioError (userError "ambiguous document reference")
-    [] -> resolveBy database "documents" "id" reference
-    _ -> ioError (userError "ambiguous document reference")
-
-resolveBy :: Database -> Text -> Text -> Text -> IO Text
-resolveBy database table column reference = do
-  rows <- query database ("SELECT " <> column <> " FROM " <> table <> " WHERE " <> column <> " LIKE ? ORDER BY " <> column)
-    [SqlText (reference <> "%")]
-  case rows of
-    [[SqlText identifier]] -> pure identifier
-    [] -> ioError (userError ("unknown reference: " <> Text.unpack reference))
-    _ -> ioError (userError ("ambiguous reference: " <> Text.unpack reference))
+resolveDocument = resolveDocRef
 
 resolveMember :: TrustContext -> Text -> IO TrustMember
 resolveMember context reference = do
@@ -2200,27 +1853,6 @@ readyIssues :: Repository -> TrustContext -> Database -> TagFilter -> Maybe Int 
 readyIssues repo context database tagFilterValue limit = do
   claimed <- map leaseIssue <$> activeLeases repo (trustVerificationView context)
   listIssues database (Just "ready") tagFilterValue ExcludeArchived True claimed limit
-
-evaluatePendingHealth
-  :: RepoConfig
-  -> Repository
-  -> TrustContext
-  -> Database
-  -> Bool
-  -> (HealthGraph -> HealthGraph)
-  -> IO [HealthFinding]
-evaluatePendingHealth cfg repo context database force transform = case configOnMutation cfg of
-  HealthOff -> pure []
-  mode -> do
-    graphBefore <- loadHealthGraph repo (trustVerificationView context) database
-    let graphAfter = transform graphBefore
-        beforeRep = analyzeHealthFiltered cfg Nothing False False graphBefore
-        afterRep = analyzeHealthFiltered cfg Nothing False False graphAfter
-        newFindings = diffHealthFindings beforeRep afterRep
-        newErrors = filter ((== SeverityError) . findingSeverity) newFindings
-    when (mode == HealthRefuse && not force && not (null newErrors)) $
-      throwIO (HealthRefused newErrors)
-    pure newFindings
 
 loadBulkIssueMetadata
   :: Repository
@@ -2395,67 +2027,6 @@ readRequiredContent value file = do
 readStdinOrEmpty :: IO Text
 readStdinOrEmpty = hIsTerminalDevice stdin >>= \terminal -> if terminal then pure "" else TextIO.getContents
 
-normalizeIssueBody :: Repository -> Text -> IO Text
-normalizeIssueBody repo body = do
-  let root = Text.pack (repositoryRoot repo)
-      aliases = if "/private/" `Text.isPrefixOf` root then [root, Text.drop 8 root] else [root]
-      replaceAlias current alias = Text.replace (Text.replace "/" "\\" alias <> "\\") ""
-        (Text.replace (alias <> "/") "" current)
-      normalized = foldl replaceAlias body aliases
-      linkTargets = markdownTargets normalized
-      absolutePaths = filter rawAbsolutePath (candidatePaths normalized) <>
-        filter portableAbsolutePath linkTargets
-      traversingLinks = filter traversesParent linkTargets
-      unsafePaths = unique (absolutePaths <> traversingLinks)
-  unless (null unsafePaths) $ ioError (userError
-    ("issue contains an absolute or traversing path outside this repository: " <>
-      Text.unpack (Text.intercalate ", " unsafePaths) <>
-      "; use normalized repository-relative paths, and use non-path identifiers for agents or other logical names"))
-  forM_ (extractIssueAnchors normalized) $ \anchor ->
-    validateSourceReference repo (sourceAnchorPath anchor)
-  pure normalized
- where
-  traversesParent path = ".." `elem` Text.splitOn "/" (Text.replace "\\" "/" path)
-  rawAbsolutePath path =
-    let stripped = Text.strip path
-    in Text.any (`notElem` ("/\\" :: String)) stripped &&
-      not ("\\" `Text.isPrefixOf` stripped) && portableAbsolutePath stripped
-  unique [] = []
-  unique (value : rest) = value : unique (filter (/= value) rest)
-
-normalizeDocPath :: Repository -> FilePath -> IO FilePath
-normalizeDocPath repo path
-  | "gremlin:/" `Text.isPrefixOf` portable = validateRelative (Text.drop 9 portable) >> pure (Text.unpack portable)
-  | portableAbsolutePath portable && not (isAbsolute path) =
-      ioError (userError "document path uses an absolute path from another platform")
-  | isAbsolute path = do
-      let relative = Text.replace "\\" "/" (Text.pack (normalise (makeRelative (repositoryRoot repo) path)))
-      validateRelative relative
-      pure (Text.unpack relative)
-  | otherwise = validateRelative portable >> pure (Text.unpack portable)
- where
-  portable = Text.replace "\\" "/" (Text.pack path)
-  validateRelative value = when (any (`elem` ["", ".", ".."]) (Text.splitOn "/" value))
-    (ioError (userError "document path must be a normalized repository-relative or gremlin:/ path"))
-
-looksCompound :: Text -> Bool
-looksCompound body = length issueHeadings > 1 || length issueLines > 1
- where
-  linesOfBody = Text.lines body
-  issueHeadings = filter isIssueHeading linesOfBody
-  issueLines = filter isIssueLine linesOfBody
-  isIssueHeading line = case Text.stripPrefix "## " line of
-    Nothing -> False
-    Just heading -> any (`Text.isPrefixOf` Text.toCaseFold (Text.stripStart heading))
-      ["issue ", "issue:", "bug ", "bug:", "finding ", "finding:",
-       "problem ", "problem:", "task ", "task:"]
-  isIssueLine line =
-    let stripped = Text.stripStart line
-        listItem = any (`Text.isPrefixOf` stripped) ["- ", "* ", "+ "] ||
-          maybe False (isDigit . fst) (Text.uncons stripped)
-    in stripped == line && not listItem && " — " `Text.isInfixOf` line &&
-      Text.length line < 240
-
 issueAnchors :: Text -> [Value]
 issueAnchors = issueAnchorsJson
 
@@ -2467,63 +2038,6 @@ failingAnchors repo database identifier = do
  where
   parseRow [SqlText referencedPath, SqlText snippet] = pure (referencedPath, snippet)
   parseRow _ = throwGremlinError ErrInternal "invalid source-anchor projection"
-
-candidatePaths :: Text -> [Text]
-candidatePaths body =
-  [ path
-  | (path, nearby) <- tokenContexts [] tokens
-  , not (Text.null path)
-  , not (numericSeparator path)
-  , not (logicalPointer nearby path)
-  ]
- where
-  tokens = map clean (Text.words body)
-  tokenContexts _ [] = []
-  tokenContexts preceding remaining@(path : rest) =
-    (path, Text.toCaseFold (Text.unwords (reverse preceding <> take 7 remaining))) :
-      tokenContexts (take 6 (path : preceding)) rest
-  -- Counts such as "64 cards /166 edges" and ratios are ordinary prose.
-  numericSeparator path = case Text.stripPrefix "/" path of
-    Just value -> Text.any isDigit value && Text.all (\c -> isDigit c || c `elem` (",._%+-" :: String)) value
-    Nothing -> False
-  -- Bare slash-prefixed identifiers are ambiguous. Explicit nearby JSON-pointer
-  -- or coordinate terminology disambiguates them; Markdown file links are
-  -- checked separately and never exempted by this prose heuristic.
-  logicalPointer nearby path = "/" `Text.isPrefixOf` path &&
-    not ("//" `Text.isPrefixOf` path) &&
-    not (Text.any (`elem` ("\\.:" :: String)) path) &&
-    any (`Text.isInfixOf` nearby) ["json pointer", "json-pointer", "coordinate"]
-  clean raw = Text.dropAround (`elem` ("`'\"()[]{}<>,;" :: String)) $
-    case Text.breakOnEnd "](" raw of
-      (prefix, rest) | not (Text.null prefix) && not (Text.null rest) -> rest
-      _ -> raw
-
-markdownTargets :: Text -> [Text]
-markdownTargets = go
- where
-  go input = case Text.breakOn "](" input of
-    (_, found) | Text.null found -> []
-    (_, found) ->
-      let afterOpen = Text.drop 2 found
-          (rawTarget, closing) = Text.breakOn ")" afterOpen
-          target = cleanTarget rawTarget
-          rest = if Text.null closing then "" else Text.drop 1 closing
-      in if Text.null target then go rest else target : go rest
-  cleanTarget raw =
-    let stripped = Text.strip raw
-    in if "<" `Text.isPrefixOf` stripped
-      then Text.takeWhile (/= '>') (Text.drop 1 stripped)
-      else Text.takeWhile (not . (`elem` [' ', '\t', '\n', '\r'])) stripped
-
-normalizeTags :: [Text] -> [Text]
-normalizeTags = unique . filter (not . Text.null) . map (Text.toLower . Text.strip)
- where
-  unique [] = []
-  unique (value : rest) = value : unique (filter (/= value) rest)
-
-validateEditableStatus :: Text -> IO ()
-validateEditableStatus status = unless (status `elem` ["backlog", "ready", "in_progress", "blocked", "cancelled"]) $
-  ioError (userError "issue edit status must be backlog, ready, in_progress, blocked, or cancelled; use issue resolve to mark work done")
 
 validateBatch :: RepoConfig -> [BatchIssue] -> [BatchRelation] -> IO [(Text, RelationKind, Text)]
 validateBatch cfg issues relations = do
@@ -2567,23 +2081,7 @@ batchIssueValue repo now state identifiers (BatchIssue name title body statusOpt
   pure (object fields)
 
 repositoryState :: Repository -> IO Value
-repositoryState repo = do
-  branch <- optionalGit ["symbolic-ref", "--short", "-q", "HEAD"]
-  commit <- optionalGit ["rev-parse", "--verify", "HEAD"]
-  dirty <- not . Text.null . Text.strip <$>
-    gitText repo ["status", "--porcelain=v1", "--untracked-files=normal"]
-  pure (object
-    [ "format" .= (1 :: Int)
-    , "branch" .= branch
-    , "commit" .= commit
-    , "worktree_dirty" .= dirty
-    ])
- where
-  optionalGit arguments = do
-    result <- try (Text.strip <$> gitText repo arguments) :: IO (Either IOException Text)
-    pure $ case result of
-      Right value | not (Text.null value) -> Just value
-      _ -> Nothing
+repositoryState = repositoryGitState
 
 batchRelationValue :: Map.Map Text Text -> (Text, RelationKind, Text) -> IO Value
 batchRelationValue identifiers (source, kind, target) = do
@@ -2630,7 +2128,7 @@ releaseOwnClaim options repo context identity identifier = do
       if held then Just <$> releaseIssue repo view identity agent identifier else pure Nothing
 
 timestamp :: IO Text
-timestamp = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
+timestamp = utcTimestamp
 
 leaseJson :: Lease -> Value
 leaseJson = leaseJsonWith []
@@ -2838,276 +2336,3 @@ resolveCommandSchema (segment : rest) schema = case filter matches (schemaComman
  where
   matches child = schemaCommandName child == segment ||
     any ((== segment) . schemaCommandAliasName) (schemaCommandAliases child)
-
-governanceHeadPath :: TrustContext -> IO FilePath
-governanceHeadPath context = do
-  home <- gremlinHomeDirectory
-  pure (home </> ".gremlin" </> "repos" </>
-    Text.unpack (trustStateRepository (trustContextState context)) </> "governance-head")
-
-governancePendingPath :: FilePath -> FilePath
-governancePendingPath path = path <> ".pending"
-
-readGovernancePendingAt :: FilePath -> IO (Maybe GovernancePending)
-readGovernancePendingAt headPath = do
-  let path = governancePendingPath headPath
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    bytes <- BS.readFile path
-    value <- either (ioError . userError) pure (decodeJsonStrict bytes :: Either String Value)
-    either (ioError . userError) pure (AesonTypes.parseEither
-      (withObject "pending governance transition" $ \fields -> do
-        rejectUnknownFields "pending governance transition" ["format", "base", "clone"] fields
-        format <- fields .: "format"
-        unless (format == (1 :: Int)) (fail "unsupported pending-governance format")
-        Just <$> (GovernancePending <$> fields .: "base" <*> fields .: "clone")) value)
-
-writeGovernancePendingAt :: FilePath -> Repository -> TrustContext -> IO ()
-writeGovernancePendingAt headPath repo context = do
-  suffix <- newEntityId
-  let path = governancePendingPath headPath
-      temporary = path <> "." <> Text.unpack suffix <> ".tmp"
-      body = LBS.toStrict (Aeson.encode (object
-        [ "format" .= (1 :: Int)
-        , "base" .= trustStateId (trustContextState context)
-        , "clone" .= repositoryCommonGitDir repo
-        ]))
-  BS.writeFile temporary body
-  renameFile temporary path `finally` removeIfPresent temporary
-
-ensureNoGovernancePending :: FilePath -> IO ()
-ensureNoGovernancePending path = readGovernancePendingAt path >>= \case
-  Nothing -> pure ()
-  Just pending -> ioError (userError
-    ("an interrupted governance transition must be repaired from " <>
-      governancePendingClone pending <> " before changing trust"))
-
-readGovernanceHeadAt :: FilePath -> IO (Maybe Text)
-readGovernanceHeadAt path = do
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    bytes <- BS.readFile path
-    value <- either (ioError . userError . show) (pure . Text.strip) (Text.decodeUtf8' bytes)
-    if not (validDocumentId value)
-      then ioError (userError "local governance checkpoint is malformed; run `gremlin doctor --repair`")
-      else pure (Just value)
- where
-  validDocumentId value = case Text.stripPrefix "sha256:" value of
-    Just digest -> Text.length digest == 43 && Text.all (\character ->
-      character `elem` ['a' .. 'z'] || character `elem` ['A' .. 'Z'] ||
-      character `elem` ['0' .. '9'] || character == '-' || character == '_') digest
-    Nothing -> False
-
-validateGovernanceHead :: FilePath -> TrustContext -> IO ()
-validateGovernanceHead path context = readGovernanceHeadAt path >>= \case
-  Nothing -> pure ()
-  Just checkpoint -> unless (Map.member checkpoint (trustContextStates context)) $
-    ioError (userError
-      "this clone is behind the local governance checkpoint; synchronize it before writing")
-
-validateGovernanceForWrite :: TrustContext -> IO ()
-validateGovernanceForWrite context = do
-  path <- governanceHeadPath context
-  createDirectoryIfMissing True (takeDirectory path)
-  withFileLock (path <> ".lock") Shared $ \_ -> do
-    ensureNoGovernancePending path
-    validateGovernanceHead path context
-
-writeGovernanceHeadAt :: FilePath -> TrustContext -> IO ()
-writeGovernanceHeadAt path context = do
-  suffix <- newEntityId
-  let temporary = path <> "." <> Text.unpack suffix <> ".tmp"
-  BS.writeFile temporary (Text.encodeUtf8 (trustStateId (trustContextState context) <> "\n"))
-  renameFile temporary path `finally` removeIfPresent temporary
-
-advanceGovernanceHead :: Repository -> TrustContext -> IO ()
-advanceGovernanceHead _repo context = do
-  path <- governanceHeadPath context
-  createDirectoryIfMissing True (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    ensureNoGovernancePending path
-    validateGovernanceHead path context
-    writeGovernanceHeadAt path context
-
-anchorPath :: Repository -> TrustContext -> IO FilePath
-anchorPath repo context = do
-  home <- gremlinHomeDirectory
-  cloneId <- encodeBase64Url <$> sha256 (Text.encodeUtf8 (Text.pack (repositoryCommonGitDir repo)))
-  pure (home </> ".gremlin" </> "repos" </>
-    Text.unpack (trustStateRepository (trustContextState context)) </> "clones" </>
-    Text.unpack cloneId </> "anchor.json")
-
-readAnchor :: Repository -> TrustContext -> IO (Maybe RollbackAnchor)
-readAnchor repo context = do
-  path <- anchorPath repo context
-  readAnchorAt context path
-
-readAnchorAt :: TrustContext -> FilePath -> IO (Maybe RollbackAnchor)
-readAnchorAt context path = do
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    bytes <- BS.readFile path
-    value <- either (ioError . userError) pure (decodeJsonStrict bytes :: Either String Value)
-    either (ioError . userError) pure (AesonTypes.parseEither
-      (withObject "rollback anchor" $ \fields -> do
-        rejectUnknownFields "rollback anchor" ["format", "repository", "trust", "data_frontier", "reason"] fields
-        format <- fields .: "format"
-        unless (format == (2 :: Int)) (fail "unsupported rollback-anchor format")
-        repository <- fields .: "repository"
-        unless (repository == trustStateRepository (trustContextState context))
-          (fail "rollback anchor belongs to another repository")
-        Just <$> (RollbackAnchor <$> fields .: "trust" <*> fields .: "data_frontier" <*> fields .:? "reason")) value)
-
-validateAnchor :: Repository -> TrustContext -> IO ()
-validateAnchor repo context = readAnchor repo context >>= \case
-  Nothing -> pure ()
-  Just anchored -> validateAnchorValue repo context anchored
-
-rollbackAnchorRevision :: Repository -> TrustContext -> IO Text
-rollbackAnchorRevision repo context = readAnchor repo context >>= \case
-  Nothing -> pure "missing"
-  Just anchored -> rollbackAnchorDigest context anchored
-
-rollbackAnchorDigest :: TrustContext -> RollbackAnchor -> IO Text
-rollbackAnchorDigest context anchored = encodeBase64Url <$> sha256 (canonicalJson (object
-    [ "repository" .= trustStateRepository (trustContextState context)
-    , "trust" .= rollbackAnchorTrust anchored
-    , "data_frontier" .= rollbackAnchorData anchored
-    , "reason" .= rollbackAnchorReason anchored
-    ]))
-
-validateAnchorValue :: Repository -> TrustContext -> RollbackAnchor -> IO ()
-validateAnchorValue repo context anchored = do
-  unless (Map.member (rollbackAnchorTrust anchored) (trustContextStates context)) $
-    ioError (userError
-      "trust history is older than the local rollback anchor; inspect with `gremlin admin anchor show` and explicitly accept only if expected")
-  cached <- validateReachabilityCache repo context anchored
-  unless cached (validateAnchorByHistory repo context anchored)
-
-writeAnchor :: Repository -> TrustContext -> IO ()
-writeAnchor repo context = writeAnchorWithReason repo context Nothing
-
-writeAnchorWithReason :: Repository -> TrustContext -> Maybe Text -> IO ()
-writeAnchorWithReason repo context reason = do
-  path <- anchorPath repo context
-  createDirectoryIfMissing True (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    current <- readAnchorAt context path
-    forM_ current (validateAnchorValue repo context)
-    writeAnchorAt repo context path reason
-
-replaceAnchor :: Repository -> TrustContext -> Maybe RollbackAnchor -> Maybe Text -> IO ()
-replaceAnchor repo context expected reason = do
-  path <- anchorPath repo context
-  createDirectoryIfMissing True (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    current <- readAnchorAt context path
-    unless (current == expected) $
-      ioError (userError "rollback anchor changed; inspect `gremlin admin anchor show` and retry")
-    writeAnchorAt repo context path reason
-
-writeAnchorAt :: Repository -> TrustContext -> FilePath -> Maybe Text -> IO ()
-writeAnchorAt repo context path reason = do
-  suffix <- newEntityId
-  frontier <- currentDataFrontier repo
-  let temporary = path <> "." <> Text.unpack suffix <> ".tmp"
-      state = trustContextState context
-      body = LBS.toStrict (Aeson.encode (object
-        ["format" .= (2 :: Int), "repository" .= trustStateRepository state,
-         "trust" .= trustStateId state, "data_frontier" .= map fst frontier, "reason" .= reason]))
-  BS.writeFile temporary body
-  let anchored = RollbackAnchor (trustStateId state) (map fst frontier) reason
-  digest <- rollbackAnchorDigest context anchored
-  writeReachabilityCache path (RollbackReachability digest frontier)
-  renameFile temporary path `finally` removeIfPresent temporary
-
-currentDataFrontier :: Repository -> IO [(Text, Text)]
-currentDataFrontier repo = do
-  documents <- readRefDocuments repo "refs/gremlin/data/"
-  traverse location documents
- where
-  location (_refName, objectId, value) = (, objectId) <$> documentId value
-  documentId bytes = either (ioError . userError) signedDocumentId (decodeSignedDocument bytes)
-
-currentDataEvents :: Repository -> IO [(Text, Text)]
-currentDataEvents repo = readEvents repo DataEvents >>= traverse location
- where
-  location (objectId, bytes) = (, objectId) <$> documentId bytes
-  documentId bytes = either (ioError . userError) signedDocumentId (decodeSignedDocument bytes)
-
-validateReachabilityCache :: Repository -> TrustContext -> RollbackAnchor -> IO Bool
-validateReachabilityCache repo context anchored = do
-  path <- anchorPath repo context
-  expected <- rollbackAnchorDigest context anchored
-  readReachabilityCache path >>= \case
-    Just cache
-      | rollbackReachabilityAnchor cache == expected
-      , map fst (rollbackReachabilityEvents cache) == rollbackAnchorData anchored -> do
-          checked <- tryGremlinOrIO (verifyReachabilityCache repo cache)
-          pure (either (const False) id checked)
-    _ -> pure False
-
-verifyReachabilityCache :: Repository -> RollbackReachability -> IO Bool
-verifyReachabilityCache repo cache = do
-  let locations = rollbackReachabilityEvents cache
-  stored <- readRefDocumentsAt repo [(eventId, objectId) | (eventId, objectId) <- locations]
-  identifiers <- traverse (\(eventId, _objectId, bytes) -> do
-    document <- either (ioError . userError) pure (decodeSignedDocument bytes)
-    actual <- signedDocumentId document
-    pure (eventId == actual)) stored
-  if not (and identifiers) then pure False else do
-    currentTips <- map snd <$> listRefTips repo "refs/gremlin/data/"
-    and <$> traverse (\(_eventId, anchoredObject) ->
-      anyMIO (commitDescendsFrom repo anchoredObject) currentTips) locations
-
-validateAnchorByHistory :: Repository -> TrustContext -> RollbackAnchor -> IO ()
-validateAnchorByHistory repo context anchored = do
-  reachable <- currentDataEvents repo
-  let byIdentifier = Map.fromList reachable
-      locations = traverse (\eventId -> (eventId,) <$> Map.lookup eventId byIdentifier)
-        (rollbackAnchorData anchored)
-  case locations of
-    Nothing -> rollbackFailure
-    Just found -> do
-      path <- anchorPath repo context
-      digest <- rollbackAnchorDigest context anchored
-      writeReachabilityCache path (RollbackReachability digest found)
-
-rollbackFailure :: IO a
-rollbackFailure = ioError (userError
-  "data history is older than the local rollback anchor; inspect with `gremlin admin anchor show` and explicitly accept only if expected")
-
-readReachabilityCache :: FilePath -> IO (Maybe RollbackReachability)
-readReachabilityCache anchor = do
-  let path = anchor <> ".reachability.json"
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    decoded <- try $ do
-      bytes <- BS.readFile path
-      value <- either (ioError . userError) pure (decodeJsonStrict bytes :: Either String Value)
-      either (ioError . userError) pure (AesonTypes.parseEither
-        (withObject "rollback reachability cache" $ \fields -> do
-          rejectUnknownFields "rollback reachability cache" ["format", "anchor", "events"] fields
-          format <- fields .: "format"
-          unless (format == (1 :: Int)) (fail "unsupported rollback reachability cache")
-          RollbackReachability <$> fields .: "anchor" <*> fields .: "events") value)
-    pure (either (const Nothing) Just (decoded :: Either IOException RollbackReachability))
-
-writeReachabilityCache :: FilePath -> RollbackReachability -> IO ()
-writeReachabilityCache anchor cache = do
-  suffix <- newEntityId
-  let path = anchor <> ".reachability.json"
-      temporary = path <> "." <> Text.unpack suffix <> ".tmp"
-      body = LBS.toStrict (Aeson.encode (object
-        [ "format" .= (1 :: Int)
-        , "anchor" .= rollbackReachabilityAnchor cache
-        , "events" .= rollbackReachabilityEvents cache
-        ]))
-  BS.writeFile temporary body
-  renameFile temporary path `finally` removeIfPresent temporary
-
-anyMIO :: (a -> IO Bool) -> [a] -> IO Bool
-anyMIO _ [] = pure False
-anyMIO predicate (value : rest) = predicate value >>= \case
-  True -> pure True
-  False -> anyMIO predicate rest
