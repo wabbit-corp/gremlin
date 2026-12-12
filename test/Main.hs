@@ -1,8 +1,9 @@
+{-# LANGUAGE CPP #-}
 module Main (main) where
 
 import Control.Concurrent (forkFinally, newEmptyMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Exception (SomeException, bracket, bracket_, catch, displayException, evaluate, finally, throwIO, try)
-import Control.Monad (forM_, unless, void)
+import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
@@ -3429,11 +3430,12 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "b"
   let root = repositoryRoot repo
   -- Dangling symlink at assets/ MUST be rejected by ensureSafeSubdirectory
-  callProcess "ln" ["-s", directory </> "nonexistent-escape-target", root </> "assets"]
-  subRes <- ensureSafeSubdirectory root ["assets", "images"]
-  assert "ensureSafeSubdirectory rejects dangling symlink"
-    (case subRes of Left _ -> True; Right _ -> False)
-  removeFile (root </> "assets")
+  createdDangling <- tryCreateSymlink (directory </> "nonexistent-escape-target") (root </> "assets")
+  when createdDangling $ do
+    subRes <- ensureSafeSubdirectory root ["assets", "images"]
+    assert "ensureSafeSubdirectory rejects dangling symlink"
+      (case subRes of Left _ -> True; Right _ -> False)
+    removeFile (root </> "assets")
 
   -- 2. Anchors: :10-20 line-range stripping + fail-closed on symlink escape / unsafe path
   writeFile (root </> "sample.txt") "line one\nbuggy snippet here\nline three\n"
@@ -3450,12 +3452,15 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     (case winCheck of AnchorInvalid _ -> True; _ -> False)
   let outsideFile = directory </> "outside-secret.txt"
   writeFile outsideFile "top secret"
-  callProcess "ln" ["-s", outsideFile, root </> "escape-link.txt"]
-  symCheck <- checkSourceAnchor repo "escape-link.txt" "anything"
-  assert "checkSourceAnchor fails closed on escaping symlink"
-    (case symCheck of AnchorInvalid _ -> True; _ -> False)
-  assertThrows "failingAnchorPaths throws on invalid anchor instead of returning []"
-    (failingAnchorPaths repo [("escape-link.txt", "anything")])
+  createdEscape <- tryCreateSymlink outsideFile (root </> "escape-link.txt")
+  when createdEscape $ do
+    symCheck <- checkSourceAnchor repo "escape-link.txt" "anything"
+    assert "checkSourceAnchor fails closed on escaping symlink"
+      (case symCheck of AnchorInvalid _ -> True; _ -> False)
+    assertThrows "failingAnchorPaths throws on invalid anchor instead of returning []"
+      (failingAnchorPaths repo [("escape-link.txt", "anything")])
+  assertThrows "failingAnchorPaths throws on parent traversal anchor"
+    (failingAnchorPaths repo [("../outside.txt", "anything")])
 
   -- 3. Projection: review.reply/resolve/reopen on missing review record explicit conflicts
   _ <- appendTestPayload repo identity context (object
@@ -3711,8 +3716,9 @@ testLayerD1FileIndexAndConversations = withScratch "layer-d1" $ \directory -> do
   canonRepo <- canonicalizePath repoDir
 
   -- Confinement rejects symlink escape outside codexDir
-  callProcess "ln" ["-s", outsideFile, codexDir </> "escape.jsonl"]
-  assert "isConfinedUnder rejects symlink escaping tool root" . not =<< isConfinedUnder codexDir (codexDir </> "escape.jsonl")
+  createdCodexEscape <- tryCreateSymlink outsideFile (codexDir </> "escape.jsonl")
+  when createdCodexEscape $
+    assert "isConfinedUnder rejects symlink escaping tool root" . not =<< isConfinedUnder codexDir (codexDir </> "escape.jsonl")
 
   -- FileIndex: initial scan finds cafe1234; adding new99999 to matcher invalidates digest & rescans unchanged README.md!
   m1 <- buildRepoRefMatcher [("issue", uniqueId)] [] []
@@ -4173,3 +4179,19 @@ testPhaseTypesAndHtml = do
     withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just dbKey) $ \db -> do
       secretList2 <- loadWebSecrets db
       assertEqual "cmdRemoveSecret removes secret from projection" [] secretList2
+
+-- | Create a native file symlink via 'System.Directory.createFileLink'.
+-- On POSIX this always succeeds and fails the test loudly if it cannot.
+-- On Windows, native symlinks require developer mode or elevated privilege;
+-- if the OS refuses symlink creation, returns 'False' so symlink-specific
+-- sub-assertions are skipped rather than crashing on MSYS2 @ln -s@ copy-fallback.
+tryCreateSymlink :: FilePath -> FilePath -> IO Bool
+#ifndef mingw32_HOST_OS
+tryCreateSymlink target linkPath = createFileLink target linkPath >> pure True
+#else
+tryCreateSymlink target linkPath = do
+  res <- try (createFileLink target linkPath) :: IO (Either SomeException ())
+  case res of
+    Right () -> pathIsSymbolicLink linkPath
+    Left _ -> pure False
+#endif

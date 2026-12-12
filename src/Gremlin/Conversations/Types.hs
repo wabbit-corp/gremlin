@@ -83,6 +83,7 @@ import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import System.Directory
   ( canonicalizePath
   , createDirectoryIfMissing
+  , pathIsSymbolicLink
   , removeFile
   , renameFile
   )
@@ -479,7 +480,15 @@ isConfinedUnder rootDir targetPath = do
     canonTarget <- canonicalizePath targetPath
     let rootParts = splitDirectories (normalise canonRoot)
         targetParts = splitDirectories (normalise canonTarget)
-    pure (not (null rootParts) && rootParts == take (length rootParts) targetParts)
+        withinRoot = not (null rootParts) && rootParts == take (length rootParts) targetParts
+    if not withinRoot
+      then pure False
+      else do
+        -- Also reject any symlink strictly inside rootDir (guards Windows where
+        -- canonicalizePath may not dereference NTFS symbolic links).
+        let relParts = drop (length rootParts) targetParts
+            components = drop 1 (scanl (</>) canonRoot relParts)
+        not . or <$> mapM pathIsSymbolicLink components
   pure (either (const False) id res)
 
 lookupStr :: Key.Key -> KeyMap.KeyMap Value -> Maybe Text

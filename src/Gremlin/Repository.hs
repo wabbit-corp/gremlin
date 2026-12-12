@@ -36,7 +36,7 @@ module Gremlin.Repository
   , updateRefsAtomically
   ) where
 
-import Control.Exception (Handler (..), IOException, bracketOnError, catches, finally)
+import Control.Exception (Handler (..), IOException, catches, finally)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (forM, unless, void, when)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
@@ -60,6 +60,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, normalise, takeDirectory)
 import System.IO (hClose)
 #ifndef mingw32_HOST_OS
+import Control.Exception (bracketOnError)
 import System.Posix.IO
   ( OpenFileFlags (..)
   , OpenMode (WriteOnly)
