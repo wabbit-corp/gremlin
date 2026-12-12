@@ -16,6 +16,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import Data.Time (diffUTCTime, getCurrentTime)
+import Gremlin.Anchors
 import Gremlin.Config
 import Gremlin.Conversations
 import Gremlin.Crypto
@@ -28,6 +29,7 @@ import Gremlin.FileIndex
 import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
+import Gremlin.PathSafety (ensureSafeSubdirectory, normalizePortableRelPath)
 import Gremlin.Projection
 import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
@@ -106,6 +108,7 @@ main = do
     , ("dependency health, why, impact, bulk JSON, and mutation checks", testDependencyHealthAndMutations)
     , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
     , ("Layer A2 security invariants and parentless lease sync", testLayerA2SecurityAndStorage)
+    , ("Layer B path safety, fail-closed anchors, and projection hardening", testLayerBProjectionAndAnchors)
     ]
   unless (and results) exitFailure
 
@@ -3342,3 +3345,127 @@ testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
     (parseConfigCliValue CfgReviewsEnabled "true")
   assert "parseConfigCliValue CfgReviewsEnabled rejects alias list"
     (case parseConfigCliValue CfgReviewsEnabled "foo,bar" of Left _ -> True; Right _ -> False)
+
+testLayerBProjectionAndAnchors :: IO ()
+testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
+  -- 1. PathSafety: portable path checks & dangling-symlink rejection
+  assertEqual "normalizePortableRelPath rejects Windows drive letter" Nothing (normalizePortableRelPath "C:\\secret.md")
+  assertEqual "normalizePortableRelPath rejects .git" Nothing (normalizePortableRelPath ".git/config")
+  assertEqual "normalizePortableRelPath rejects parent traversal" Nothing (normalizePortableRelPath "docs/../secret.md")
+  assert "isRepoMarkdownPath accepts clean markdown" (isRepoMarkdownPath "docs/design.md")
+  assert "isRepoMarkdownPath rejects .gremlin markdown" (not (isRepoMarkdownPath ".gremlin/notes.md"))
+
+  (repo, identity, context) <- initializedRepository directory "b"
+  let root = repositoryRoot repo
+  -- Dangling symlink at assets/ MUST be rejected by ensureSafeSubdirectory
+  callProcess "ln" ["-s", directory </> "nonexistent-escape-target", root </> "assets"]
+  subRes <- ensureSafeSubdirectory root ["assets", "images"]
+  assert "ensureSafeSubdirectory rejects dangling symlink"
+    (case subRes of Left _ -> True; Right _ -> False)
+  removeFile (root </> "assets")
+
+  -- 2. Anchors: :10-20 line-range stripping + fail-closed on symlink escape / unsafe path
+  writeFile (root </> "sample.txt") "line one\nbuggy snippet here\nline three\n"
+  assertEqual "stripAnchorLineSuffix strips :10-20 range" "sample.txt" (stripAnchorLineSuffix "sample.txt:2-3")
+  assertEqual "checkSourceAnchor detects snippet through :2-3 range"
+    AnchorStillPresent =<< checkSourceAnchor repo "sample.txt:2-3" "buggy snippet"
+  assertEqual "checkSourceAnchor reports satisfied when snippet absent"
+    AnchorSatisfied =<< checkSourceAnchor repo "sample.txt:2-3" "no-such-text"
+  escapeCheck <- checkSourceAnchor repo "../outside.txt" "anything"
+  assert "checkSourceAnchor fails closed on parent traversal"
+    (case escapeCheck of AnchorInvalid _ -> True; _ -> False)
+  winCheck <- checkSourceAnchor repo "C:\\Windows\\win.ini" "anything"
+  assert "checkSourceAnchor fails closed on Windows absolute path"
+    (case winCheck of AnchorInvalid _ -> True; _ -> False)
+  let outsideFile = directory </> "outside-secret.txt"
+  writeFile outsideFile "top secret"
+  callProcess "ln" ["-s", outsideFile, root </> "escape-link.txt"]
+  symCheck <- checkSourceAnchor repo "escape-link.txt" "anything"
+  assert "checkSourceAnchor fails closed on escaping symlink"
+    (case symCheck of AnchorInvalid _ -> True; _ -> False)
+  assertThrows "failingAnchorPaths throws on invalid anchor instead of returning []"
+    (failingAnchorPaths repo [("escape-link.txt", "anything")])
+
+  -- 3. Projection: review.reply/resolve/reopen on missing review record explicit conflicts
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("review.reply" :: Text.Text)
+    , "id" .= ("reply-orphan" :: Text.Text)
+    , "review_id" .= ("missing-review-1" :: Text.Text)
+    , "body" .= ("orphan reply" :: Text.Text)
+    , "created_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("review.resolve" :: Text.Text)
+    , "id" .= ("missing-review-2" :: Text.Text)
+    , "resolution_note" .= (Nothing :: Maybe Text.Text)
+    , "resolved_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("review.reopen" :: Text.Text)
+    , "id" .= ("missing-review-3" :: Text.Text)
+    , "reopened_at" .= ("2026-01-01T00:00:03Z" :: Text.Text)
+    ])
+
+  -- 4. Projection: wildcard-character doc IDs do not clobber unrelated reference search_index rows
+  revWild <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.add" :: Text.Text)
+    , "id" .= ("doc_%" :: Text.Text)
+    , "path" .= ("docs/wild.md" :: Text.Text)
+    , "title" .= ("Wild" :: Text.Text)
+    , "content" .= ("body" :: Text.Text)
+    , "tags" .= ([] :: [Text.Text])
+    , "updated_at" .= ("2026-01-01T00:00:04Z" :: Text.Text)
+    ])
+  revOther <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.add" :: Text.Text)
+    , "id" .= ("doc_other" :: Text.Text)
+    , "path" .= ("docs/other.md" :: Text.Text)
+    , "title" .= ("Other" :: Text.Text)
+    , "content" .= ("body" :: Text.Text)
+    , "tags" .= ([] :: [Text.Text])
+    , "updated_at" .= ("2026-01-01T00:00:05Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.link" :: Text.Text)
+    , "id" .= ("doc_%" :: Text.Text)
+    , "add" .= True
+    , "kind" .= ("references" :: Text.Text)
+    , "target" .= ("target-wild" :: Text.Text)
+    , "base_revision" .= revWild
+    , "updated_at" .= ("2026-01-01T00:00:06Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.link" :: Text.Text)
+    , "id" .= ("doc_other" :: Text.Text)
+    , "add" .= True
+    , "kind" .= ("references" :: Text.Text)
+    , "target" .= ("target-keep" :: Text.Text)
+    , "base_revision" .= revOther
+    , "updated_at" .= ("2026-01-01T00:00:07Z" :: Text.Text)
+    ])
+  _ <- appendPayload repo identity context (object
+    [ "operation" .= ("doc.remove" :: Text.Text)
+    , "id" .= ("doc_%" :: Text.Text)
+    , "base_revision" .= revWild
+    , "updated_at" .= ("2026-01-01T00:00:08Z" :: Text.Text)
+    ])
+
+  withProjection directory repo context "layer-b-proj" $ \database -> do
+    reviewConflicts <- query database
+      "SELECT operation,entity_id FROM conflicts WHERE entity_type='review' ORDER BY operation" []
+    assertEqual "missing-review mutations materialize explicit conflicts"
+      [ [SqlText "review.reopen", SqlText "missing-review-3"]
+      , [SqlText "review.reply", SqlText "missing-review-1"]
+      , [SqlText "review.resolve", SqlText "missing-review-2"]
+      ]
+      reviewConflicts
+    keptRefs <- query database
+      "SELECT entity_id FROM search_index WHERE entity_type='reference'" []
+    assertEqual "removing wildcard doc ID preserves unrelated reference index row"
+      [[SqlText "[\"doc\",\"doc_other\",\"references\",\"target-keep\"]"]]
+      keptRefs
+    -- Single canonical projection_revision key (no duplicate projection_refs)
+    rev <- projectionRevision database
+    assert "projectionRevision returns revision" (isJust rev)
+    dupRefs <- query database "SELECT value FROM metadata WHERE key='projection_refs'" []
+    assertEqual "duplicate projection_refs metadata key removed" [] dupRefs

@@ -27,7 +27,7 @@ module Gremlin.Web
 import Control.Applicative ((<|>))
 import Control.Concurrent (MVar, forkIO, modifyMVar, modifyMVar_, newMVar, readMVar,
   threadDelay, tryPutMVar, tryTakeMVar)
-import Control.Exception (IOException, bracket_, finally, throwIO, try)
+import Control.Exception (Handler (..), IOException, bracket_, catches, finally, throwIO, try)
 import Control.Monad (filterM, forever, mfilter, unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object,
   withObject, (.:), (.:?), (.=))
@@ -49,11 +49,16 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import qualified Data.Text.IO as TextIO
 import qualified Data.Text.Lazy as LazyText
 import qualified Data.Text.Lazy.Builder as Builder
 import Data.Time (UTCTime, defaultTimeLocale, diffUTCTime, formatTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
+import Gremlin.Anchors
+  ( AnchorCheckResult (..)
+  , checkSourceAnchor
+  , failingAnchorPaths
+  , issueAnchorsJson
+  )
 import Gremlin.Config
   ( ConfigEntry (..)
   , RepoConfig
@@ -69,14 +74,13 @@ import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), 
 import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
-  ( DataEvent
-  , dataEventActor
+  ( dataEventActor
   , dataEventId
   , dataEventPayload
   , decodeJsonStrict
   , rejectUnknownFields
   )
-import Gremlin.FileIndex (FileMention (..), clearRepoFileIndex, isRepoMarkdownPath, loadFileIndexStats,
+import Gremlin.FileIndex (FileMention (..), clearRepoFileIndex, loadFileIndexStats,
   loadRepoRefMatcher, queryFileMentions, refreshRepoFileIndexWithMatcher)
 import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), HealthReport (..),
   HealthSummary (..), WaitingOnUser (..), WhyDependency (..), WhyReport (..), analyzeHealth,
@@ -101,6 +105,12 @@ import Gremlin.Lease
   , leaseIssue
   , newLeaseCache
   , releaseIssue
+  )
+import Gremlin.PathSafety
+  ( ensureSafeSubdirectory
+  , isRepoMarkdownPath
+  , safeRepoMarkdown
+  , safeRepoMarkdownInRoot
   )
 import Gremlin.Projection (ensureProjection, loadVerifiedEvents, newEntityId)
 import Gremlin.Projection.Schema (initializeSchema)
@@ -134,10 +144,12 @@ import Gremlin.Trust
   )
 import Gremlin.Types
   ( ClaimState (..)
+  , GremlinError (..)
   , HealthSeverity (..)
   , Role (..)
   , VisibilityMode (..)
   , claimStateText
+  , errorCodeHttpStatus
   )
 import Gremlin.Watch
 import Gremlin.WebAssets (editorJavascript, editorStylesheet, gremlinIcon, katexFonts,
@@ -1182,16 +1194,15 @@ createIssueWebMutation selected csrfToken mutate request = do
                       , "title" .= issueTitle
                       , "body" .= issueBody
                       , "tags" .= tags
-                      , "anchors" .= webIssueAnchors issueBody
+                      , "anchors" .= issueAnchorsJson issueBody
                       , "created_at" .= now
                       , "repository_state" .= state
                       ] <> if rawStatus == "backlog"
                              then []
                              else ["schema" .= (2 :: Int), "status" .= rawStatus]
-                applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) (object payloadFields))
+                applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) (object payloadFields))
                 case applied of
-                  Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
-                    then ioeGetErrorString problem else show problem))
+                  Left (st, errMsg) -> failure st errMsg
                   Right () -> do
                     case mDepId of
                       Nothing -> pure (Right identifier)
@@ -1204,7 +1215,7 @@ createIssueWebMutation selected csrfToken mutate request = do
                               , "target" .= depId
                               , "updated_at" .= now
                               ]
-                        _ <- try (mutate (watchedRepository selected) (watchedIdentity selected) linkPayload) :: IO (Either IOException ())
+                        _ <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) linkPayload)
                         pure (Right identifier)
 
 decodeJsonBodyLimit :: FromJSON a => Int -> Request -> IO (Either (Status, Text) a)
@@ -1270,10 +1281,9 @@ createDocumentWebMutation selected csrfToken mutate request = do
                     , "tags" .= tags
                     , "updated_at" .= now
                     ]
-              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
               case applied of
-                Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
-                  then ioeGetErrorString problem else show problem))
+                Left (st, errMsg) -> failure st errMsg
                 Right () -> pure (Right identifier)
 
 getDocumentApi :: Database -> Text -> IO Response
@@ -1324,7 +1334,7 @@ saveDocumentApi selected csrfToken mutate identifier request = do
                         , "base_revision" .= docSaveBaseRevision
                         , "updated_at" .= now
                         ]
-                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                  applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
                   case applied of
                     Right () -> do
                       afterRows <- withLiveState selected $ \_ _ database _ _ ->
@@ -1337,7 +1347,7 @@ saveDocumentApi selected csrfToken mutate identifier request = do
                             , "updated_at" .= newUpdated
                             ])
                         _ -> jsonResponse status200 (object ["ok" .= True, "updated_at" .= now])
-                    Left (problem :: IOException) -> do
+                    Left (st, errMsg) -> do
                       latestRows <- withLiveState selected $ \_ _ database _ _ ->
                         query database "SELECT content,revision,updated_at FROM documents WHERE id=?" [SqlText identifier]
                       pure $ case latestRows of
@@ -1349,8 +1359,7 @@ saveDocumentApi selected csrfToken mutate identifier request = do
                                 , "current_content" .= latestContent
                                 , "updated_at" .= latestUpd
                                 ])
-                        _ -> jsonResponse status409 (object
-                          [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ])
+                        _ -> jsonResponse st (object ["error" .= errMsg])
             _ -> pure (jsonResponse status404 (object ["error" .= ("Document not found." :: Text)]))
 
 getFileApi :: Repository -> Maybe Text -> IO Response
@@ -1482,12 +1491,12 @@ saveIssueBodyApi selected csrfToken mutate identifier request = do
                         , "id" .= identifier
                         , "title" .= effectiveTitle
                         , "body" .= issueBodySaveBody
-                        , "anchors" .= webIssueAnchors issueBodySaveBody
+                        , "anchors" .= issueAnchorsJson issueBodySaveBody
                         , "status" .= currentStatus
                         , "base_revision" .= issueBodySaveBaseRevision
                         , "updated_at" .= now
                         ]
-                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                  applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
                   case applied of
                     Right () -> do
                       afterRows <- withLiveState selected $ \_ _ database _ _ ->
@@ -1501,7 +1510,7 @@ saveIssueBodyApi selected csrfToken mutate identifier request = do
                             , "updated_at" .= newUpdated
                             ])
                         _ -> jsonResponse status200 (object ["ok" .= True, "updated_at" .= now])
-                    Left (problem :: IOException) -> do
+                    Left (st, errMsg) -> do
                       latestRows <- withLiveState selected $ \_ _ database _ _ ->
                         query database "SELECT title,body,revision,updated_at FROM issues WHERE id=?" [SqlText identifier]
                       pure $ case latestRows of
@@ -1514,8 +1523,7 @@ saveIssueBodyApi selected csrfToken mutate identifier request = do
                                 , "current_body" .= latestBody
                                 , "updated_at" .= latestUpd
                                 ])
-                        _ -> jsonResponse status409 (object
-                          [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ])
+                        _ -> jsonResponse st (object ["error" .= errMsg])
             _ -> pure (jsonResponse status404 (object ["error" .= ("Issue not found." :: Text)]))
 
 linkUnlinkedMentionApi :: WatchedRepo -> Text -> WebMutation -> Request -> IO Response
@@ -1549,12 +1557,10 @@ linkUnlinkedMentionApi selected csrfToken mutate request = do
                         , "base_revision" .= currentRev
                         , "updated_at" .= now
                         ]
-                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                  applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
                   case applied of
                     Right () -> pure (jsonResponse status200 (object ["ok" .= True, "linked" .= True]))
-                    Left (problem :: IOException) ->
-                      pure (jsonResponse status409 (object
-                        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                    Left (st, errMsg) -> pure (jsonResponse st (object ["error" .= errMsg]))
             _ -> pure (jsonResponse status404 (object ["error" .= ("Source document not found." :: Text)]))
       | unlinkedLinkSourceKind == "issue" -> do
           rows <- withLiveState selected $ \_ _ database _ _ ->
@@ -1576,17 +1582,15 @@ linkUnlinkedMentionApi selected csrfToken mutate request = do
                             , "id" .= unlinkedLinkSourceId
                             , "title" .= currentTitle
                             , "body" .= nextBody
-                            , "anchors" .= webIssueAnchors nextBody
+                            , "anchors" .= issueAnchorsJson nextBody
                             , "status" .= currentStatus
                             , "base_revision" .= currentRev
                             , "updated_at" .= now
                             ]
-                      applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                      applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
                       case applied of
                         Right () -> pure (jsonResponse status200 (object ["ok" .= True, "linked" .= True]))
-                        Left (problem :: IOException) ->
-                          pure (jsonResponse status409 (object
-                            [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                        Left (st, errMsg) -> pure (jsonResponse st (object ["error" .= errMsg]))
             _ -> pure (jsonResponse status404 (object ["error" .= ("Source issue not found." :: Text)]))
       | otherwise ->
           pure (jsonResponse status400 (object ["error" .= ("Unsupported source kind." :: Text)]))
@@ -1702,7 +1706,7 @@ openMarginReviewApi selected csrfToken mutate request = do
                     , "body" .= cleanBody
                     , "created_at" .= now
                     ]
-              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
               case applied of
                 Right () -> do
                   items <- withLiveState selected $ \_ _ database _ _ ->
@@ -1713,9 +1717,8 @@ openMarginReviewApi selected csrfToken mutate request = do
                     , "short_id" .= Text.take 8 rid
                     , "reviews" .= items
                     ]))
-                Left (problem :: IOException) ->
-                  pure (jsonResponse status409 (object
-                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                Left (st, errMsg) ->
+                  pure (jsonResponse st (object ["error" .= errMsg]))
 
 replyMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
 replyMarginReviewApi selected csrfToken mutate reviewId request = do
@@ -1749,15 +1752,14 @@ replyMarginReviewApi selected csrfToken mutate reviewId request = do
                     , "body" .= Text.strip reviewReplyBody
                     , "created_at" .= now
                     ]
-              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
               case applied of
                 Right () -> do
                   items <- withLiveState selected $ \_ _ database _ _ ->
                     queryMarginReviewsJson database tkind tid
                   pure (jsonResponse status200 (object ["ok" .= True, "id" .= replyId, "reviews" .= items]))
-                Left (problem :: IOException) ->
-                  pure (jsonResponse status409 (object
-                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                Left (st, errMsg) ->
+                  pure (jsonResponse st (object ["error" .= errMsg]))
 
 resolveMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
 resolveMarginReviewApi selected csrfToken mutate reviewId request = do
@@ -1790,15 +1792,14 @@ resolveMarginReviewApi selected csrfToken mutate reviewId request = do
                     , "resolution_note" .= cleanNote
                     , "resolved_at" .= now
                     ]
-              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
               case applied of
                 Right () -> do
                   items <- withLiveState selected $ \_ _ database _ _ ->
                     queryMarginReviewsJson database tkind tid
                   pure (jsonResponse status200 (object ["ok" .= True, "status" .= ("resolved" :: Text), "reviews" .= items]))
-                Left (problem :: IOException) ->
-                  pure (jsonResponse status409 (object
-                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                Left (st, errMsg) ->
+                  pure (jsonResponse st (object ["error" .= errMsg]))
 
 reopenMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
 reopenMarginReviewApi selected csrfToken mutate reviewId request = do
@@ -1827,15 +1828,14 @@ reopenMarginReviewApi selected csrfToken mutate reviewId request = do
                     , "id" .= reviewId
                     , "reopened_at" .= now
                     ]
-              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
               case applied of
                 Right () -> do
                   items <- withLiveState selected $ \_ _ database _ _ ->
                     queryMarginReviewsJson database tkind tid
                   pure (jsonResponse status200 (object ["ok" .= True, "status" .= ("open" :: Text), "reviews" .= items]))
-                Left (problem :: IOException) ->
-                  pure (jsonResponse status409 (object
-                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                Left (st, errMsg) ->
+                  pure (jsonResponse st (object ["error" .= errMsg]))
 
 createIssueApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
 createIssueApi selected csrfToken mutate repositoryId request = do
@@ -1866,17 +1866,16 @@ createIssueApi selected csrfToken mutate repositoryId request = do
                         , "title" .= issueTitle
                         , "body" .= issueBody
                         , "tags" .= tags
-                        , "anchors" .= webIssueAnchors issueBody
+                        , "anchors" .= issueAnchorsJson issueBody
                         , "created_at" .= now
                         , "repository_state" .= state
                         ] <> if rawStatus == "backlog"
                                then []
                                else ["schema" .= (2 :: Int), "status" .= rawStatus]
-                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) (object payloadFields))
+                  applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) (object payloadFields))
                   case applied of
-                    Left (problem :: IOException) ->
-                      pure (jsonResponse status409 (object
-                        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                    Left (st, errMsg) ->
+                      pure (jsonResponse st (object ["error" .= errMsg]))
                     Right () ->
                       pure (jsonResponse status200 (object
                         [ "ok" .= True
@@ -1889,11 +1888,10 @@ createIssueApi selected csrfToken mutate repositoryId request = do
 
 getDocHistoryApi :: Repository -> TrustContext -> Text -> IO Response
 getDocHistoryApi repo context identifier = do
-  eventsResult <- try (loadVerifiedEvents repo context) :: IO (Either IOException [DataEvent])
+  eventsResult <- tryDomain (loadVerifiedEvents repo context)
   case eventsResult of
-    Left problem ->
-      pure (jsonResponse status500 (object
-        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+    Left (_, errMsg) ->
+      pure (jsonResponse status500 (object ["error" .= errMsg]))
     Right events -> do
       let revisions = reverse $ concatMap extractDocEvent events
       pure (jsonResponse status200 (object
@@ -1929,11 +1927,10 @@ getDocHistoryApi repo context identifier = do
 
 getIssueHistoryApi :: Repository -> TrustContext -> Text -> IO Response
 getIssueHistoryApi repo context identifier = do
-  eventsResult <- try (loadVerifiedEvents repo context) :: IO (Either IOException [DataEvent])
+  eventsResult <- tryDomain (loadVerifiedEvents repo context)
   case eventsResult of
-    Left problem ->
-      pure (jsonResponse status500 (object
-        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+    Left (_, errMsg) ->
+      pure (jsonResponse status500 (object ["error" .= errMsg]))
     Right events -> do
       let revisions = reverse $ concatMap extractIssueEvent events
       pure (jsonResponse status200 (object
@@ -1976,7 +1973,7 @@ getFileHistoryApi :: Repository -> Maybe Text -> IO Response
 getFileHistoryApi repo requestedPath = case requestedPath >>= normalizePortablePath of
   Nothing -> pure (jsonResponse status400 (object ["error" .= ("Missing or invalid file path." :: Text)]))
   Just path
-    | not (validRepositoryMarkdown path) ->
+    | not (isRepoMarkdownPath path) ->
         pure (jsonResponse status400 (object ["error" .= ("Only repository Markdown files support revision history." :: Text)]))
     | otherwise -> do
         logRes <- tryIOError (gitText repo ["log", "-n", "30", "--format=%H\x1f%aI\x1f%an\x1f%s", "--", Text.unpack path])
@@ -2005,7 +2002,7 @@ getFileRevisionApi :: Repository -> Maybe Text -> Maybe Text -> IO Response
 getFileRevisionApi repo requestedPath requestedSha =
   case (requestedPath >>= normalizePortablePath, Text.strip <$> requestedSha) of
     (Just path, Just sha)
-      | validRepositoryMarkdown path
+      | isRepoMarkdownPath path
       , Text.length sha >= 7 && Text.length sha <= 40 && Text.all isLowerHexChar sha -> do
           res <- readGitMarkdownBlob repo sha path
           case res of
@@ -2125,15 +2122,9 @@ uploadFileImageApi selected csrfToken repositoryId request = do
                         Nothing ->
                           pure (jsonResponse status422 (object ["error" .= ("Unsupported image format; use PNG, JPEG, GIF, or WebP." :: Text)]))
                         Just ext -> withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Exclusive $ \_ -> do
-                          let rootDir = repositoryRoot repo
-                              assetsDir = rootDir </> "assets"
-                              imagesDir = assetsDir </> "images"
-                          assetsSym <- doesDirectoryExist assetsDir >>= \e -> if e then pathIsSymbolicLink assetsDir else pure False
-                          imagesSym <- doesDirectoryExist imagesDir >>= \e -> if e then pathIsSymbolicLink imagesDir else pure False
-                          if assetsSym || imagesSym
-                            then pure (jsonResponse status403 (object ["error" .= ("Refusing to write images through a symbolic link." :: Text)]))
-                            else do
-                              createDirectoryIfMissing True imagesDir
+                          ensureSafeSubdirectory (repositoryRoot repo) ["assets", "images"] >>= \case
+                            Left dirErr -> pure (jsonResponse status403 (object ["error" .= dirErr]))
+                            Right imagesDir -> do
                               randId <- Text.take 8 <$> newEntityId
                               let rawName = fromMaybe "image" imageUploadFilename
                                   baseName = Text.pack (takeFileName (Text.unpack rawName))
@@ -2575,11 +2566,10 @@ issueWebMutation selected csrfToken mutate request = do
         }))
       outdated = "This page was out of date. Your text is kept below; submit it again."
       runPayload payload = do
-        applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+        applied <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) payload)
         case applied of
           Right () -> pure (Right (identifier, returnTo))
-          Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
-            then ioeGetErrorString problem else show problem))
+          Left (st, errMsg) -> failure st errMsg
   if LBS.length body > 65536
     then failure status413 "Responses are limited to 64 KiB."
     else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
@@ -2612,7 +2602,7 @@ issueWebMutation selected csrfToken mutate request = do
                   else do
                     let repo = watchedRepository selected
                         identity = watchedIdentity selected
-                    released <- try $
+                    released <- tryDomain $
                       withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Exclusive $ \_ -> do
                         context <- loadTrust repo identity
                         watchedValidation selected repo context
@@ -2620,8 +2610,7 @@ issueWebMutation selected csrfToken mutate request = do
                         invalidateRepositoryWatch (watchedFiles selected) False
                     case released of
                       Right () -> pure (Right (identifier, returnTo))
-                      Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
-                        then ioeGetErrorString problem else show problem))
+                      Left (st, errMsg) -> failure st errMsg
               Just "unarchive" ->
                 if not isArchived
                   then pure (Right (identifier, returnTo))
@@ -2674,10 +2663,9 @@ issueWebMutation selected csrfToken mutate request = do
                             , "base_revision" .= baseRevision
                             , "updated_at" .= now
                             ]
-                      appliedComment <- try (mutate (watchedRepository selected) (watchedIdentity selected) commentPayload)
+                      appliedComment <- tryDomain (mutate (watchedRepository selected) (watchedIdentity selected) commentPayload)
                       case appliedComment of
-                        Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
-                          then ioeGetErrorString problem else show problem))
+                        Left (st, errMsg) -> failure st errMsg
                         Right () -> runPayload editPayload
               Just "status" ->
                 case Text.strip <$> formField "status" fields of
@@ -2703,26 +2691,30 @@ issueWebMutation selected csrfToken mutate request = do
                       [ "operation" .= ("issue.edit" :: Text), "id" .= identifier
                       , "title" .= nextTitle
                       , "body" .= nextBody
-                      , "anchors" .= webIssueAnchors nextBody
+                      , "anchors" .= issueAnchorsJson nextBody
                       , "status" .= (Nothing :: Maybe Text)
                       , "base_revision" .= baseRevision
                       , "updated_at" .= now
                       ])
               Just "resolve" -> do
-                failures <- checkWebAnchors (watchedRepository selected) anchorRows
-                let forceResolve = formField "force" fields == Just "1"
-                    reason = mfilter (not . Text.null) (Text.strip <$> formField "reason" fields)
-                if not (null failures) && not forceResolve
-                  then failure status409 ("Source snippets still exist: " <> Text.intercalate ", " failures <>
-                    ". Update the source or force resolve with a reason.")
-                  else if forceResolve && maybe True Text.null reason
-                    then failure status422 "Provide a reason when force-resolving with failing source anchors."
-                    else runPayload (object
-                      [ "operation" .= ("issue.resolve" :: Text), "id" .= identifier
-                      , "base_revision" .= baseRevision, "updated_at" .= now
-                      , "force" .= forceResolve, "reason" .= reason
-                      , "failed_anchors" .= failures
-                      ])
+                let anchorPairs = [(p, s) | [SqlText p, SqlText s] <- anchorRows]
+                anchorCheck <- tryDomain (failingAnchorPaths (watchedRepository selected) anchorPairs)
+                case anchorCheck of
+                  Left (st, errMsg) -> failure st errMsg
+                  Right failures -> do
+                    let forceResolve = formField "force" fields == Just "1"
+                        reason = mfilter (not . Text.null) (Text.strip <$> formField "reason" fields)
+                    if not (null failures) && not forceResolve
+                      then failure status409 ("Source snippets still exist: " <> Text.intercalate ", " failures <>
+                        ". Update the source or force resolve with a reason.")
+                      else if forceResolve && maybe True Text.null reason
+                        then failure status422 "Provide a reason when force-resolving with failing source anchors."
+                        else runPayload (object
+                          [ "operation" .= ("issue.resolve" :: Text), "id" .= identifier
+                          , "base_revision" .= baseRevision, "updated_at" .= now
+                          , "force" .= forceResolve, "reason" .= reason
+                          , "failed_anchors" .= failures
+                          ])
               Just "reopen" ->
                 runPayload (object
                   [ "operation" .= ("issue.reopen" :: Text), "id" .= identifier
@@ -2816,70 +2808,23 @@ webRepositoryState repo = do
       Right value | not (Text.null value) -> Just value
       _ -> Nothing
 
-webIssueAnchors :: Text -> [Value]
-webIssueAnchors body =
-  [ object ["path" .= path, "snippet" .= snippet, "predicate" .= ("absent" :: Text)]
-  | (path, snippet) <- pairs
-  ]
- where
-  pairs = if null paragraphPairs then wholeBodyPair else paragraphPairs
-  paragraphPairs =
-    [ (path, snippet)
-    | paragraph <- Text.splitOn "\n\n" body
-    , Just path <- [markdownTarget paragraph]
-    , Just snippet <- [passageSnippet paragraph]
+tryDomain :: IO a -> IO (Either (Status, Text) a)
+tryDomain action =
+  (Right <$> action) `catches`
+    [ Handler (\(err :: GremlinError) ->
+        pure (Left (httpStatusFor (errorCodeHttpStatus (gremlinErrorCode err)), gremlinErrorMessage err)))
+    , Handler (\(problem :: IOException) ->
+        pure (Left (status409, Text.pack (if isUserError problem then ioeGetErrorString problem else show problem))))
     ]
-  wholeBodyPair = case (markdownTarget body, passageSnippet body) of
-    (Just path, Just snippet) -> [(path, snippet)]
-    _ -> []
-  markdownTarget paragraph = do
-    let (_, afterOpen) = Text.breakOn "](" paragraph
-    if Text.null afterOpen then Nothing else do
-      let target = Text.takeWhile (/= ')') (Text.drop 2 afterOpen)
-      if Text.null target || any (`Text.isPrefixOf` target) ["http://", "https://", "gremlin:/"]
-        then Nothing else Just target
-  passageSnippet paragraph = between "Passage: “" "”" paragraph <|> between "Passage: \"" "\"" paragraph
-  between begin end textValue =
-    let (_, found) = Text.breakOn begin textValue
-        remainder = Text.drop (Text.length begin) found
-        (result, closing) = Text.breakOn end remainder
-    in if Text.null found || Text.null result || Text.null closing then Nothing else Just result
-
-checkWebAnchors :: Repository -> [[SqlValue]] -> IO [Text]
-checkWebAnchors repo rows = fmap concat (traverse check rows)
  where
-  check [SqlText referencedPath, SqlText snippet] = do
-    present <- isAnchorSnippetPresent repo referencedPath snippet
-    pure [referencedPath | present]
-  check _ = pure []
-
-isAnchorSnippetPresent :: Repository -> Text -> Text -> IO Bool
-isAnchorSnippetPresent repo referencedPath snippet = do
-  let rawPath = stripAnchorLine (Text.takeWhile (/= '#') referencedPath)
-      parts = Text.splitOn "/" (Text.replace "\\" "/" rawPath)
-  if Text.null rawPath || "/" `Text.isPrefixOf` rawPath || "\\" `Text.isPrefixOf` rawPath ||
-      any (`elem` ["", ".", ".."]) parts
-    then pure False
-    else do
-      let absolute = repositoryRoot repo </> Text.unpack rawPath
-      exists <- doesFileExist absolute
-      if not exists
-        then pure False
-        else do
-          root <- canonicalizePath (repositoryRoot repo)
-          resolved <- canonicalizePath absolute
-          let relative = makeRelative root resolved
-          if isAbsolute relative || ".." `elem` Text.splitOn "/" (Text.replace "\\" "/" (Text.pack relative))
-            then pure False
-            else do
-              result <- tryIOError (TextIO.readFile absolute)
-              pure (either (const False) (snippet `Text.isInfixOf`) result)
- where
-  stripAnchorLine value = case Text.breakOnEnd ":" value of
-    ("", _) -> value
-    (prefix, suffix)
-      | not (Text.null suffix) && Text.all isDigit suffix -> Text.dropEnd 1 prefix
-      | otherwise -> value
+  httpStatusFor code = case code of
+    400 -> status400
+    403 -> status403
+    404 -> status404
+    409 -> status409
+    422 -> status422
+    503 -> status503
+    _ -> status500
 
 noRepositoriesPage :: IORef Revisions -> [WatchedRepo] -> IO Response
 noRepositoriesPage revisionRef repos = do
@@ -3384,13 +3329,15 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
     [SqlText identifier]
   anchorStatuses <- traverse (\case
     [SqlText p, SqlText s, SqlText predName] -> do
-      present <- if predName == "absent" then isAnchorSnippetPresent repo p s else pure False
-      pure (p, s, predName, present)
-    _ -> pure ("", "", "", False)) anchors
+      statusRes <- if predName == "absent"
+        then checkSourceAnchor repo p s
+        else pure AnchorSatisfied
+      pure (p, s, predName, statusRes)
+    _ -> pure ("", "", "", AnchorInvalid "invalid source-anchor projection")) anchors
   let claims = filter ((== identifier) . leaseIssue) leases
       pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
-      failingAnchorCount = length [() | (_, _, "absent", True) <- anchorStatuses]
+      failingAnchorCount = length [() | (_, _, "absent", res) <- anchorStatuses, res /= AnchorSatisfied]
   workspace0 <- loadWorkspace database leases refs markdown noFilters
   let commitTexts = case rows of
         [[_, _, SqlText body, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
@@ -4060,14 +4007,15 @@ triageSection csrf title body status archived claimed failingAnchors failure
     "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "status" <>
     hiddenField "status" nextSt <> "<button type='submit' class='btn-secondary'>" <> label <> "</button></form>"
 
-anchorStatusList :: [(Text, Text, Text, Bool)] -> Text
+anchorStatusList :: [(Text, Text, Text, AnchorCheckResult)] -> Text
 anchorStatusList rows = "<div class='anchor-list'>" <> foldMap anchor rows <> "</div>"
  where
-  anchor (path, snippet, predicate, stillPresent) =
+  anchor (path, snippet, predicate, checkRes) =
     let pill = if predicate == "absent"
-          then if stillPresent
-            then "<span class='anchor-state anchor-fail'>● Still present</span>"
-            else "<span class='anchor-state anchor-ok'>✓ Absent (satisfied)</span>"
+          then case checkRes of
+            AnchorSatisfied -> "<span class='anchor-state anchor-ok'>✓ Absent (satisfied)</span>"
+            AnchorStillPresent -> "<span class='anchor-state anchor-fail'>● Still present</span>"
+            AnchorInvalid err -> "<span class='anchor-state anchor-fail'>⚠ Invalid: " <> escape err <> "</span>"
           else "<span>must be " <> escape predicate <> "</span>"
     in "<article><header><code>" <> escape path <> "</code>" <> pill <> "</header><pre>" <>
        escape snippet <> "</pre></article>"
@@ -4272,7 +4220,7 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
   case normalizedRequest of
     Nothing -> pure (missing status404 "File not found"
       "No valid repository Markdown path was requested.")
-    Just path | not (validRepositoryMarkdown path) -> pure (missing status404 "File not found"
+    Just path | not (isRepoMarkdownPath path) -> pure (missing status404 "File not found"
       "Only Markdown files inside the repository can be shown.")
     Just path -> case (mfilter (not . Text.null) (Text.strip <$> requestedRef), mfilter (not . Text.null) (Text.strip <$> requestedWorktree)) of
       -- Explicit ?ref=<branch-or-commit>
@@ -4774,19 +4722,9 @@ repositoryMarkdownFiles repo = do
   case exitCode of
     ExitFailure _ -> pure []
     ExitSuccess -> filterM available
-      (filter validRepositoryMarkdown (Text.splitOn "\0" (Text.pack output)))
+      (filter isRepoMarkdownPath (Text.splitOn "\0" (Text.pack output)))
  where
-  available path = do
-    safeRepositoryMarkdownPath repo path
-
-validRepositoryMarkdown :: Text -> Bool
-validRepositoryMarkdown path =
-  let parts = Text.splitOn "/" path
-      extension = Text.toLower (Text.pack (takeExtension (Text.unpack path)))
-  in not (Text.null path) && not (isAbsolute (Text.unpack path)) &&
-    all (\part -> not (Text.null part) && part /= "." && part /= "..") parts &&
-    ".git" `notElem` parts && ".gremlin" `notElem` parts &&
-    extension `elem` [".md", ".markdown", ".mdown", ".mkd"]
+  available path = safeRepositoryMarkdownPath repo path
 
 data LinkedWorktree = LinkedWorktree
   { worktreeKey :: !Text
@@ -4822,24 +4760,10 @@ readRepositoryMarkdownInRoot rootDir path = do
   maxMarkdownBytes = 2 * 1024 * 1024
 
 safeRepositoryMarkdownPath :: Repository -> Text -> IO Bool
-safeRepositoryMarkdownPath repo = safeRepositoryMarkdownPathInRoot (repositoryRoot repo)
+safeRepositoryMarkdownPath = safeRepoMarkdown
 
 safeRepositoryMarkdownPathInRoot :: FilePath -> Text -> IO Bool
-safeRepositoryMarkdownPathInRoot rootDir path
-  | not (validRepositoryMarkdown path) = pure False
-  | otherwise = do
-      let candidate = rootDir </> Text.unpack path
-      exists <- doesFileExist candidate
-      if not exists then pure False else do
-        let components = drop 1 (scanl (</>) rootDir
-              (map Text.unpack (Text.splitOn "/" path)))
-        symbolic <- or <$> mapM pathIsSymbolicLink components
-        root <- canonicalizePath rootDir
-        resolved <- canonicalizePath candidate
-        let relative = Text.replace "\\" "/" (Text.pack (makeRelative root resolved))
-            parts = Text.splitOn "/" relative
-        pure (not symbolic && not (isAbsolute (Text.unpack relative)) &&
-          not (".." `elem` parts) && ".git" `notElem` parts && ".gremlin" `notElem` parts)
+safeRepositoryMarkdownPathInRoot = safeRepoMarkdownInRoot
 
 listLinkedWorktrees :: Repository -> IO [LinkedWorktree]
 listLinkedWorktrees repo = do
@@ -4938,7 +4862,7 @@ findPathInGitHistory repo normPath = do
                 ("D" : oldP : _) -> oldP == normPath
                 _ -> False) statusLines
           case renameTarget of
-            Just newPath | validRepositoryMarkdown newPath ->
+            Just newPath | isRepoMarkdownPath newPath ->
               pure (Just (HistoryRenamed sha date subject newPath))
             _ | wasDeleted -> case Text.words parentsText of
                 (parentSha : _) -> do
@@ -5100,7 +5024,7 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
           Left _ -> pure (jsonResponse status404 (object ["error" .= ("not_found" :: Text)]))
 
   (Just "file", Just rawPath) -> case normalizePortablePath rawPath of
-    Just normPath | validRepositoryMarkdown normPath -> do
+    Just normPath | isRepoMarkdownPath normPath -> do
       let tracked = normPath `elem` markdown
       onDisk <- if tracked then pure True else safeRepositoryMarkdownPath repo normPath
       if onDisk
@@ -7296,7 +7220,7 @@ workspaceMarkdownLink workspace basePath = MarkdownLinkResolver
     in if Text.null rawPath || "gremlin:/" `Text.isPrefixOf` rawPath || isJust (resolve target)
          then Nothing
          else case resolveMarkdownPath basePath rawPath of
-           Just path | validRepositoryMarkdown path ->
+           Just path | isRepoMarkdownPath path ->
              Just ("/file?path=" <> urlComponent path <> suffix, path)
            _ -> Nothing
 
@@ -7333,7 +7257,7 @@ extractMarkdownCandidates text =
   , not (isExternalLink rawPath)
   , isMarkdownPath rawPath
   , Just norm <- [normalizePortablePath rawPath]
-  , validRepositoryMarkdown norm
+  , isRepoMarkdownPath norm
   ]
  where
   splitDelims tok = Text.split (\c -> c `elem` ("()[]<>\"'`,;" :: String)) tok

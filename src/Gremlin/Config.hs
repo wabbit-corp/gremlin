@@ -45,7 +45,8 @@ import qualified Data.Text.Encoding as TextEncoding
 import Gremlin.Database (Database, SqlValue (..), query)
 import Gremlin.Event (decodeJsonStrict)
 import Gremlin.Types
-  ( HealthOnMutation (..)
+  ( ErrorCode (..)
+  , HealthOnMutation (..)
   , IssueStatus (..)
   , MessageFormat (..)
   , RelationKind (..)
@@ -53,6 +54,7 @@ import Gremlin.Types
   , isUserWaitIssueStatus
   , issueStatusText
   , parseIssueStatus
+  , throwGremlinError
   )
 import Text.Read (readMaybe)
 
@@ -307,15 +309,15 @@ loadRepoConfig :: Database -> IO RepoConfig
 loadRepoConfig database = do
   rows <- query database "SELECT key,key_version,value FROM settings ORDER BY key" []
   cfg <- foldM applyRow defaultRepoConfig rows
-  either (ioError . userError . Text.unpack) (const (pure cfg)) (validateConfigCombination cfg)
+  either (throwGremlinError ErrValidation) (const (pure cfg)) (validateConfigCombination cfg)
  where
   applyRow cfg [SqlText rawKey, SqlInteger version, SqlText encoded] = do
-    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
-    val <- either (ioError . userError) pure
+    key <- either (throwGremlinError ErrValidation) pure (parseConfigKey rawKey)
+    val <- either (throwGremlinError ErrValidation . Text.pack) pure
       (decodeJsonStrict (TextEncoding.encodeUtf8 encoded) :: Either String Value)
-    either (ioError . userError . Text.unpack) pure
+    either (throwGremlinError ErrValidation) pure
       (applyConfigSetting key (fromIntegral version) val cfg)
-  applyRow _ _ = ioError (userError "invalid settings projection")
+  applyRow _ _ = throwGremlinError ErrInternal "invalid settings projection"
 
 loadSettingRevision :: Database -> ConfigKey -> IO (Maybe Text)
 loadSettingRevision database key = do
@@ -323,7 +325,7 @@ loadSettingRevision database key = do
   case rows of
     [] -> pure Nothing
     [[SqlText revision]] -> pure (Just revision)
-    _ -> ioError (userError ("invalid settings projection for key: " <> Text.unpack (configKeyText key)))
+    _ -> throwGremlinError ErrInternal ("invalid settings projection for key: " <> configKeyText key)
 
 loadConfigEntries :: Database -> IO [ConfigEntry]
 loadConfigEntries database = do
@@ -344,9 +346,9 @@ loadConfigEntries database = do
     ]
  where
   parseRow [SqlText rawKey, SqlInteger version, SqlText updatedAt] = do
-    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    key <- either (throwGremlinError ErrValidation) pure (parseConfigKey rawKey)
     pure (key, (fromIntegral version, updatedAt))
-  parseRow _ = ioError (userError "invalid settings projection")
+  parseRow _ = throwGremlinError ErrInternal "invalid settings projection"
 
 resolveRelationKind :: RepoConfig -> Text -> Either Text RelationKind
 resolveRelationKind cfg raw =

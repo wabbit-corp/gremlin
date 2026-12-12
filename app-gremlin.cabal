@@ -45,6 +45,7 @@ library
   import: warnings
   hs-source-dirs: src
   exposed-modules:
+      Gremlin.Anchors
       Gremlin.App
       Gremlin.CLI
       Gremlin.CLI.Types
@@ -57,6 +58,7 @@ library
       Gremlin.Health
       Gremlin.Identity
       Gremlin.Lease
+      Gremlin.PathSafety
       Gremlin.Projection
       Gremlin.Projection.Schema
       Gremlin.Repository

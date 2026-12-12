@@ -28,17 +28,16 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Time.Clock.POSIX (getPOSIXTime, utcTimeToPOSIXSeconds)
 import Gremlin.Database (Database, SqlValue (..), execute, query, withDatabase, withReadOnlyDatabase)
+import Gremlin.PathSafety (isRepoMarkdownPath, safeRepoFile)
 import Gremlin.Repository (Repository (..), gitText)
 import System.Directory
-  ( canonicalizePath
-  , createDirectoryIfMissing
+  ( createDirectoryIfMissing
   , doesFileExist
   , getFileSize
   , getModificationTime
-  , pathIsSymbolicLink
   )
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), isAbsolute, makeRelative, takeDirectory, takeExtension, takeFileName)
+import System.FilePath ((</>), isAbsolute, takeDirectory, takeExtension, takeFileName)
 import System.IO (IOMode (ReadMode), hFileSize, withBinaryFile)
 import System.IO.Error (tryIOError)
 import System.Process (readProcessWithExitCode)
@@ -123,11 +122,6 @@ loadRepoRefMatcher repo database = do
     , matcherDocPaths = docPaths
     , matcherCommits = commitMap
     }
-
-isRepoMarkdownPath :: Text -> Bool
-isRepoMarkdownPath path =
-  Text.toLower (Text.pack (takeExtension (Text.unpack path)))
-    `elem` [".md", ".markdown", ".mdown", ".mkd"]
 
 -- Tier 1: prose & docs (prioritized first)
 -- Tier 2: source code & config
@@ -469,7 +463,7 @@ scanSingleRepoFile :: Repository -> RepoRefMatcher -> Text -> Int64 -> IO [Menti
 scanSingleRepoFile repo matcher path sizeBytes
   | fromIntegral sizeBytes > maxIndexedFileBytes = pure []
   | otherwise = do
-      safe <- safeRepoPath repo path
+      safe <- safeRepoFile repo path
       if not safe then pure [] else do
         let fullPath = repositoryRoot repo </> Text.unpack path
         readRes <- tryIOError $ withBinaryFile fullPath ReadMode $ \handle -> do
@@ -484,24 +478,3 @@ scanSingleRepoFile repo matcher path sizeBytes
         pure $ case readRes of
           Right (Just txt) -> scanTextMentions matcher txt
           _ -> []
-
-safeRepoPath :: Repository -> Text -> IO Bool
-safeRepoPath repo path = do
-  let parts = Text.splitOn "/" path
-  if Text.null path || isAbsolute (Text.unpack path) ||
-     any (\p -> Text.null p || p == "." || p == ".." || p == ".git" || p == ".gremlin") parts
-    then pure False
-    else do
-      let candidate = repositoryRoot repo </> Text.unpack path
-      exists <- doesFileExist candidate
-      if not exists then pure False else do
-        res <- tryIOError $ do
-          let components = drop 1 (scanl (</>) (repositoryRoot repo) (map Text.unpack parts))
-          symbolic <- or <$> mapM pathIsSymbolicLink components
-          root <- canonicalizePath (repositoryRoot repo)
-          resolved <- canonicalizePath candidate
-          let relative = Text.replace "\\" "/" (Text.pack (makeRelative root resolved))
-              relParts = Text.splitOn "/" relative
-          pure (not symbolic && not (isAbsolute (Text.unpack relative)) &&
-            not (".." `elem` relParts) && ".git" `notElem` relParts && ".gremlin" `notElem` relParts)
-        pure (either (const False) id res)

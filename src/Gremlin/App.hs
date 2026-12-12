@@ -4,7 +4,7 @@ module Gremlin.App
 
 import Control.Concurrent (threadDelay)
 import Control.Applicative ((<|>))
-import Control.Exception (Exception, IOException, bracket, catch, finally, onException, throwIO, try)
+import Control.Exception (Exception, Handler (..), IOException, bracket, catch, catches, finally, onException, throwIO, try)
 import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), Value, object, withObject, (.:), (.:?), (.!=), (.=))
 import qualified Data.Aeson as Aeson
@@ -27,6 +27,13 @@ import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as TextIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime,
   getCurrentTime, parseTimeM)
+import Gremlin.Anchors
+  ( SourceAnchor (..)
+  , extractIssueAnchors
+  , failingAnchorPaths
+  , issueAnchorsJson
+  , validateSourceReference
+  )
 import Gremlin.Config
 import Gremlin.Crypto
   ( AssociatedData (..)
@@ -44,6 +51,7 @@ import Gremlin.Event (canonicalJson, decodeJsonStrict, decodeSignedDocument, sig
 import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
+import Gremlin.PathSafety (portableAbsolutePath)
 import Gremlin.Projection
 import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
@@ -70,8 +78,6 @@ import System.Directory
   )
 import System.FileLock (SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile, withFileLock)
 import System.FilePath ((</>), isAbsolute, makeRelative, normalise, takeDirectory)
-import qualified System.FilePath.Posix as PosixPath
-import qualified System.FilePath.Windows as WindowsPath
 import System.IO (hIsTerminalDevice, stderr, stdin)
 import System.IO.Error (ioeGetErrorString)
 import System.Process (callProcess)
@@ -191,13 +197,13 @@ runGremlin (GremlinRequest options command) = do
   let env = AppEnv options formatRef
       handle failure = emitError env failure >> pure (exitCodeFor failure)
       handleRefused (HealthRefused findings) = emitHealthRefused env findings >> pure 6
-  ((((dispatch env command >> pure 0)
-    `catch` \(_ :: DoctorFailure) -> pure 5)
-    `catch` \(_ :: HealthCheckFailure) -> pure 1)
-    `catch` handleRefused)
-    `catch` \(ioFailure :: IOException) ->
-      handle (classifyFailure (Text.pack (ioeGetErrorString ioFailure)))
-    `catch` \(gremlinFailure :: GremlinError) -> handle gremlinFailure
+  (dispatch env command >> pure 0) `catches`
+    [ Handler (\(_ :: DoctorFailure) -> pure 5)
+    , Handler (\(_ :: HealthCheckFailure) -> pure 1)
+    , Handler handleRefused
+    , Handler (\(gremlinFailure :: GremlinError) -> handle gremlinFailure)
+    , Handler (\(ioFailure :: IOException) -> handle (classifyFailure (Text.pack (ioeGetErrorString ioFailure))))
+    ]
 
 classifyFailure :: Text -> GremlinError
 classifyFailure message = GremlinError code message hint
@@ -218,18 +224,14 @@ classifyFailure message = GremlinError code message hint
     | otherwise = ErrInternal
   hint
     | compoundIssue = Just "Split independent concerns with `gremlin issue batch`, or use --allow-compound --reason TEXT for one intentionally structured issue."
-    | otherwise = case code of
-        ErrNotInitialized -> Just "Run `gremlin init` here, or pull an established Gremlin workspace."
-        ErrNotRepository -> Just "Run Gremlin inside a Git repository, pass --repo PATH, or set GREMLIN_REPO."
-        ErrBusy -> Just "Retry after the current local writer finishes, or increase --lock-timeout."
-        ErrClaimUnavailable -> Just "Choose another result from `gremlin issue ready`, or omit ISSUE from `gremlin issue claim` to select available work atomically."
-        ErrClaimContested -> Just "Inspect `gremlin status`; only the deterministic winning claimant should continue this issue."
-        ErrTrust -> Just "Run `gremlin doctor` and inspect the trust or rollback state before changing it."
-        ErrConflict -> Just "Inspect `gremlin doctor` and the affected records before reconciling concurrent work."
-        ErrValidation -> Just "Correct the indicated input and retry; no canonical mutation was kept."
-        ErrNotFound -> Just "Inspect `gremlin status` or `gremlin grep` to locate the target record."
-        ErrFeatureDisabled -> Just "Inspect `gremlin config list` to enable the requested feature."
-        ErrInternal -> Just "Run `gremlin doctor`; the canonical refs remain the source of truth."
+    | otherwise = defaultErrorHint code
+
+tryGremlinOrIO :: IO a -> IO (Either (Either GremlinError IOException) a)
+tryGremlinOrIO action =
+  (Right <$> action) `catches`
+    [ Handler (\(err :: GremlinError) -> pure (Left (Left err)))
+    , Handler (\(err :: IOException) -> pure (Left (Right err)))
+    ]
 
 exitCodeFor :: GremlinError -> Int
 exitCodeFor = errorCodeExitCode . gremlinErrorCode
@@ -1762,10 +1764,8 @@ runExport env format output = withContext env $ \repo _ context database -> do
   issues <- query database "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at FROM issues WHERE removed_at IS NULL ORDER BY created_at,id" []
   docs <- query database "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents ORDER BY path" []
   secrets <- query database "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" []
-  projection <- query database "SELECT value FROM metadata WHERE key='projection_revision'" []
-  let projectionRevision = case projection of
-        [[SqlText value]] -> value
-        _ -> ""
+  projection <- projectionRevision database
+  let currentRevision = fromMaybe "" projection
   rendered <- case format of
     OutputJson -> do
       (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, allLeases, impacts) <-
@@ -1779,7 +1779,7 @@ runExport env format output = withContext env $ \repo _ context database -> do
         [ "format" .= (1 :: Int)
         , "repository_id" .= trustStateRepository (trustContextState context)
         , "trust_head" .= trustStateId (trustContextState context)
-        , "projection_revision" .= projectionRevision
+        , "projection_revision" .= currentRevision
         , "secret_policy" .= ("metadata-only" :: Text)
         , "issues" .= enrichedIssues
         , "documents" .= rowsJson ["id", "path", "title", "content", "updated_at"] docs
@@ -1928,8 +1928,7 @@ withTrustMutation env action = withRepositoryLock env $ \repo -> do
     let rollback = do
           restoreRefs repoWithReplica originals
           oldContext <- loadTrust repoWithReplica identity
-          void (rebuildCacheAtomically repoWithReplica oldContext)
-            `catch` \(_ :: IOException) -> pure ()
+          void (tryGremlinOrIO (rebuildCacheAtomically repoWithReplica oldContext))
           removeIfPresent (governancePendingPath path)
     (updated, result) <- action repoWithReplica identity context `onException` rollback
     writeGovernanceHeadAt path updated
@@ -2011,14 +2010,16 @@ withUsableCache repo context action = do
           void (ensureProjection repo context database)
           writeIORef enteredAction True
           action database
-  result <- try openAndUse
+  result <- tryGremlinOrIO openAndUse
   case result of
     Right value -> pure value
-    Left (failure :: IOException) -> do
+    Left failure -> do
       entered <- readIORef enteredAction
-      if entered then throwIO failure else do
-        void (rebuildCacheAtomically repo context)
-        openAndUse
+      if entered
+        then either throwIO throwIO failure
+        else do
+          void (rebuildCacheAtomically repo context)
+          openAndUse
 
 rebuildCacheAtomically :: Repository -> TrustContext -> IO Int
 rebuildCacheAtomically repo context = do
@@ -2075,7 +2076,7 @@ appendAndRefreshChecked repo identity context database payload check = do
       restoreRefs repo originals
       -- Restore the disposable cache when possible, but preserve the original
       -- exception if rebuilding the previous state also fails.
-      refresh repo context database `catch` \(_ :: IOException) -> pure ()
+      void (tryGremlinOrIO (refresh repo context database))
 
 webMutation :: GlobalOptions -> Repository -> Identity -> Value -> IO ()
 webMutation options repo identity payload = do
@@ -2410,7 +2411,8 @@ normalizeIssueBody repo body = do
     ("issue contains an absolute or traversing path outside this repository: " <>
       Text.unpack (Text.intercalate ", " unsafePaths) <>
       "; use normalized repository-relative paths, and use non-path identifiers for agents or other logical names"))
-  forM_ (issueAnchorPairs normalized) $ \(path, _) -> validateSourceReference repo path
+  forM_ (extractIssueAnchors normalized) $ \anchor ->
+    validateSourceReference repo (sourceAnchorPath anchor)
   pure normalized
  where
   traversesParent path = ".." `elem` Text.splitOn "/" (Text.replace "\\" "/" path)
@@ -2455,85 +2457,16 @@ looksCompound body = length issueHeadings > 1 || length issueLines > 1
       Text.length line < 240
 
 issueAnchors :: Text -> [Value]
-issueAnchors = map toValue . issueAnchorPairs
- where
-  toValue (path, snippet) =
-    object ["path" .= path, "snippet" .= snippet, "predicate" .= ("absent" :: Text)]
+issueAnchors = issueAnchorsJson
 
-issueAnchorPairs :: Text -> [(Text, Text)]
-issueAnchorPairs body = if null paragraphPairs then wholeBodyPair else paragraphPairs
- where
-  paragraphPairs =
-    [ (path, snippet)
-    | paragraph <- Text.splitOn "\n\n" body
-    , Just path <- [markdownTarget paragraph]
-    , Just snippet <- [passageSnippet paragraph]
-    ]
-  wholeBodyPair = case (markdownTarget body, passageSnippet body) of
-    (Just path, Just snippet) -> [(path, snippet)]
-    _ -> []
-  markdownTarget paragraph = do
-    let (_, afterOpen) = Text.breakOn "](" paragraph
-    if Text.null afterOpen then Nothing else do
-      let target = Text.takeWhile (/= ')') (Text.drop 2 afterOpen)
-      if Text.null target || any (`Text.isPrefixOf` target) ["http://", "https://", "gremlin:/"]
-        then Nothing else Just target
-  passageSnippet paragraph = smartQuote <|> asciiQuote
-   where
-    smartQuote = between "Passage: “" "”" paragraph
-    asciiQuote = between "Passage: \"" "\"" paragraph
-  between begin end textValue =
-    let (_, found) = Text.breakOn begin textValue
-        remainder = Text.drop (Text.length begin) found
-        (result, closing) = Text.breakOn end remainder
-    in if Text.null found || Text.null result || Text.null closing then Nothing else Just result
 failingAnchors :: Repository -> Database -> Text -> IO [Text]
 failingAnchors repo database identifier = do
   rows <- query database "SELECT path,snippet FROM issue_anchors WHERE issue_id=? AND predicate='absent'" [SqlText identifier]
-  fmap concat $ traverse check rows
+  pairs <- traverse parseRow rows
+  failingAnchorPaths repo pairs
  where
-  check [SqlText referencedPath, SqlText snippet] = do
-    validateSourceReference repo referencedPath
-    let path = sourcePath referencedPath
-        absolute = repositoryRoot repo </> Text.unpack path
-    exists <- doesFileExist absolute
-    if not exists then pure [] else do
-      content <- TextIO.readFile absolute
-      pure [referencedPath | snippet `Text.isInfixOf` content]
-  check _ = ioError (userError "invalid source-anchor projection")
-
-validateSourceReference :: Repository -> Text -> IO ()
-validateSourceReference repo reference = do
-  let path = sourcePath reference
-      parts = Text.splitOn "/" (Text.replace "\\" "/" path)
-  when (portableAbsolutePath path || any (`elem` ["", ".", ".."]) parts) $
-    ioError (userError ("unsafe source-anchor path: " <> Text.unpack reference))
-  let absolute = repositoryRoot repo </> Text.unpack path
-  exists <- doesFileExist absolute
-  when exists $ do
-    root <- canonicalizePath (repositoryRoot repo)
-    resolved <- canonicalizePath absolute
-    let relative = makeRelative root resolved
-    when (isAbsolute relative || ".." `elem` Text.splitOn "/" (Text.replace "\\" "/" (Text.pack relative))) $
-      ioError (userError ("source anchor escapes the repository through a symlink: " <> Text.unpack reference))
-
-sourcePath :: Text -> Text
-sourcePath = stripLine . Text.takeWhile (/= '#')
- where
-  stripLine value = case Text.breakOnEnd ":" value of
-    (prefix, suffix)
-      | not (Text.null prefix) && validLineSuffix suffix -> Text.dropEnd 1 prefix
-    _ -> value
-  validLineSuffix suffix = case Text.splitOn "-" suffix of
-    [line] -> digits line
-    [firstLine, lastLine] -> digits firstLine && digits lastLine
-    _ -> False
-  digits value = not (Text.null value) && Text.all isDigit value
-
-portableAbsolutePath :: Text -> Bool
-portableAbsolutePath value =
-  let stripped = Text.strip value
-  in PosixPath.isAbsolute (Text.unpack stripped) || WindowsPath.isAbsolute (Text.unpack stripped)
+  parseRow [SqlText referencedPath, SqlText snippet] = pure (referencedPath, snippet)
+  parseRow _ = throwGremlinError ErrInternal "invalid source-anchor projection"
 
 candidatePaths :: Text -> [Text]
 candidatePaths body =
@@ -3110,8 +3043,8 @@ validateReachabilityCache repo context anchored = do
     Just cache
       | rollbackReachabilityAnchor cache == expected
       , map fst (rollbackReachabilityEvents cache) == rollbackAnchorData anchored -> do
-          checked <- try (verifyReachabilityCache repo cache)
-          pure (either (const False) id (checked :: Either IOException Bool))
+          checked <- tryGremlinOrIO (verifyReachabilityCache repo cache)
+          pure (either (const False) id checked)
     _ -> pure False
 
 verifyReachabilityCache :: Repository -> RollbackReachability -> IO Bool

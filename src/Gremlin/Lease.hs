@@ -80,7 +80,7 @@ import Gremlin.Trust
   , trustViewState
   , trustViewStates
   )
-import Gremlin.Types (ClaimState (..))
+import Gremlin.Types (ClaimState (..), ErrorCode (..), throwGremlinError)
 
 data Lease = Lease
   { leaseId :: !Text
@@ -179,7 +179,7 @@ liveLeases view leases = do
   -- Keep the time-dependent validation live even for cached objects (for
   -- example, after the host clock is moved backwards).
   unless (all ((<= addUTCTime 300 now) . leaseIssuedAt) leases) $
-    ioError (userError "lease issue time is implausibly far in the future")
+    throwGremlinError ErrValidation "lease issue time is implausibly far in the future"
   let currentMembers = trustStateMembers (trustViewState view)
   pure [lease | lease <- leases, not (leaseReleased lease), leaseExpiresAt lease > now,
     Map.member (leaseFingerprint lease) currentMembers]
@@ -203,7 +203,7 @@ claimIssue repo view identity agentId issueId durationSeconds = do
   ensureViewWriterCompatible view
   validateClaimIdentity agentId issueId
   unless (durationSeconds > 0 && durationSeconds <= 86400) $
-    ioError (userError "claim duration must be between 1 second and 24 hours")
+    throwGremlinError ErrValidation "claim duration must be between 1 second and 24 hours"
   now <- getCurrentTime
   leases <- activeLeases repo view
   let fingerprint = publicIdentityFingerprint (identityPublic identity)
@@ -216,12 +216,13 @@ claimIssue repo view identity agentId issueId durationSeconds = do
       let winner = minimumBy (comparing (\lease -> (leaseFingerprint lease, leaseAgentId lease)))
             (own <> competing)
       unless ((leaseFingerprint winner, leaseAgentId winner) == (fingerprint, agentId)) $
-        ioError (userError ("claim is contested; the deterministic winner is " <>
-          Text.unpack (leaseAgentId winner)))
+        throwGremlinError ErrClaimContested
+          ("claim is contested; the deterministic winner is " <> leaseAgentId winner)
     competingLease : _ -> do
       let winner = minimumBy (comparing (\lease -> (leaseFingerprint lease, leaseAgentId lease)))
             (competingLease : drop 1 competing)
-      ioError (userError ("issue is already claimed by " <> Text.unpack (leaseAgentId winner)))
+      throwGremlinError ErrClaimUnavailable
+        ("issue is already claimed by " <> leaseAgentId winner)
     [] -> pure ()
   refName <- leaseRef issueId fingerprint agentId
   previous <- currentLeaseAt repo view refName
@@ -249,7 +250,7 @@ releaseIssue repo view identity agentId issueId = do
       state = trustViewState view
   refName <- leaseRef issueId fingerprint agentId
   previous <- currentLeaseAt repo view refName >>= maybe
-    (ioError (userError "this agent does not hold a claim on the issue")) pure
+    (throwGremlinError ErrValidation "this agent does not hold a claim on the issue") pure
   let wire = LeaseWire
         { wireRepository = trustStateRepository state
         , wireIssue = issueId
@@ -273,21 +274,21 @@ compareLeaseRefDocuments refName localBytes remoteBytes = do
   expectedLocal <- leaseRef (wireIssue localWire) (wireFingerprint localWire) (wireAgentId localWire)
   expectedRemote <- leaseRef (wireIssue remoteWire) (wireFingerprint remoteWire) (wireAgentId remoteWire)
   unless (expectedLocal == refName && expectedRemote == refName) $
-    ioError (userError ("lease ref path does not match its claimant and issue: " <> Text.unpack refName))
+    throwGremlinError ErrTrust ("lease ref path does not match its claimant and issue: " <> refName)
   pure $ case compare (wireCounter remoteWire) (wireCounter localWire) of
     GT -> TakeRemote
     LT -> KeepLocal
     EQ -> DivergentRef
  where
   decodeWire bytes = do
-    document <- either (ioError . userError) pure (decodeSignedDocument bytes)
-    either (ioError . userError) pure
+    document <- either (throwGremlinError ErrValidation . Text.pack) pure (decodeSignedDocument bytes)
+    either (throwGremlinError ErrValidation . Text.pack) pure
       (AesonTypes.parseEither parseJSON (signedDocumentValue document))
 
 validateClaimIdentity :: Text -> Text -> IO ()
 validateClaimIdentity agentId issueId = do
   unless (not (Text.null (Text.strip agentId))) $
-    ioError (userError "lease agent ID must not be empty")
+    throwGremlinError ErrValidation "lease agent ID must not be empty"
   validateLeaseIssueId issueId
 
 validateLeaseIssueId :: Text -> IO ()
@@ -296,7 +297,7 @@ validateLeaseIssueId issueId = do
   unless (not (Text.null stripped) && stripped == issueId &&
       not (".." `Text.isInfixOf` issueId) &&
       not (Text.any invalidChar issueId)) $
-    ioError (userError "lease issue ID is invalid")
+    throwGremlinError ErrValidation "lease issue ID is invalid"
  where
   invalidChar c = c == '/' || c == '\\' || c == ':' || isControl c || isSpace c
 
@@ -306,7 +307,7 @@ currentLeaseAt repo view refName = do
   case documents of
     [] -> pure Nothing
     [(actualRef, _, bytes)] -> Just <$> validateLease view actualRef bytes
-    _ -> ioError (userError "multiple refs matched one lease")
+    _ -> throwGremlinError ErrConflict "multiple refs matched one lease"
 
 writeLease :: Repository -> Identity -> Text -> LeaseWire -> IO Lease
 writeLease repo identity refName wire = do
@@ -316,35 +317,35 @@ writeLease repo identity refName wire = do
 
 validateLease :: TrustVerificationView -> Text -> BS.ByteString -> IO Lease
 validateLease view refName bytes = do
-  document <- either (ioError . userError) pure (decodeSignedDocument bytes)
-  wire <- either (ioError . userError) pure
+  document <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeSignedDocument bytes)
+  wire <- either (throwGremlinError ErrTrust . Text.pack) pure
     (AesonTypes.parseEither parseJSON (signedDocumentValue document))
   unless (wireRepository wire == trustStateRepository (trustViewState view))
-    (ioError (userError "lease belongs to another repository"))
-  state <- maybe (ioError (userError "lease refers to an unknown trust state")) pure
+    (throwGremlinError ErrTrust "lease belongs to another repository")
+  state <- maybe (throwGremlinError ErrTrust "lease refers to an unknown trust state") pure
     (Map.lookup (wireTrust wire) (trustViewStates view))
   unless (trustStateProtocol state == trustStateProtocol (trustViewState view)) $
-    ioError (userError "lease uses an obsolete repository protocol")
-  member <- maybe (ioError (userError "lease signer was not trusted at its trust state")) pure
+    throwGremlinError ErrTrust "lease uses an obsolete repository protocol"
+  member <- maybe (throwGremlinError ErrTrust "lease signer was not trusted at its trust state") pure
     (Map.lookup (wireFingerprint wire) (trustStateMembers state))
   public <- parsePublicIdentityText (trustMemberPublicKey member)
-    >>= either (ioError . userError) pure
+    >>= either (throwGremlinError ErrTrust . Text.pack) pure
   valid <- verifyDocument public DomainLease document
-  unless valid (ioError (userError "invalid lease signature"))
+  unless valid (throwGremlinError ErrTrust "invalid lease signature")
   lease <- wireToLease document wire
   validateLeaseIssueId (leaseIssue lease)
   expectedRef <- leaseRef (leaseIssue lease) (leaseFingerprint lease) (leaseAgentId lease)
   unless (refName == expectedRef) $
-    ioError (userError "lease ref path does not match its signed claimant and issue")
+    throwGremlinError ErrTrust "lease ref path does not match its signed claimant and issue"
   now <- getCurrentTime
   unless (not (Text.null (Text.strip (leaseAgentId lease)))) $
-    ioError (userError "lease agent ID must not be empty")
-  unless (leaseCounter lease >= 0) (ioError (userError "lease counter must not be negative"))
+    throwGremlinError ErrValidation "lease agent ID must not be empty"
+  unless (leaseCounter lease >= 0) (throwGremlinError ErrValidation "lease counter must not be negative")
   let duration = diffUTCTime (leaseExpiresAt lease) (leaseIssuedAt lease)
   unless (duration >= 0 && duration <= 86400) $
-    ioError (userError "lease interval must be between zero and 24 hours")
+    throwGremlinError ErrValidation "lease interval must be between zero and 24 hours"
   unless (leaseIssuedAt lease <= addUTCTime 300 now) $
-    ioError (userError "lease issue time is implausibly far in the future")
+    throwGremlinError ErrValidation "lease issue time is implausibly far in the future"
   pure lease
 
 wireToLease :: SignedDocument -> LeaseWire -> IO Lease
@@ -374,5 +375,5 @@ renderTime :: UTCTime -> Text
 renderTime = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"
 
 parseTime :: Text -> IO UTCTime
-parseTime value = maybe (ioError (userError "invalid lease timestamp")) pure
+parseTime value = maybe (throwGremlinError ErrValidation "invalid lease timestamp") pure
   (parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" (Text.unpack value))

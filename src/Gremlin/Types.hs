@@ -30,8 +30,10 @@ module Gremlin.Types
   , errorCodeText
   , errorCodeExitCode
   , errorCodeHttpStatus
+  , defaultErrorHint
   , GremlinError (..)
   , throwGremlinError
+  , throwGremlinErrorWithHint
   , issueRefText
   ) where
 
@@ -244,6 +246,20 @@ errorCodeHttpStatus = \case
   ErrBusy -> 503
   ErrInternal -> 500
 
+defaultErrorHint :: ErrorCode -> Maybe Text
+defaultErrorHint = \case
+  ErrNotInitialized -> Just "Run `gremlin init` here, or pull an established Gremlin workspace."
+  ErrNotRepository -> Just "Run Gremlin inside a Git repository, pass --repo PATH, or set GREMLIN_REPO."
+  ErrBusy -> Just "Retry after the current local writer finishes, or increase --lock-timeout."
+  ErrClaimUnavailable -> Just "Choose another result from `gremlin issue ready`, or omit ISSUE from `gremlin issue claim` to select available work atomically."
+  ErrClaimContested -> Just "Inspect `gremlin status`; only the deterministic winning claimant should continue this issue."
+  ErrTrust -> Just "Run `gremlin doctor` and inspect the trust or rollback state before changing it."
+  ErrConflict -> Just "Inspect `gremlin doctor` and the affected records before reconciling concurrent work."
+  ErrValidation -> Just "Correct the indicated input and retry; no canonical mutation was kept."
+  ErrNotFound -> Just "Inspect `gremlin status` or `gremlin grep` to locate the target record."
+  ErrFeatureDisabled -> Just "Inspect `gremlin config list` to enable the requested feature."
+  ErrInternal -> Just "Run `gremlin doctor`; the canonical refs remain the source of truth."
+
 data GremlinError = GremlinError
   { gremlinErrorCode :: !ErrorCode
   , gremlinErrorMessage :: !Text
@@ -253,8 +269,12 @@ data GremlinError = GremlinError
 
 instance Exception GremlinError
 
-throwGremlinError :: ErrorCode -> Text -> Maybe Text -> IO a
-throwGremlinError code message hint = throwIO (GremlinError code message hint)
+throwGremlinError :: ErrorCode -> Text -> IO a
+throwGremlinError code message = throwIO (GremlinError code message (defaultErrorHint code))
+
+throwGremlinErrorWithHint :: ErrorCode -> Text -> Maybe Text -> IO a
+throwGremlinErrorWithHint code message hint =
+  throwIO (GremlinError code message (maybe (defaultErrorHint code) Just hint))
 
 issueRefText :: Text -> Text
 issueRefText value = if value == "" then "<issue>" else value

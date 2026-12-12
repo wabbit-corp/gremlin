@@ -38,6 +38,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as TextIO
+import Gremlin.Types (ErrorCode (..), throwGremlinError)
 import System.Directory
   ( canonicalizePath
   , createDirectoryIfMissing
@@ -108,7 +109,8 @@ discoverRepository requested = do
   rootText <- case rootResult of
     Right value -> pure value
     Left (_ :: IOException) ->
-      ioError (userError "not a Git repository; run Gremlin inside one, pass --repo PATH, or set GREMLIN_REPO")
+      throwGremlinError ErrNotRepository
+        "not a Git repository; run Gremlin inside one, pass --repo PATH, or set GREMLIN_REPO"
   root <- canonicalizePath (normalise (Text.unpack (Text.strip rootText)))
   gitDirText <- rawGit root ["rev-parse", "--absolute-git-dir"] Nothing
   commonText <- rawGit root ["rev-parse", "--git-common-dir"] Nothing
@@ -149,9 +151,9 @@ ensureRuntimeLayout Repository {..} = do
 ensureReplica :: Repository -> Text -> IO Repository
 ensureReplica repo@Repository {repositoryReplicaId = Just existing} _
   | validReplicaId existing = pure repo
-  | otherwise = ioError (userError "invalid Gremlin replica ID; run `gremlin doctor --repair`")
+  | otherwise = throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
 ensureReplica repo@Repository {..} replicaId = do
-  unless (validReplicaId replicaId) (ioError (userError "invalid Gremlin replica ID"))
+  unless (validReplicaId replicaId) (throwGremlinError ErrValidation "invalid Gremlin replica ID")
   ensureRuntimeLayout repo
   let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
   result <- try (writeFileExclusive path (Text.unpack replicaId <> "\n"))
@@ -160,12 +162,12 @@ ensureReplica repo@Repository {..} replicaId = do
     Left (_ :: IOException) -> do
       existing <- Text.strip <$> TextIO.readFile path
       unless (validReplicaId existing) $
-        ioError (userError "invalid Gremlin replica ID; run `gremlin doctor --repair`")
+        throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
       pure repo {repositoryReplicaId = Just existing}
 
 replaceReplica :: Repository -> Text -> IO Repository
 replaceReplica repo@Repository {..} replicaId = do
-  unless (validReplicaId replicaId) (ioError (userError "invalid Gremlin replica ID"))
+  unless (validReplicaId replicaId) (throwGremlinError ErrValidation "invalid Gremlin replica ID")
   ensureRuntimeLayout repo
   let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
       temporary = path <> "." <> Text.unpack replicaId <> ".tmp"
@@ -245,7 +247,7 @@ listRefTips repo prefix = do
       , Just ('\t', objectName) <- Text.uncons rest
       , validObjectId objectName ->
           pure (refName, objectName)
-    _ -> ioError (userError ("malformed git for-each-ref line: " <> Text.unpack line))
+    _ -> throwGremlinError ErrValidation ("malformed git for-each-ref line: " <> line)
 
 readEvents :: Repository -> EventNamespace -> IO [(Text, BS.ByteString)]
 readEvents repo namespace = do
@@ -260,7 +262,7 @@ readEventsBetween :: Repository -> [Text] -> [Text] -> IO [(Text, BS.ByteString)
 readEventsBetween _ [] _ = pure []
 readEventsBetween repo included excluded = do
   unless (all validObjectId (included <> excluded)) $
-    ioError (userError "invalid Git object ID in a Gremlin history snapshot")
+    throwGremlinError ErrValidation "invalid Git object ID in a Gremlin history snapshot"
   let exclusions = if null excluded then [] else "--not" : map Text.unpack excluded
   output <- gitText repo
     (["rev-list", "--reverse", "--topo-order"] <>
@@ -271,10 +273,10 @@ readEventsBetween repo included excluded = do
 
 writeEventCommit :: Repository -> EventNamespace -> BS.ByteString -> IO Text
 writeEventCommit Repository {repositoryReplicaId = Nothing} _ _ =
-  ioError (userError "Gremlin replica is not initialized")
+  throwGremlinError ErrNotInitialized "Gremlin replica is not initialized"
 writeEventCommit repo@Repository {repositoryReplicaId = Just replicaId} namespace body = do
   unless (validReplicaId replicaId) $
-    ioError (userError "invalid Gremlin replica ID; run `gremlin doctor --repair`")
+    throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
   tips <- fmap snd <$> listRefTips repo ("refs/gremlin/" <> namespaceText namespace <> "/")
   commit <- createDocumentCommit repo tips body
   let refName = "refs/gremlin/" <> namespaceText namespace <> "/" <> replicaId
@@ -301,7 +303,7 @@ readRefDocumentsAt repo refs = do
 commitDescendsFrom :: Repository -> Text -> Text -> IO Bool
 commitDescendsFrom repo ancestor descendant = do
   unless (validObjectId ancestor && validObjectId descendant) $
-    ioError (userError "invalid Git object ID in a Gremlin history snapshot")
+    throwGremlinError ErrValidation "invalid Git object ID in a Gremlin history snapshot"
   if ancestor == descendant
     then pure True
     else do
@@ -421,9 +423,9 @@ syncPullRefsWith resolveSnapshot repo remote = do
                         TakeRemote -> gitText repo
                           ["update-ref", Text.unpack localRef, Text.unpack remoteOid, Text.unpack localOid] >> pure True
                         KeepLocal -> pure False
-                        DivergentRef -> ioError (userError ("divergent Gremlin lease ref: " <> Text.unpack localRef))
-                    _ -> ioError (userError ("failed to read lease snapshot objects for " <> Text.unpack localRef))
-                else ioError (userError ("divergent Gremlin replica ref: " <> Text.unpack localRef))
+                        DivergentRef -> throwGremlinError ErrConflict ("divergent Gremlin lease ref: " <> localRef)
+                    _ -> throwGremlinError ErrInternal ("failed to read lease snapshot objects for " <> localRef)
+                else throwGremlinError ErrConflict ("divergent Gremlin replica ref: " <> localRef)
     pure (length (filter id results))) `finally` cleanup
 
 syncPushRefs :: Repository -> Text -> IO Int
