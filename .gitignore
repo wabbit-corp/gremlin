@@ -2,3 +2,4 @@
 /dist-newstyle-static/
 /cabal.project.local
 /.DS_Store
+/web-editor/node_modules/

@@ -1,6 +1,7 @@
 module Gremlin.Projection
   ( appendPayload
   , ensureProjection
+  , loadVerifiedEvents
   , rebuildProjection
   , newEntityId
   ) where
@@ -106,6 +107,18 @@ rebuildProjectionUnlocked repo context database = do
   tips <- listRefTips repo "refs/gremlin/data/"
   refRevision <- projectionFingerprintFor context tips
   rebuildProjectionAt repo context database refRevision tips
+
+loadVerifiedEvents :: Repository -> TrustContext -> IO [DataEvent]
+loadVerifiedEvents repo context = do
+  tips <- listRefTips repo "refs/gremlin/data/"
+  if null tips
+    then pure []
+    else do
+      stored <- readEventsBetween repo (map snd tips) []
+      eventKeys <- Map.traverseWithKey (\epoch _ -> deriveEventKey context epoch) (trustContextEpochSecrets context)
+      events <- traverse (openStoredEvent context eventKeys) stored
+      validateEventGraph context events
+      topologicalEvents events
 
 rebuildProjectionAt :: Repository -> TrustContext -> Database -> Text ->
   [(Text, Text)] -> IO Int

@@ -1,8 +1,12 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 module Gremlin.WebAssets
-  ( gremlinIcon
+  ( editorJavascript
+  , editorStylesheet
+  , gremlinIcon
+  , katexFonts
   , liveJavascript
+  , mermaidJavascriptGzip
   , pagellaBold
   , pagellaItalic
   , pagellaRegular
@@ -10,7 +14,7 @@ module Gremlin.WebAssets
   ) where
 
 import qualified Data.ByteString as BS
-import Data.FileEmbed (embedFile)
+import Data.FileEmbed (embedDir, embedFile)
 
 gremlinIcon :: BS.ByteString
 gremlinIcon = $(embedFile "assets/gremlin-icon.png")
@@ -21,6 +25,15 @@ liveJavascript = $(embedFile "assets/live.js")
 themeJavascript :: BS.ByteString
 themeJavascript = $(embedFile "assets/theme.js")
 
+editorJavascript :: BS.ByteString
+editorJavascript = $(embedFile "assets/editor.js")
+
+editorStylesheet :: BS.ByteString
+editorStylesheet = $(embedFile "assets/editor.css")
+
+mermaidJavascriptGzip :: BS.ByteString
+mermaidJavascriptGzip = $(embedFile "assets/mermaid.js.gz")
+
 pagellaRegular :: BS.ByteString
 pagellaRegular = $(embedFile "assets/fonts/texgyrepagella-regular.woff2")
 
@@ -29,3 +42,6 @@ pagellaBold = $(embedFile "assets/fonts/texgyrepagella-bold.woff2")
 
 pagellaItalic :: BS.ByteString
 pagellaItalic = $(embedFile "assets/fonts/texgyrepagella-italic.woff2")
+
+katexFonts :: [(FilePath, BS.ByteString)]
+katexFonts = $(embedDir "assets/fonts/katex")

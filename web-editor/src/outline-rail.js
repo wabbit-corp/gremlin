@@ -1,0 +1,246 @@
+import { EditorView } from '@codemirror/view';
+import { renderLocalGraphCard, renderUnlinkedMentionsCard } from './local-graph.js';
+
+/**
+ * Extracts ATX headings (`#`..`####`) from a CodeMirror `Text` document,
+ * skipping fenced code blocks cleanly.
+ */
+export function extractHeadingsFromDoc(doc) {
+  const headings = [];
+  let inFence = null;
+
+  for (let ln = 1; ln <= doc.lines; ln += 1) {
+    const line = doc.line(ln);
+    const text = line.text;
+    if (!inFence) {
+      const fm = text.match(/^\s{0,3}(`{3,}|~{3,})/);
+      if (fm) {
+        inFence = { char: fm[1][0], len: fm[1].length };
+        continue;
+      }
+      const hm = text.match(/^(#{1,4})\s+(.+?)\s*#*\s*$/);
+      if (hm) {
+        const cleanTitle = hm[2]
+          .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+          .replace(/[*_`~]/g, '')
+          .trim();
+        if (cleanTitle) {
+          headings.push({
+            level: hm[1].length,
+            text: cleanTitle,
+            lineNumber: ln,
+            from: line.from,
+          });
+        }
+      }
+    } else {
+      const closeRe = new RegExp(`^\\s{0,3}${inFence.char}{${inFence.len},}\\s*$`);
+      if (closeRe.test(text)) inFence = null;
+    }
+  }
+  return headings;
+}
+
+/**
+ * Attaches a sticky live-updating right-hand outline rail (`ON THIS PAGE`)
+ * synced directly with CodeMirror 6 headings and scroll position.
+ */
+export function createOutlineRailController(host, view, cfg = {}, callbacks = {}) {
+  const layout = host.closest('.doc-layout');
+  const rail = layout ? layout.querySelector('[data-gremlin-outline]') : null;
+  if (!rail) return { update: () => {}, destroy: () => {} };
+
+  let headings = [];
+  let buttons = [];
+  let updateTimer = null;
+  let scrollRaf = null;
+  let mobileGraphEl = null;
+  let unlinkedList = Array.isArray(cfg.unlinkedMentions) ? [...cfg.unlinkedMentions] : [];
+
+  const hasGraph = Boolean(
+    cfg.localGraph &&
+      Array.isArray(cfg.localGraph.neighbors) &&
+      cfg.localGraph.neighbors.length > 0
+  );
+
+  const renderMobilePanels = () => {
+    if (mobileGraphEl) {
+      mobileGraphEl.remove();
+      mobileGraphEl = null;
+    }
+    const hasUnlinked = unlinkedList.length > 0;
+    if (!hasGraph && !hasUnlinked) return;
+
+    const details = document.createElement('details');
+    details.className = 'detail-section ggraph-mobile-details';
+    const parts = [];
+    if (hasGraph) parts.push(`Local graph (${cfg.localGraph.neighbors.length})`);
+    if (hasUnlinked) parts.push(`Unlinked (${unlinkedList.length})`);
+    const sum = document.createElement('summary');
+    sum.className = 'ggraph-mobile-summary';
+    sum.textContent = parts.join(' · ');
+    details.appendChild(sum);
+
+    if (hasGraph) {
+      const mobileCard = renderLocalGraphCard(cfg.localGraph);
+      if (mobileCard) details.appendChild(mobileCard);
+    }
+    if (hasUnlinked) {
+      const mobileUnlinked = renderUnlinkedMentionsCard(unlinkedList, cfg, unlinkedCallbacks);
+      if (mobileUnlinked) details.appendChild(mobileUnlinked);
+    }
+    host.insertAdjacentElement('afterend', details);
+    mobileGraphEl = details;
+  };
+
+  const unlinkedCallbacks = {
+    onLinked(item) {
+      unlinkedList = unlinkedList.filter(
+        (m) => !(m.sourceKind === item.sourceKind && m.sourceId === item.sourceId)
+      );
+      callbacks.onToast?.(`Linked mention in “${item.title || item.label}”.`, { tone: 'ok' });
+      setTimeout(() => {
+        if (view.dom.isConnected) {
+          render();
+          renderMobilePanels();
+        }
+      }, 650);
+    },
+    onError(msg) {
+      callbacks.onToast?.(msg, { tone: 'error' });
+    },
+  };
+
+  renderMobilePanels();
+
+  const updateActive = () => {
+    if (headings.length === 0 || rail.hidden || !view.dom.isConnected) return;
+    view.requestMeasure({
+      key: 'gout-scrollspy',
+      read() {
+        if (window.scrollY < 40) return 0;
+        const threshold = 140;
+        let activeIdx = 0;
+        for (let i = 0; i < headings.length; i += 1) {
+          try {
+            const pos = Math.min(headings[i].from, view.state.doc.length);
+            const coords = view.coordsAtPos(pos);
+            if (coords && coords.top <= threshold) {
+              activeIdx = i;
+            }
+          } catch {
+            // ignore off-viewport pos
+          }
+        }
+        return activeIdx;
+      },
+      write(activeIdx) {
+        buttons.forEach((btn, idx) => {
+          btn.classList.toggle('is-active', idx === activeIdx);
+          btn.setAttribute('aria-current', idx === activeIdx ? 'location' : 'false');
+        });
+      },
+    });
+  };
+
+  const render = () => {
+    headings = extractHeadingsFromDoc(view.state.doc);
+    const showHeadings = headings.length >= 2;
+    const hasUnlinked = unlinkedList.length > 0;
+    if (!showHeadings && !hasGraph && !hasUnlinked) {
+      rail.hidden = true;
+      rail.innerHTML = '';
+      buttons = [];
+      if (layout) layout.classList.remove('has-outline');
+      return;
+    }
+
+    rail.hidden = false;
+    if (layout) layout.classList.add('has-outline');
+    rail.innerHTML = '';
+    buttons = [];
+
+    if (showHeadings) {
+      const nav = document.createElement('nav');
+      nav.className = 'gout-nav';
+      nav.setAttribute('aria-label', 'On this page');
+
+      const title = document.createElement('p');
+      title.className = 'gout-title';
+      title.textContent = 'On this page';
+
+      const ul = document.createElement('ul');
+      ul.className = 'gout-list';
+
+      const minLevel = Math.min(...headings.map((h) => h.level));
+      buttons = headings.map((h, idx) => {
+        const li = document.createElement('li');
+        const depth = Math.min(3, Math.max(0, h.level - minLevel));
+        li.className = `gout-item gout-depth-${depth}`;
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `gout-link${idx === 0 && window.scrollY < 40 ? ' is-active' : ''}`;
+        btn.textContent = h.text;
+        btn.title = h.text;
+        btn.addEventListener('click', () => {
+          const pos = Math.min(h.from, view.state.doc.length);
+          view.dispatch({
+            effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 92 }),
+          });
+          requestAnimationFrame(() => {
+            const coords = view.coordsAtPos(pos);
+            if (coords) {
+              const targetTop = window.scrollY + coords.top - 96;
+              window.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+            }
+            updateActive();
+          });
+        });
+
+        li.appendChild(btn);
+        ul.appendChild(li);
+        return btn;
+      });
+
+      nav.append(title, ul);
+      rail.appendChild(nav);
+    }
+
+    if (hasGraph) {
+      const graphEl = renderLocalGraphCard(cfg.localGraph);
+      if (graphEl) rail.appendChild(graphEl);
+    }
+    if (hasUnlinked) {
+      const unlinkedEl = renderUnlinkedMentionsCard(unlinkedList, cfg, unlinkedCallbacks);
+      if (unlinkedEl) rail.appendChild(unlinkedEl);
+    }
+    updateActive();
+  };
+
+  const onScroll = () => {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      updateActive();
+    });
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  render();
+
+  return {
+    update: () => {
+      if (updateTimer) clearTimeout(updateTimer);
+      updateTimer = setTimeout(() => {
+        updateTimer = null;
+        if (view.dom.isConnected) render();
+      }, 120);
+    },
+    destroy: () => {
+      window.removeEventListener('scroll', onScroll);
+      if (mobileGraphEl) mobileGraphEl.remove();
+      if (updateTimer) clearTimeout(updateTimer);
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    },
+  };
+}

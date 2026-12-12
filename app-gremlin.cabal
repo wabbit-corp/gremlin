@@ -13,14 +13,21 @@ extra-doc-files:    DESIGN.md README.md
 extra-source-files: test/fixtures/issue-batch.json
                     test/live-ui.test.cjs
                     test/backlog-ui.test.cjs
+                    test/editor-api.test.cjs
                     test/tui.test.py
                     assets/gremlin-icon.png
                     assets/live.js
                     assets/theme.js
+                    assets/editor.js
+                    assets/editor.css
+                    assets/mermaid.js.gz
+                    assets/MERMAID-LICENSE.txt
                     assets/fonts/GUST-FONT-LICENSE.txt
+                    assets/fonts/KATEX-LICENSE.txt
                     assets/fonts/texgyrepagella-bold.woff2
                     assets/fonts/texgyrepagella-italic.woff2
                     assets/fonts/texgyrepagella-regular.woff2
+                    assets/fonts/katex/*.woff2
 
 common warnings
   ghc-options:      -Wall -Wcompat -Widentities -Wincomplete-uni-patterns

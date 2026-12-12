@@ -30,9 +30,12 @@ import Control.Concurrent (MVar, forkIO, modifyMVar, modifyMVar_, newMVar, readM
 import Control.Exception (IOException, bracket_, finally, throwIO, try)
 import Control.Monad (filterM, forever, mfilter, unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object,
-  withObject, (.:), (.=))
+  withObject, (.:), (.:?), (.=))
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.Types as AesonTypes
 import Data.Bits ((.|.), xor)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Base64 as Base64
 import qualified Data.ByteString.Builder as BSBuilder
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
@@ -58,7 +61,7 @@ import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), 
   loadConversationStats, queryConversationMentions, refreshRepoConversationsWithMatcher, saveConversationConfig)
 import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
 import Gremlin.Database
-import Gremlin.Event (decodeJsonStrict, rejectUnknownFields)
+import Gremlin.Event (DataEvent (..), decodeJsonStrict, rejectUnknownFields)
 import Gremlin.FileIndex (FileMention (..), clearRepoFileIndex, isRepoMarkdownPath, loadFileIndexStats,
   loadRepoRefMatcher, queryFileMentions, refreshRepoFileIndexWithMatcher)
 import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), HealthReport (..),
@@ -66,15 +69,15 @@ import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), H
   computeUnblocksCounts, explainWhy, loadHealthGraphWithLeases, severityText)
 import Gremlin.Identity (Identity (..), PublicIdentity (..), encodeBase64Url, gremlinHomeDirectory, loadIdentity)
 import Gremlin.Lease (Lease (..), LeaseCache, activeLeasesCached, claimState, newLeaseCache, releaseIssue)
-import Gremlin.Projection (ensureProjection, newEntityId)
+import Gremlin.Projection (ensureProjection, loadVerifiedEvents, newEntityId)
 import Gremlin.Repository (Repository (..), discoverRepository, gitText, gitTextInput, listRefTips)
 import Gremlin.TagExpression (TagExpression, matchesTagExpression, parseTagExpression)
 import Gremlin.Trust (RepositoryProtocol (..), TrustContext, TrustMember (..), TrustState (..),
   deriveDatabaseKey, loadTrust, trustContextState, trustStateVisibility)
 import Gremlin.Types (HealthSeverity (..), Role (..), VisibilityMode (..))
 import Gremlin.Watch
-import Gremlin.WebAssets (gremlinIcon, liveJavascript, pagellaBold, pagellaItalic, pagellaRegular,
-  themeJavascript)
+import Gremlin.WebAssets (editorJavascript, editorStylesheet, gremlinIcon, katexFonts,
+  liveJavascript, mermaidJavascriptGzip, pagellaBold, pagellaItalic, pagellaRegular, themeJavascript)
 import Network.HTTP.Types
 import Network.Wai
 import Network.Wai.Handler.Warp
@@ -143,6 +146,106 @@ data FormFailure = FormFailure
   , failureDependsOn :: !(Maybe Text)
   , failureMessage :: !Text
   }
+
+data DocFormFailure = DocFormFailure
+  { docFailurePath :: !Text
+  , docFailureTitle :: !Text
+  , docFailureTags :: !Text
+  , docFailureContent :: !Text
+  , docFailureMessage :: !Text
+  }
+
+data DocSaveRequest = DocSaveRequest
+  { docSaveCsrf :: !Text
+  , docSaveContent :: !Text
+  , docSaveBaseRevision :: !Text
+  }
+
+instance FromJSON DocSaveRequest where
+  parseJSON = withObject "DocSaveRequest" $ \obj ->
+    DocSaveRequest
+      <$> obj .: "csrf"
+      <*> obj .: "content"
+      <*> obj .: "base_revision"
+
+data FileSaveRequest = FileSaveRequest
+  { fileSaveCsrf :: !Text
+  , fileSavePath :: !Text
+  , fileSaveContent :: !Text
+  , fileSaveBaseSha256 :: !Text
+  }
+
+instance FromJSON FileSaveRequest where
+  parseJSON = withObject "FileSaveRequest" $ \obj ->
+    FileSaveRequest
+      <$> obj .: "csrf"
+      <*> obj .: "path"
+      <*> obj .: "content"
+      <*> obj .: "base_sha256"
+
+data IssueBodySaveRequest = IssueBodySaveRequest
+  { issueBodySaveCsrf :: !Text
+  , issueBodySaveTitle :: !(Maybe Text)
+  , issueBodySaveBody :: !Text
+  , issueBodySaveBaseRevision :: !Text
+  }
+
+instance FromJSON IssueBodySaveRequest where
+  parseJSON = withObject "IssueBodySaveRequest" $ \obj ->
+    IssueBodySaveRequest
+      <$> obj .: "csrf"
+      <*> obj .:? "title"
+      <*> obj .: "body"
+      <*> obj .: "base_revision"
+
+data UnlinkedLinkRequest = UnlinkedLinkRequest
+  { unlinkedLinkCsrf :: !Text
+  , unlinkedLinkSourceKind :: !Text
+  , unlinkedLinkSourceId :: !Text
+  , unlinkedLinkMatchTerm :: !Text
+  , unlinkedLinkTargetRef :: !Text
+  }
+
+instance FromJSON UnlinkedLinkRequest where
+  parseJSON = withObject "UnlinkedLinkRequest" $ \obj ->
+    UnlinkedLinkRequest
+      <$> obj .: "csrf"
+      <*> obj .: "source_kind"
+      <*> obj .: "source_id"
+      <*> obj .: "match_term"
+      <*> obj .: "target_ref"
+
+data IssueCreateApiRequest = IssueCreateApiRequest
+  { issueCreateCsrf :: !Text
+  , issueCreateTitle :: !Text
+  , issueCreateBody :: !Text
+  , issueCreateStatus :: !(Maybe Text)
+  , issueCreateTags :: !(Maybe Text)
+  }
+
+instance FromJSON IssueCreateApiRequest where
+  parseJSON = withObject "IssueCreateApiRequest" $ \obj ->
+    IssueCreateApiRequest
+      <$> obj .: "csrf"
+      <*> obj .: "title"
+      <*> obj .: "body"
+      <*> obj .:? "status"
+      <*> obj .:? "tags"
+
+data ImageUploadRequest = ImageUploadRequest
+  { imageUploadCsrf :: !Text
+  , imageUploadDocPath :: !Text
+  , imageUploadFilename :: !(Maybe Text)
+  , imageUploadDataBase64 :: !Text
+  }
+
+instance FromJSON ImageUploadRequest where
+  parseJSON = withObject "ImageUploadRequest" $ \obj ->
+    ImageUploadRequest
+      <$> obj .: "csrf"
+      <*> obj .: "doc_path"
+      <*> obj .:? "filename"
+      <*> obj .: "data_base64"
 
 data WatchedRepo = WatchedRepo
   { watchedId :: !Text
@@ -568,6 +671,13 @@ application registry token controlToken csrfToken revisionRef presence shutdown 
       liveEvents revisionRef presence request >>= respond
   | rawPathInfo request == "/live.js" = respond liveScript
   | rawPathInfo request == "/theme.js" = respond themeScript
+  | rawPathInfo request == "/assets/editor.js" = respond editorScript
+  | rawPathInfo request == "/assets/editor.css" = respond editorStyle
+  | rawPathInfo request == "/assets/mermaid.js" = respond mermaidScript
+  | "/assets/fonts/katex/" `BS.isPrefixOf` rawPathInfo request =
+      case Text.decodeUtf8' (BS.drop 20 (rawPathInfo request)) of
+        Right name | Just bytes <- Map.lookup name katexFontMap -> respond (font bytes)
+        _ -> respond (plain status404 "Font not found.")
   | rawPathInfo request == "/assets/gremlin-icon.png" = respond (png gremlinIcon)
   | rawPathInfo request == "/assets/pagella-regular.woff2" = respond (font pagellaRegular)
   | rawPathInfo request == "/assets/pagella-bold.woff2" = respond (font pagellaBold)
@@ -729,10 +839,52 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
                   forceTriggerConversationRefresh selected context)
                 respond $ responseLBS status303
                   [(hLocation, Text.encodeUtf8 ("/repo?repo=" <> urlComponent selectedId <> "&notice=reindexing"))] ""
+  | requestMethod request == methodPost && rawPathInfo request == "/docs" = do
+      if not (validOrigin request)
+        then respond (plain status403 "Invalid form origin.")
+        else do
+          result <- createDocumentWebMutation selected csrfToken mutate request
+          case result of
+            Left failure -> withLiveState selected (\_ refs database leases markdown ->
+              newDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
+            Right identifier -> respond $ responseLBS status303
+              [(hLocation, Text.encodeUtf8 ("/doc/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
+  | requestMethod request == methodPost && "/api/doc/" `BS.isPrefixOf` rawPathInfo request = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else saveDocumentApi selected csrfToken mutate (decodeRoutePath 9 request) request >>= respond
+  | requestMethod request == methodPost && rawPathInfo request == "/api/file" = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else saveFileApi selected csrfToken request >>= respond
+  | requestMethod request == methodPost && rawPathInfo request == "/api/file/upload-image" = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else uploadFileImageApi selected csrfToken selectedId request >>= respond
+  | requestMethod request == methodPost && rawPathInfo request == "/api/issues" = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else createIssueApi selected csrfToken mutate selectedId request >>= respond
+  | requestMethod request == methodPost && rawPathInfo request == "/api/unlinked/link" = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else linkUnlinkedMentionApi selected csrfToken mutate request >>= respond
+  | requestMethod request == methodPost &&
+    "/api/issue/" `BS.isPrefixOf` rawPathInfo request &&
+    "/body" `BS.isSuffixOf` rawPathInfo request = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else
+          let raw = rawPathInfo request
+              issueIdBytes = BS.take (BS.length raw - 11 - 5) (BS.drop 11 raw)
+          in saveIssueBodyApi selected csrfToken mutate (Text.decodeUtf8 issueIdBytes) request >>= respond
   | requestMethod request /= methodGet = respond (plain status405 "Method not allowed.")
   | rawPathInfo request == "/new" =
       withLiveState selected (\_ refs database leases markdown ->
         newIssuePage repos csrfToken repo database leases refs markdown revisionRef selectedId Nothing) >>= respond
+  | rawPathInfo request == "/docs/new" =
+      withLiveState selected (\_ refs database leases markdown ->
+        newDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId Nothing) >>= respond
   | rawPathInfo request == "/decisions" =
       withLiveState selected (\_ refs database leases markdown ->
         decisionsPage repos csrfToken repo database leases refs markdown revisionRef selectedId) >>= respond
@@ -748,7 +900,7 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
         documentsPage repos repo database leases refs markdown revisionRef selectedId request) >>= respond
   | rawPathInfo request == "/file" =
       withLiveState selected (\_ refs database leases markdown ->
-        repositoryDocumentPage repos repo database leases refs markdown revisionRef selectedId
+        repositoryDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId
           (queryText "path" request) (queryText "ref" request) (queryText "worktree" request)) >>= respond
   | rawPathInfo request == "/api/preview" =
       withLiveState selected (\_ _ database leases markdown ->
@@ -757,6 +909,32 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
   | rawPathInfo request == "/api/search" =
       withLiveState selected (\_ _ database _ markdown ->
         searchEndpoint repo database markdown (queryText "q" request)) >>= respond
+  | "/api/doc/" `BS.isPrefixOf` rawPathInfo request &&
+    "/history" `BS.isSuffixOf` rawPathInfo request =
+      let raw = rawPathInfo request
+          docIdBytes = BS.take (BS.length raw - 9 - 8) (BS.drop 9 raw)
+      in withLiveState selected (\context _ _ _ _ ->
+        getDocHistoryApi repo context (Text.decodeUtf8 docIdBytes)) >>= respond
+  | "/api/doc/" `BS.isPrefixOf` rawPathInfo request =
+      withLiveState selected (\_ _ database _ _ ->
+        getDocumentApi database (decodeRoutePath 9 request)) >>= respond
+  | rawPathInfo request == "/api/file/history" =
+      getFileHistoryApi repo (queryText "path" request) >>= respond
+  | rawPathInfo request == "/api/file/revision" =
+      getFileRevisionApi repo (queryText "path" request) (queryText "sha" request) >>= respond
+  | rawPathInfo request == "/api/file/asset" =
+      getFileAssetApi repo (queryText "path" request) >>= respond
+  | rawPathInfo request == "/api/file" =
+      getFileApi repo (queryText "path" request) >>= respond
+  | "/api/issue/" `BS.isPrefixOf` rawPathInfo request &&
+    "/history" `BS.isSuffixOf` rawPathInfo request =
+      let raw = rawPathInfo request
+          issueIdBytes = BS.take (BS.length raw - 11 - 8) (BS.drop 11 raw)
+      in withLiveState selected (\context _ _ _ _ ->
+        getIssueHistoryApi repo context (Text.decodeUtf8 issueIdBytes)) >>= respond
+  | "/api/issue/" `BS.isPrefixOf` rawPathInfo request =
+      withLiveState selected (\_ _ database _ _ ->
+        getIssueApi database (decodeRoutePath 11 request)) >>= respond
   | "/conversation/" `BS.isPrefixOf` rawPathInfo request =
       withLiveState selected (\_ refs database leases markdown ->
         conversationPage repos repo database leases refs markdown revisionRef selectedId
@@ -777,7 +955,7 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
       withLiveState selected (\context refs database leases markdown -> do
         triggerFileIndexRefresh selected context
         triggerConversationRefresh selected context
-        documentPage repos repo database leases refs markdown revisionRef selectedId (decodeRoutePath 5 request)) >>= respond
+        documentPage repos csrfToken repo database leases refs markdown revisionRef selectedId (decodeRoutePath 5 request)) >>= respond
   | "/commit/" `BS.isPrefixOf` rawPathInfo request =
       withLiveState selected (\context refs database leases markdown -> do
         triggerFileIndexRefresh selected context
@@ -879,6 +1057,1081 @@ createIssueWebMutation selected csrfToken mutate request = do
                               ]
                         _ <- try (mutate (watchedRepository selected) (watchedIdentity selected) linkPayload) :: IO (Either IOException ())
                         pure (Right identifier)
+
+decodeJsonBodyLimit :: FromJSON a => Int -> Request -> IO (Either (Status, Text) a)
+decodeJsonBodyLimit maxBytes request = do
+  body <- strictRequestBody request
+  if LBS.length body > fromIntegral maxBytes
+    then pure (Left (status413, "Request payload exceeds the size limit."))
+    else pure $ case eitherDecodeStrict' (LBS.toStrict body) of
+      Left err -> Left (status400, "Invalid JSON payload: " <> Text.pack err)
+      Right val -> Right val
+
+normalizeWebDocPath :: Text -> Either Text Text
+normalizeWebDocPath raw =
+  let stripped = Text.replace "\\" "/" (Text.strip raw)
+      (prefix, rest) = case Text.stripPrefix "gremlin:/" stripped of
+        Just after -> ("gremlin:/", after)
+        Nothing -> ("gremlin:/", Text.dropWhile (== '/') stripped)
+      parts = Text.splitOn "/" rest
+  in if Text.null rest || any (\p -> Text.null p || p == "." || p == ".." || Text.any (== '\NUL') p) parts
+       then Left "Enter a clean virtual path such as gremlin:/notes/architecture.md."
+       else Right (prefix <> rest)
+
+createDocumentWebMutation :: WatchedRepo -> Text -> WebMutation -> Request ->
+  IO (Either (Status, DocFormFailure) Text)
+createDocumentWebMutation selected csrfToken mutate request = do
+  body <- strictRequestBody request
+  let fields = parseQuery (LBS.toStrict body)
+      rawPath = Text.strip (fromMaybe "" (formField "path" fields))
+      rawTitle = Text.strip (fromMaybe "" (formField "title" fields))
+      rawTags = Text.strip (fromMaybe "" (formField "tags" fields))
+      rawContent = fromMaybe "" (formField "content" fields)
+      suppliedCsrf = formField "csrf" fields
+      failure status message = pure (Left (status, DocFormFailure
+        { docFailurePath = rawPath
+        , docFailureTitle = rawTitle
+        , docFailureTags = rawTags
+        , docFailureContent = rawContent
+        , docFailureMessage = message
+        }))
+  if LBS.length body > 2 * 1024 * 1024
+    then failure status413 "Document submissions are limited to 2 MiB."
+    else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
+      then failure status403 "This form was out of date. Your text is kept below; submit it again."
+      else case normalizeWebDocPath rawPath of
+        Left errMsg -> failure status422 errMsg
+        Right virtualPath -> do
+          duplicate <- withLiveState selected $ \_ _ database _ _ ->
+            query database "SELECT id FROM documents WHERE path=?" [SqlText virtualPath]
+          if not (null duplicate)
+            then failure status409 ("A document already exists at “" <> virtualPath <> "”.")
+            else do
+              identifier <- newEntityId
+              now <- timestamp
+              let tags = parseWebTags rawTags
+                  titleVal :: Maybe Text
+                  titleVal = if Text.null rawTitle then Nothing else Just rawTitle
+                  payload = object
+                    [ "operation" .= ("doc.add" :: Text)
+                    , "id" .= identifier
+                    , "path" .= virtualPath
+                    , "title" .= titleVal
+                    , "content" .= rawContent
+                    , "tags" .= tags
+                    , "updated_at" .= now
+                    ]
+              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              case applied of
+                Left (problem :: IOException) -> failure status409 (Text.pack (if isUserError problem
+                  then ioeGetErrorString problem else show problem))
+                Right () -> pure (Right identifier)
+
+getDocumentApi :: Database -> Text -> IO Response
+getDocumentApi database identifier = do
+  rows <- query database
+    "SELECT id,path,COALESCE(title,''),content,revision,updated_at FROM documents WHERE id=?"
+    [SqlText identifier]
+  pure $ case rows of
+    [[SqlText docId, SqlText path, SqlText title, SqlText content, SqlText rev, SqlText updated]] ->
+      jsonResponse status200 $ object
+        [ "id" .= docId
+        , "path" .= path
+        , "title" .= title
+        , "content" .= content
+        , "revision" .= rev
+        , "updated_at" .= updated
+        ]
+    _ -> jsonResponse status404 (object ["error" .= ("Document not found." :: Text)])
+
+saveDocumentApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
+saveDocumentApi selected csrfToken mutate identifier request = do
+  decoded <- decodeJsonBodyLimit (2 * 1024 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right DocSaveRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 docSaveCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> do
+          currentRow <- withLiveState selected $ \_ _ database _ _ ->
+            query database
+              "SELECT content,revision,updated_at FROM documents WHERE id=?"
+              [SqlText identifier]
+          case currentRow of
+            [[SqlText currentContent, SqlText currentRevision, SqlText currentUpdated]]
+              | currentRevision /= docSaveBaseRevision ->
+                  pure (jsonResponse status409 (object
+                    [ "conflict" .= True
+                    , "current_revision" .= currentRevision
+                    , "current_content" .= currentContent
+                    , "updated_at" .= currentUpdated
+                    ]))
+              | otherwise -> do
+                  now <- timestamp
+                  let payload = object
+                        [ "operation" .= ("doc.edit" :: Text)
+                        , "id" .= identifier
+                        , "content" .= docSaveContent
+                        , "base_revision" .= docSaveBaseRevision
+                        , "updated_at" .= now
+                        ]
+                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                  case applied of
+                    Right () -> do
+                      afterRows <- withLiveState selected $ \_ _ database _ _ ->
+                        query database "SELECT revision,updated_at FROM documents WHERE id=?" [SqlText identifier]
+                      pure $ case afterRows of
+                        [[SqlText newRev, SqlText newUpdated]] ->
+                          jsonResponse status200 (object
+                            [ "ok" .= True
+                            , "revision" .= newRev
+                            , "updated_at" .= newUpdated
+                            ])
+                        _ -> jsonResponse status200 (object ["ok" .= True, "updated_at" .= now])
+                    Left (problem :: IOException) -> do
+                      latestRows <- withLiveState selected $ \_ _ database _ _ ->
+                        query database "SELECT content,revision,updated_at FROM documents WHERE id=?" [SqlText identifier]
+                      pure $ case latestRows of
+                        [[SqlText latestContent, SqlText latestRev, SqlText latestUpd]]
+                          | latestRev /= docSaveBaseRevision ->
+                              jsonResponse status409 (object
+                                [ "conflict" .= True
+                                , "current_revision" .= latestRev
+                                , "current_content" .= latestContent
+                                , "updated_at" .= latestUpd
+                                ])
+                        _ -> jsonResponse status409 (object
+                          [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ])
+            _ -> pure (jsonResponse status404 (object ["error" .= ("Document not found." :: Text)]))
+
+getFileApi :: Repository -> Maybe Text -> IO Response
+getFileApi repo requestedPath = case requestedPath >>= normalizePortablePath of
+  Nothing -> pure (jsonResponse status400 (object ["error" .= ("Missing or invalid file path." :: Text)]))
+  Just path -> do
+    allowed <- safeRepositoryMarkdownPath repo path
+    if not allowed
+      then pure (jsonResponse status404 (object ["error" .= ("Repository Markdown file not found or not editable." :: Text)]))
+      else do
+        result <- readRepositoryMarkdown repo path
+        case result of
+          Left err -> pure (jsonResponse status422 (object ["error" .= err]))
+          Right content -> do
+            digest <- encodeBase64Url <$> sha256 (Text.encodeUtf8 content)
+            pure (jsonResponse status200 (object
+              [ "path" .= path
+              , "content" .= content
+              , "sha256" .= digest
+              , "editable" .= True
+              ]))
+
+saveFileApi :: WatchedRepo -> Text -> Request -> IO Response
+saveFileApi selected csrfToken request = do
+  decoded <- decodeJsonBodyLimit (2 * 1024 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right FileSaveRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 fileSaveCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> case normalizePortablePath fileSavePath of
+          Nothing -> pure (jsonResponse status400 (object ["error" .= ("Invalid repository file path." :: Text)]))
+          Just path -> do
+            let repo = watchedRepository selected
+            allowed <- safeRepositoryMarkdownPath repo path
+            if not allowed
+              then pure (jsonResponse status403 (object ["error" .= ("Only existing safe repository Markdown files can be edited." :: Text)]))
+              else do
+                let target = repositoryRoot repo </> Text.unpack path
+                    nextBytes = Text.encodeUtf8 fileSaveContent
+                if BS.length nextBytes > 2 * 1024 * 1024
+                  then pure (jsonResponse status413 (object ["error" .= ("Markdown files larger than 2 MiB cannot be saved from the browser." :: Text)]))
+                  else withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Exclusive $ \_ -> do
+                    stillAllowed <- safeRepositoryMarkdownPath repo path
+                    if not stillAllowed
+                      then pure (jsonResponse status403 (object ["error" .= ("File is no longer a safe repository Markdown path." :: Text)]))
+                      else do
+                        diskResult <- try (BS.readFile target) :: IO (Either IOException BS.ByteString)
+                        case diskResult of
+                          Left _ -> pure (jsonResponse status404 (object ["error" .= ("File no longer exists on disk." :: Text)]))
+                          Right currentBytes -> do
+                            currentDigest <- encodeBase64Url <$> sha256 currentBytes
+                            if currentDigest /= fileSaveBaseSha256
+                              then pure (jsonResponse status409 (object
+                                [ "conflict" .= True
+                                , "current_sha256" .= currentDigest
+                                , "current_content" .= either (const ("" :: Text)) id (Text.decodeUtf8' currentBytes)
+                                ]))
+                              else do
+                                suffix <- encodeBase64Url <$> randomBytes 12
+                                let tmpPath = takeDirectory target </> (".gremlin-edit-" <> Text.unpack suffix <> ".tmp")
+                                written <- try (BS.writeFile tmpPath nextBytes >> renameFile tmpPath target) :: IO (Either IOException ())
+                                case written of
+                                  Left problem -> do
+                                    void (try (removeFile tmpPath) :: IO (Either IOException ()))
+                                    pure (jsonResponse status500 (object
+                                      [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                                  Right () -> do
+                                    nextDigest <- encodeBase64Url <$> sha256 nextBytes
+                                    pure (jsonResponse status200 (object
+                                      [ "ok" .= True
+                                      , "path" .= path
+                                      , "sha256" .= nextDigest
+                                      ]))
+
+getIssueApi :: Database -> Text -> IO Response
+getIssueApi database identifier = do
+  rows <- query database
+    "SELECT id,title,body,revision,status,archived_at,removed_at,updated_at FROM issues WHERE id=?"
+    [SqlText identifier]
+  pure $ case rows of
+    [[SqlText issueId, SqlText title, SqlText body, SqlText rev, SqlText status, archivedAt, removedAt, SqlText updated]] ->
+      jsonResponse status200 $ object
+        [ "id" .= issueId
+        , "title" .= title
+        , "body" .= body
+        , "revision" .= rev
+        , "status" .= status
+        , "archived" .= (archivedAt /= SqlNull)
+        , "removed" .= (removedAt /= SqlNull)
+        , "updated_at" .= updated
+        ]
+    _ -> jsonResponse status404 (object ["error" .= ("Issue not found." :: Text)])
+
+saveIssueBodyApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
+saveIssueBodyApi selected csrfToken mutate identifier request = do
+  decoded <- decodeJsonBodyLimit (256 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right IssueBodySaveRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 issueBodySaveCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> do
+          currentRow <- withLiveState selected $ \_ _ database _ _ ->
+            query database
+              "SELECT title,body,revision,status,archived_at,removed_at,updated_at FROM issues WHERE id=?"
+              [SqlText identifier]
+          case currentRow of
+            [[SqlText currentTitle, SqlText currentBody, SqlText currentRevision, SqlText currentStatus, archivedAt, removedAt, SqlText currentUpdated]]
+              | removedAt /= SqlNull ->
+                  pure (jsonResponse status409 (object ["error" .= ("Removed issues cannot be edited." :: Text)]))
+              | archivedAt /= SqlNull ->
+                  pure (jsonResponse status409 (object ["error" .= ("Unarchive this issue before editing it." :: Text)]))
+              | currentRevision /= issueBodySaveBaseRevision ->
+                  pure (jsonResponse status409 (object
+                    [ "conflict" .= True
+                    , "current_revision" .= currentRevision
+                    , "current_title" .= currentTitle
+                    , "current_body" .= currentBody
+                    , "updated_at" .= currentUpdated
+                    ]))
+              | otherwise -> do
+                  now <- timestamp
+                  let effectiveTitle = case issueBodySaveTitle of
+                        Just t | not (Text.null (Text.strip t)) -> Text.strip t
+                        _ -> currentTitle
+                      payload = object
+                        [ "operation" .= ("issue.edit" :: Text)
+                        , "id" .= identifier
+                        , "title" .= effectiveTitle
+                        , "body" .= issueBodySaveBody
+                        , "anchors" .= webIssueAnchors issueBodySaveBody
+                        , "status" .= currentStatus
+                        , "base_revision" .= issueBodySaveBaseRevision
+                        , "updated_at" .= now
+                        ]
+                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                  case applied of
+                    Right () -> do
+                      afterRows <- withLiveState selected $ \_ _ database _ _ ->
+                        query database "SELECT title,revision,updated_at FROM issues WHERE id=?" [SqlText identifier]
+                      pure $ case afterRows of
+                        [[SqlText newTitle, SqlText newRev, SqlText newUpdated]] ->
+                          jsonResponse status200 (object
+                            [ "ok" .= True
+                            , "title" .= newTitle
+                            , "revision" .= newRev
+                            , "updated_at" .= newUpdated
+                            ])
+                        _ -> jsonResponse status200 (object ["ok" .= True, "updated_at" .= now])
+                    Left (problem :: IOException) -> do
+                      latestRows <- withLiveState selected $ \_ _ database _ _ ->
+                        query database "SELECT title,body,revision,updated_at FROM issues WHERE id=?" [SqlText identifier]
+                      pure $ case latestRows of
+                        [[SqlText latestTitle, SqlText latestBody, SqlText latestRev, SqlText latestUpd]]
+                          | latestRev /= issueBodySaveBaseRevision ->
+                              jsonResponse status409 (object
+                                [ "conflict" .= True
+                                , "current_revision" .= latestRev
+                                , "current_title" .= latestTitle
+                                , "current_body" .= latestBody
+                                , "updated_at" .= latestUpd
+                                ])
+                        _ -> jsonResponse status409 (object
+                          [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ])
+            _ -> pure (jsonResponse status404 (object ["error" .= ("Issue not found." :: Text)]))
+
+linkUnlinkedMentionApi :: WatchedRepo -> Text -> WebMutation -> Request -> IO Response
+linkUnlinkedMentionApi selected csrfToken mutate request = do
+  decoded <- decodeJsonBodyLimit (64 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right UnlinkedLinkRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 unlinkedLinkCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | not (isSafeUnlinkedTargetRef unlinkedLinkTargetRef) ->
+          pure (jsonResponse status400 (object ["error" .= ("Invalid link destination." :: Text)]))
+      | Text.length (Text.strip unlinkedLinkMatchTerm) < 3 ->
+          pure (jsonResponse status400 (object ["error" .= ("Match term is too short to link." :: Text)]))
+      | unlinkedLinkSourceKind == "doc" -> do
+          rows <- withLiveState selected $ \_ _ database _ _ ->
+            query database
+              "SELECT content,revision FROM documents WHERE id=?"
+              [SqlText unlinkedLinkSourceId]
+          case rows of
+            [[SqlText currentContent, SqlText currentRev]] ->
+              case replaceFirstUnlinkedTerm unlinkedLinkMatchTerm unlinkedLinkTargetRef currentContent of
+                Nothing ->
+                  pure (jsonResponse status409 (object ["error" .= ("No unlinked occurrence remained to link." :: Text)]))
+                Just nextContent -> do
+                  now <- timestamp
+                  let payload = object
+                        [ "operation" .= ("doc.edit" :: Text)
+                        , "id" .= unlinkedLinkSourceId
+                        , "content" .= nextContent
+                        , "base_revision" .= currentRev
+                        , "updated_at" .= now
+                        ]
+                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                  case applied of
+                    Right () -> pure (jsonResponse status200 (object ["ok" .= True, "linked" .= True]))
+                    Left (problem :: IOException) ->
+                      pure (jsonResponse status409 (object
+                        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+            _ -> pure (jsonResponse status404 (object ["error" .= ("Source document not found." :: Text)]))
+      | unlinkedLinkSourceKind == "issue" -> do
+          rows <- withLiveState selected $ \_ _ database _ _ ->
+            query database
+              "SELECT title,body,revision,status,archived_at,removed_at FROM issues WHERE id=?"
+              [SqlText unlinkedLinkSourceId]
+          case rows of
+            [[SqlText currentTitle, SqlText currentBody, SqlText currentRev, SqlText currentStatus, archivedAt, removedAt]]
+              | removedAt /= SqlNull || archivedAt /= SqlNull ->
+                  pure (jsonResponse status409 (object ["error" .= ("Archived or removed issues cannot be modified." :: Text)]))
+              | otherwise ->
+                  case replaceFirstUnlinkedTerm unlinkedLinkMatchTerm unlinkedLinkTargetRef currentBody of
+                    Nothing ->
+                      pure (jsonResponse status409 (object ["error" .= ("No unlinked occurrence remained to link." :: Text)]))
+                    Just nextBody -> do
+                      now <- timestamp
+                      let payload = object
+                            [ "operation" .= ("issue.edit" :: Text)
+                            , "id" .= unlinkedLinkSourceId
+                            , "title" .= currentTitle
+                            , "body" .= nextBody
+                            , "anchors" .= webIssueAnchors nextBody
+                            , "status" .= currentStatus
+                            , "base_revision" .= currentRev
+                            , "updated_at" .= now
+                            ]
+                      applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+                      case applied of
+                        Right () -> pure (jsonResponse status200 (object ["ok" .= True, "linked" .= True]))
+                        Left (problem :: IOException) ->
+                          pure (jsonResponse status409 (object
+                            [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+            _ -> pure (jsonResponse status404 (object ["error" .= ("Source issue not found." :: Text)]))
+      | otherwise ->
+          pure (jsonResponse status400 (object ["error" .= ("Unsupported source kind." :: Text)]))
+
+isSafeUnlinkedTargetRef :: Text -> Bool
+isSafeUnlinkedTargetRef raw =
+  let ref = Text.strip raw
+  in not (Text.null ref)
+     && not (Text.any (\c -> c == '\n' || c == '\r' || c == ')' || c == ']' || c == '<' || c == '>') ref)
+     && ( "gremlin:/" `Text.isPrefixOf` ref
+          || "/issue/" `Text.isPrefixOf` ref
+          || "/doc/" `Text.isPrefixOf` ref
+          || (isJust (normalizePortablePath ref) && isRepoMarkdownPath ref)
+        )
+
+createIssueApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
+createIssueApi selected csrfToken mutate repositoryId request = do
+  decoded <- decodeJsonBodyLimit (128 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right IssueCreateApiRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 issueCreateCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> do
+          let issueTitle = Text.strip issueCreateTitle
+              issueBody = Text.strip issueCreateBody
+              rawStatus = Text.strip (fromMaybe "backlog" issueCreateStatus)
+              tags = parseWebTags (fromMaybe "" issueCreateTags)
+          if Text.null issueTitle
+            then pure (jsonResponse status422 (object ["error" .= ("Enter a title for the issue." :: Text)]))
+            else if Text.length issueTitle > 300
+              then pure (jsonResponse status422 (object ["error" .= ("Issue titles must be 300 characters or fewer." :: Text)]))
+              else if rawStatus `notElem` ["backlog", "ready", "in_progress", "blocked"]
+                then pure (jsonResponse status422 (object ["error" .= ("Status must be backlog, ready, in_progress, or blocked." :: Text)]))
+                else do
+                  identifier <- newEntityId
+                  now <- timestamp
+                  state <- webRepositoryState (watchedRepository selected)
+                  let payloadFields =
+                        [ "operation" .= ("issue.add" :: Text)
+                        , "id" .= identifier
+                        , "title" .= issueTitle
+                        , "body" .= issueBody
+                        , "tags" .= tags
+                        , "anchors" .= webIssueAnchors issueBody
+                        , "created_at" .= now
+                        , "repository_state" .= state
+                        ] <> if rawStatus == "backlog"
+                               then []
+                               else ["schema" .= (2 :: Int), "status" .= rawStatus]
+                  applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) (object payloadFields))
+                  case applied of
+                    Left (problem :: IOException) ->
+                      pure (jsonResponse status409 (object
+                        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                    Right () ->
+                      pure (jsonResponse status200 (object
+                        [ "ok" .= True
+                        , "id" .= identifier
+                        , "short_id" .= Text.take 8 identifier
+                        , "title" .= issueTitle
+                        , "status" .= rawStatus
+                        , "href" .= ("/issue/" <> identifier <> "?repo=" <> urlComponent repositoryId)
+                        ]))
+
+getDocHistoryApi :: Repository -> TrustContext -> Text -> IO Response
+getDocHistoryApi repo context identifier = do
+  eventsResult <- try (loadVerifiedEvents repo context) :: IO (Either IOException [DataEvent])
+  case eventsResult of
+    Left problem ->
+      pure (jsonResponse status500 (object
+        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+    Right events -> do
+      let revisions = reverse $ concatMap extractDocEvent events
+      pure (jsonResponse status200 (object
+        [ "kind" .= ("doc" :: Text)
+        , "id" .= identifier
+        , "revisions" .= revisions
+        ]))
+ where
+  extractDocEvent ev = fromMaybe [] $ AesonTypes.parseMaybe (withObject "doc event" $ \obj -> do
+    op <- obj .: "operation" :: AesonTypes.Parser Text
+    evId <- obj .: "id" :: AesonTypes.Parser Text
+    if evId /= identifier || op `notElem` ["doc.add", "doc.edit"]
+      then pure []
+      else do
+        content <- obj .: "content" :: AesonTypes.Parser Text
+        ts <- obj .:? "updated_at" :: AesonTypes.Parser (Maybe Text)
+        agent <- obj .:? "agent_id" :: AesonTypes.Parser (Maybe Text)
+        origin <- obj .:? "origin" :: AesonTypes.Parser (Maybe Text)
+        let actorLabel = case agent of
+              Just a | not (Text.null a) -> a
+              _ -> case origin of
+                Just "user" -> "user"
+                _ -> Text.take 12 (dataEventActor ev)
+        pure [object
+          [ "revision" .= dataEventId ev
+          , "short_id" .= Text.take 8 (dataEventId ev)
+          , "operation" .= op
+          , "timestamp" .= fromMaybe "" ts
+          , "actor" .= actorLabel
+          , "agent_id" .= agent
+          , "content" .= content
+          ]]) (dataEventPayload ev)
+
+getIssueHistoryApi :: Repository -> TrustContext -> Text -> IO Response
+getIssueHistoryApi repo context identifier = do
+  eventsResult <- try (loadVerifiedEvents repo context) :: IO (Either IOException [DataEvent])
+  case eventsResult of
+    Left problem ->
+      pure (jsonResponse status500 (object
+        [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+    Right events -> do
+      let revisions = reverse $ concatMap extractIssueEvent events
+      pure (jsonResponse status200 (object
+        [ "kind" .= ("issue" :: Text)
+        , "id" .= identifier
+        , "revisions" .= revisions
+        ]))
+ where
+  extractIssueEvent ev = fromMaybe [] $ AesonTypes.parseMaybe (withObject "issue event" $ \obj -> do
+    op <- obj .: "operation" :: AesonTypes.Parser Text
+    evId <- obj .: "id" :: AesonTypes.Parser Text
+    if evId /= identifier || op `notElem` ["issue.add", "issue.edit"]
+      then pure []
+      else do
+        body <- obj .:? "body" :: AesonTypes.Parser (Maybe Text)
+        title <- obj .:? "title" :: AesonTypes.Parser (Maybe Text)
+        ts1 <- obj .:? "updated_at" :: AesonTypes.Parser (Maybe Text)
+        ts2 <- obj .:? "created_at" :: AesonTypes.Parser (Maybe Text)
+        agent <- obj .:? "agent_id" :: AesonTypes.Parser (Maybe Text)
+        origin <- obj .:? "origin" :: AesonTypes.Parser (Maybe Text)
+        let actorLabel = case agent of
+              Just a | not (Text.null a) -> a
+              _ -> case origin of
+                Just "user" -> "user"
+                _ -> Text.take 12 (dataEventActor ev)
+        case body of
+          Nothing -> pure []
+          Just content -> pure [object
+            [ "revision" .= dataEventId ev
+            , "short_id" .= Text.take 8 (dataEventId ev)
+            , "operation" .= op
+            , "timestamp" .= fromMaybe "" (ts1 <|> ts2)
+            , "actor" .= actorLabel
+            , "agent_id" .= agent
+            , "title" .= title
+            , "content" .= content
+            ]]) (dataEventPayload ev)
+
+getFileHistoryApi :: Repository -> Maybe Text -> IO Response
+getFileHistoryApi repo requestedPath = case requestedPath >>= normalizePortablePath of
+  Nothing -> pure (jsonResponse status400 (object ["error" .= ("Missing or invalid file path." :: Text)]))
+  Just path
+    | not (validRepositoryMarkdown path) ->
+        pure (jsonResponse status400 (object ["error" .= ("Only repository Markdown files support revision history." :: Text)]))
+    | otherwise -> do
+        logRes <- tryIOError (gitText repo ["log", "-n", "30", "--format=%H\x1f%aI\x1f%an\x1f%s", "--", Text.unpack path])
+        let revisions = case logRes of
+              Left _ -> []
+              Right out -> concatMap parseLogLine (Text.lines out)
+        pure (jsonResponse status200 (object
+          [ "kind" .= ("file" :: Text)
+          , "path" .= path
+          , "revisions" .= revisions
+          ]))
+ where
+  parseLogLine line = case Text.splitOn "\x1f" line of
+    [sha, isoDate, author, subject] | not (Text.null sha) ->
+      [object
+        [ "revision" .= sha
+        , "short_id" .= Text.take 8 sha
+        , "operation" .= ("git.commit" :: Text)
+        , "timestamp" .= isoDate
+        , "actor" .= author
+        , "summary" .= subject
+        ]]
+    _ -> []
+
+getFileRevisionApi :: Repository -> Maybe Text -> Maybe Text -> IO Response
+getFileRevisionApi repo requestedPath requestedSha =
+  case (requestedPath >>= normalizePortablePath, Text.strip <$> requestedSha) of
+    (Just path, Just sha)
+      | validRepositoryMarkdown path
+      , Text.length sha >= 7 && Text.length sha <= 40 && Text.all isLowerHexChar sha -> do
+          res <- readGitMarkdownBlob repo sha path
+          case res of
+            Right content -> pure (jsonResponse status200 (object
+              [ "path" .= path
+              , "revision" .= sha
+              , "content" .= content
+              ]))
+            Left err -> pure (jsonResponse status404 (object ["error" .= err]))
+    _ -> pure (jsonResponse status400 (object ["error" .= ("Invalid file path or commit SHA." :: Text)]))
+
+imageExtensionMime :: Text -> Maybe BS.ByteString
+imageExtensionMime ext = case Text.toLower ext of
+  ".png" -> Just "image/png"
+  ".jpg" -> Just "image/jpeg"
+  ".jpeg" -> Just "image/jpeg"
+  ".gif" -> Just "image/gif"
+  ".webp" -> Just "image/webp"
+  ".avif" -> Just "image/avif"
+  _ -> Nothing
+
+validRepositoryImagePath :: Text -> Bool
+validRepositoryImagePath path =
+  let parts = Text.splitOn "/" path
+      ext = Text.pack (takeExtension (Text.unpack path))
+  in not (Text.null path) && not (isAbsolute (Text.unpack path)) &&
+    all (\part -> not (Text.null part) && part /= "." && part /= "..") parts &&
+    ".git" `notElem` parts && ".gremlin" `notElem` parts &&
+    isJust (imageExtensionMime ext)
+
+safeRepositoryImagePath :: Repository -> Text -> IO Bool
+safeRepositoryImagePath repo path
+  | not (validRepositoryImagePath path) = pure False
+  | otherwise = do
+      let rootDir = repositoryRoot repo
+          candidate = rootDir </> Text.unpack path
+      exists <- doesFileExist candidate
+      if not exists then pure False else do
+        let components = drop 1 (scanl (</>) rootDir (map Text.unpack (Text.splitOn "/" path)))
+        symbolic <- or <$> mapM pathIsSymbolicLink components
+        root <- canonicalizePath rootDir
+        resolved <- canonicalizePath candidate
+        let relative = Text.replace "\\" "/" (Text.pack (makeRelative root resolved))
+            parts = Text.splitOn "/" relative
+        pure (not symbolic && not (isAbsolute (Text.unpack relative)) &&
+          not (".." `elem` parts) && ".git" `notElem` parts && ".gremlin" `notElem` parts)
+
+getFileAssetApi :: Repository -> Maybe Text -> IO Response
+getFileAssetApi repo requestedPath = case requestedPath >>= normalizePortablePath of
+  Nothing -> pure (plain status400 "Invalid asset path.")
+  Just path -> do
+    allowed <- safeRepositoryImagePath repo path
+    if not allowed
+      then pure (plain status404 "Image asset not found.")
+      else case imageExtensionMime (Text.pack (takeExtension (Text.unpack path))) of
+        Nothing -> pure (plain status404 "Unsupported image asset.")
+        Just mime -> do
+          let target = repositoryRoot repo </> Text.unpack path
+          readRes <- try (withBinaryFile target ReadMode $ \handle -> do
+            size <- hFileSize handle
+            when (size > 10 * 1024 * 1024) (ioError (userError "Image exceeds 10 MiB limit."))
+            BS.hGet handle (fromIntegral size)) :: IO (Either IOException BS.ByteString)
+          pure $ case readRes of
+            Left _ -> plain status404 "Image asset could not be read."
+            Right bytes -> responseBuilder status200
+              [ (hContentType, mime)
+              , (hCacheControl, "private, max-age=300")
+              , ("X-Content-Type-Options", "nosniff")
+              ] (BSBuilder.byteString bytes)
+
+sniffImageExtension :: BS.ByteString -> Maybe Text
+sniffImageExtension bytes
+  | BS.pack [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] `BS.isPrefixOf` bytes = Just ".png"
+  | BS.pack [0xff, 0xd8, 0xff] `BS.isPrefixOf` bytes = Just ".jpg"
+  | "GIF87a" `BS.isPrefixOf` bytes || "GIF89a" `BS.isPrefixOf` bytes = Just ".gif"
+  | BS.length bytes >= 12 && "RIFF" `BS.isPrefixOf` bytes && BS.take 4 (BS.drop 8 bytes) == "WEBP" = Just ".webp"
+  | otherwise = Nothing
+
+computeRelativePortablePath :: Text -> Text -> Text
+computeRelativePortablePath fromDocPath toRepoPath =
+  let fromParts = case reverse (Text.splitOn "/" fromDocPath) of
+        [] -> []
+        (_ : revDir) -> reverse revDir
+      toParts = Text.splitOn "/" toRepoPath
+      stripShared (x : xs) (y : ys) | x == y = stripShared xs ys
+      stripShared xs ys = (xs, ys)
+      (remFrom, remTo) = stripShared fromParts toParts
+      ups = replicate (length remFrom) ".."
+  in Text.intercalate "/" (ups <> remTo)
+
+uploadFileImageApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
+uploadFileImageApi selected csrfToken repositoryId request = do
+  decoded <- decodeJsonBodyLimit (7 * 1024 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right ImageUploadRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 imageUploadCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> case normalizePortablePath imageUploadDocPath of
+          Nothing -> pure (jsonResponse status400 (object ["error" .= ("Invalid target document path." :: Text)]))
+          Just docPath -> do
+            let repo = watchedRepository selected
+            allowedDoc <- safeRepositoryMarkdownPath repo docPath
+            if not allowedDoc
+              then pure (jsonResponse status403 (object ["error" .= ("Image uploads are only supported for writable repository Markdown files." :: Text)]))
+              else do
+                let rawB64 = case Text.breakOn ";base64," imageUploadDataBase64 of
+                      (_, rest) | not (Text.null rest) -> Text.drop 8 rest
+                      _ -> imageUploadDataBase64
+                    cleanedB64 = Text.filter (not . isSpace) rawB64
+                case Base64.decode (Text.encodeUtf8 cleanedB64) of
+                  Left _ -> pure (jsonResponse status400 (object ["error" .= ("Invalid Base64 image payload." :: Text)]))
+                  Right rawBytes
+                    | BS.length rawBytes > 5 * 1024 * 1024 ->
+                        pure (jsonResponse status413 (object ["error" .= ("Images are limited to 5 MiB." :: Text)]))
+                    | otherwise -> case sniffImageExtension rawBytes of
+                        Nothing ->
+                          pure (jsonResponse status422 (object ["error" .= ("Unsupported image format; use PNG, JPEG, GIF, or WebP." :: Text)]))
+                        Just ext -> withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Exclusive $ \_ -> do
+                          let rootDir = repositoryRoot repo
+                              assetsDir = rootDir </> "assets"
+                              imagesDir = assetsDir </> "images"
+                          assetsSym <- doesDirectoryExist assetsDir >>= \e -> if e then pathIsSymbolicLink assetsDir else pure False
+                          imagesSym <- doesDirectoryExist imagesDir >>= \e -> if e then pathIsSymbolicLink imagesDir else pure False
+                          if assetsSym || imagesSym
+                            then pure (jsonResponse status403 (object ["error" .= ("Refusing to write images through a symbolic link." :: Text)]))
+                            else do
+                              createDirectoryIfMissing True imagesDir
+                              randId <- Text.take 8 <$> newEntityId
+                              let rawName = fromMaybe "image" imageUploadFilename
+                                  baseName = Text.pack (takeFileName (Text.unpack rawName))
+                                  stemRaw = fst (Text.breakOnEnd "." baseName)
+                                  stemNoDot = if Text.null stemRaw then baseName else Text.dropEnd 1 stemRaw
+                                  cleanStem = Text.take 32 (Text.filter (\c -> isAlphaNum c || c == '-' || c == '_') stemNoDot)
+                                  finalStem = if Text.null cleanStem then "image" else cleanStem
+                                  fileName = finalStem <> "-" <> randId <> ext
+                                  repoRelPath = "assets/images/" <> fileName
+                                  target = imagesDir </> Text.unpack fileName
+                                  tmpPath = imagesDir </> (".gremlin-img-" <> Text.unpack randId <> ".tmp")
+                              written <- try (BS.writeFile tmpPath rawBytes >> renameFile tmpPath target) :: IO (Either IOException ())
+                              case written of
+                                Left problem -> do
+                                  void (try (removeFile tmpPath) :: IO (Either IOException ()))
+                                  pure (jsonResponse status500 (object
+                                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                                Right () -> do
+                                  let relMdPath = computeRelativePortablePath docPath repoRelPath
+                                      previewUrl = "/api/file/asset?path=" <> urlComponent repoRelPath <> "&repo=" <> urlComponent repositoryId
+                                  pure (jsonResponse status200 (object
+                                    [ "ok" .= True
+                                    , "repo_path" .= repoRelPath
+                                    , "relative_path" .= relMdPath
+                                    , "preview_url" .= previewUrl
+                                    ]))
+
+safeJsonForScriptTag :: Value -> Text
+safeJsonForScriptTag value =
+  Text.replace "\x2029" "\\u2029"
+    . Text.replace "\x2028" "\\u2028"
+    . Text.replace "&" "\\u0026"
+    . Text.replace ">" "\\u003e"
+    . Text.replace "<" "\\u003c"
+    . Text.decodeUtf8
+    . LBS.toStrict
+    $ encode value
+
+editorRefsJson :: Text -> Workspace -> Value
+editorRefsJson repositoryId workspace =
+  let repoQuery = "?repo=" <> urlComponent repositoryId
+      issueEntries = take 500 $ concat
+        [ let href = "/issue/" <> iid <> repoQuery
+              status = maybe "" healthIssueStatus (Map.lookup iid (healthGraphIssues (workspaceHealthGraph workspace)))
+              val = object ["title" .= title, "status" .= status, "href" .= href]
+          in (Key.fromText (Text.toLower iid), val) :
+             [ (Key.fromText prefix, val)
+             | let prefix = Text.toLower (Text.take 8 iid)
+             , Just (IssueRef targetId _) <- [Map.lookup prefix (workspaceRefPrefixes workspace)]
+             , targetId == iid
+             ]
+        | (iid, title) <- Map.toList (workspaceIssueTitles workspace)
+        ]
+      docPathEntries = take 500
+        [ ( Key.fromText docPath
+          , object ["title" .= docTitle, "href" .= ("/doc/" <> docId <> repoQuery)]
+          )
+        | (docPath, (docId, docTitle)) <- Map.toList (workspaceDocPaths workspace)
+        ]
+      docIdEntries = take 500 $ concat
+        [ let href = "/doc/" <> docId <> repoQuery
+              val = object ["title" .= docTitle, "href" .= href]
+          in (Key.fromText (Text.toLower docId), val) :
+             [ (Key.fromText prefix, val)
+             | let prefix = Text.toLower (Text.take 8 docId)
+             , Just (DocRef targetId _ _) <- [Map.lookup prefix (workspaceRefPrefixes workspace)]
+             , targetId == docId
+             ]
+        | (_, (docId, docTitle)) <- Map.toList (workspaceDocPaths workspace)
+        ]
+      fileBaseCounts = Map.fromListWith (+)
+        [(lastPathPart path, (1 :: Int)) | path <- workspaceRepositoryMarkdown workspace]
+      fileEntries = take 500 $ concat
+        [ let href = "/file?path=" <> urlComponent path <> "&repo=" <> urlComponent repositoryId
+              base = lastPathPart path
+              val = object ["title" .= base, "path" .= path, "href" .= href]
+          in (Key.fromText path, val) :
+             [ (Key.fromText base, val)
+             | base /= path
+             , Map.findWithDefault 0 base fileBaseCounts == 1
+             ]
+        | path <- workspaceRepositoryMarkdown workspace
+        ]
+  in object
+      [ "issues" .= object issueEntries
+      , "docPaths" .= object docPathEntries
+      , "docIds" .= object docIdEntries
+      , "files" .= object fileEntries
+      ]
+
+editorBootstrapScript :: Value -> Text
+editorBootstrapScript cfg =
+  "<script type='application/json' class='editor-bootstrap'>" <> safeJsonForScriptTag cfg <> "</script>"
+
+-- Extracts outbound links/mentions inside Markdown prose (issues, docs, repo .md)
+-- and merges them with explicit relations & backlinks for the Local Graph widget.
+localGraphJson :: Text -> (Text, Text, Text) -> [(Text, Text, Text, Text, Text, Text)] -> Value
+localGraphJson repositoryId (centerKind, centerId, centerTitle) extraEdges =
+  let repoQuery = "?repo=" <> urlComponent repositoryId
+      dedup [] _ = []
+      dedup ((nid, val) : rest) seen
+        | nid == centerId || Set.member nid seen = dedup rest seen
+        | otherwise = val : dedup rest (Set.insert nid seen)
+      neighborVals = take 14 $ dedup
+        [ ( nid
+          , object
+              [ "id" .= nid
+              , "kind" .= nkind
+              , "label" .= nlabel
+              , "title" .= ntitle
+              , "relation" .= nrel
+              , "relationLabel" .= nrelLabel
+              , "href" .= (nhref <> (if "?" `Text.isInfixOf` nhref then "&repo=" <> urlComponent repositoryId else repoQuery))
+              ]
+          )
+        | (nid, nkind, nlabel, ntitle, nrel, nrelLabel, nhref) <- map expandEdge extraEdges
+        ] Set.empty
+  in object
+      [ "center" .= object ["id" .= centerId, "kind" .= centerKind, "title" .= centerTitle]
+      , "neighbors" .= neighborVals
+      ]
+ where
+  expandEdge (nid, nkind, nlabel, ntitle, nrel, nrelLabel) =
+    let href = case nkind of
+          "issue" -> "/issue/" <> urlComponent nid
+          "doc" -> "/doc/" <> urlComponent nid
+          "file" -> "/file?path=" <> urlComponent nid
+          _ -> "/"
+    in (nid, nkind, nlabel, ntitle, nrel, nrelLabel, href)
+
+bodyOutboundGraphEdges :: Workspace -> Text -> [(Text, Text, Text, Text, Text, Text)]
+bodyOutboundGraphEdges workspace content =
+  let lowerContent = Text.toLower content
+      docHits =
+        [ (docId, "doc", lastPathPart docPath, docTitle, "mention", "links to")
+        | (docPath, (docId, docTitle)) <- Map.toList (workspaceDocPaths workspace)
+        , docPath `Text.isInfixOf` content || Text.take 8 (Text.toLower docId) `Text.isInfixOf` lowerContent
+        ]
+      issueHits =
+        [ (iid, "issue", Text.take 8 iid, title, "mention", "mentions")
+        | (iid, title) <- Map.toList (workspaceIssueTitles workspace)
+        , Text.length iid >= 8
+        , Text.take 8 (Text.toLower iid) `Text.isInfixOf` lowerContent
+        ]
+      fileHits =
+        [ (path, "file", lastPathPart path, path, "mention", "references")
+        | path <- workspaceRepositoryMarkdown workspace
+        , path `Text.isInfixOf` content
+        ]
+  in take 16 (docHits <> issueHits <> fileHits)
+
+backlinkGraphEdges :: [BacklinkItem] -> [FileMention] -> [(Text, Text, Text, Text, Text, Text)]
+backlinkGraphEdges items fileMentions =
+  [ case item of
+      IssueBacklink iid title _ _ _ _ _ -> (iid, "issue", Text.take 8 iid, title, "backlink", "mentioned in")
+      DocBacklink did path title _ _ _ -> (did, "doc", lastPathPart path, title, "backlink", "mentioned in")
+  | item <- items
+  ] <>
+  [ (fileMentionPath fm, "file", lastPathPart (fileMentionPath fm), fileMentionPath fm, "backlink", "mentioned in")
+  | fm <- fileMentions
+  , isRepoMarkdownPath (fileMentionPath fm)
+  ]
+
+unlinkedStopTerms :: Set.Set Text
+unlinkedStopTerms = Set.fromList
+  [ "readme", "readme.md", "index", "index.md", "notes", "notes.md"
+  , "docs", "todo", "todo.md", "changelog", "changelog.md"
+  , "license", "license.md", "document", "issue", "design", "spec"
+  ]
+
+stripMarkdownExt :: Text -> Text
+stripMarkdownExt name
+  | ".markdown" `Text.isSuffixOf` Text.toLower name = Text.dropEnd 9 name
+  | ".md" `Text.isSuffixOf` Text.toLower name = Text.dropEnd 3 name
+  | otherwise = name
+
+unlinkedCandidateTerms :: Text -> Text -> Maybe Text -> [Text]
+unlinkedCandidateTerms targetKind title maybePath =
+  let minLen = if targetKind == "issue" then 6 else 4
+      rawList =
+        [ Text.strip title ] <>
+        case maybePath of
+          Nothing -> []
+          Just p ->
+            let base = lastPathPart p
+                stem = stripMarkdownExt base
+            in [base, stem]
+      cleaned = nub $ filter (\t -> Text.length t >= minLen && not (Set.member (Text.toLower t) unlinkedStopTerms)) rawList
+  in sortOn (Down . Text.length) cleaned
+
+isUnlinkedBoundary :: Maybe Char -> Bool
+isUnlinkedBoundary Nothing = True
+isUnlinkedBoundary (Just c) = not (isAlphaNum c)
+
+-- Scans a single Markdown prose line, yielding (charOffset, plainSegment) chunks
+-- that are NOT inside inline code, inline math, Markdown links, or bare URLs.
+plainProseSegments :: Text -> [(Int, Text)]
+plainProseSegments line = go 0 0 (Text.length line) []
+ where
+  go segStart idx total acc
+    | idx >= total = finish segStart total acc
+    | otherwise =
+        let rest = Text.drop idx line
+        in case Text.uncons rest of
+          Nothing -> finish segStart total acc
+          Just (c, _)
+            | c == '`' ->
+                let ticks = Text.length (Text.takeWhile (== '`') rest)
+                    afterOpen = Text.drop ticks rest
+                    needle = Text.replicate ticks "`"
+                    (inside, afterClose) = Text.breakOn needle afterOpen
+                    nextIdx = if Text.null afterClose then total else idx + ticks + Text.length inside + ticks
+                in go nextIdx nextIdx total (appendSeg segStart idx acc)
+            | c == '[' ->
+                case skipMarkdownLink rest of
+                  Just consumed -> go (idx + consumed) (idx + consumed) total (appendSeg segStart idx acc)
+                  Nothing -> go segStart (idx + 1) total acc
+            | c == '$' && not ("$$" `Text.isPrefixOf` rest) ->
+                let afterOpen = Text.drop 1 rest
+                    (inside, afterClose) = Text.breakOn "$" afterOpen
+                in if not (Text.null inside) && not (Text.null afterClose)
+                    then let nextIdx = idx + 1 + Text.length inside + 1
+                         in go nextIdx nextIdx total (appendSeg segStart idx acc)
+                    else go segStart (idx + 1) total acc
+            | "http://" `Text.isPrefixOf` rest || "https://" `Text.isPrefixOf` rest || "gremlin:/" `Text.isPrefixOf` rest ->
+                let urlLen = Text.length (Text.takeWhile (not . isSpace) rest)
+                    nextIdx = idx + max 1 urlLen
+                in go nextIdx nextIdx total (appendSeg segStart idx acc)
+            | otherwise -> go segStart (idx + 1) total acc
+  appendSeg s e acc
+    | e > s = (s, Text.take (e - s) (Text.drop s line)) : acc
+    | otherwise = acc
+  finish s e acc = reverse (appendSeg s e acc)
+
+skipMarkdownLink :: Text -> Maybe Int
+skipMarkdownLink rest =
+  let afterBracket = Text.drop 1 rest
+      (label, afterLabel) = Text.breakOn "](" afterBracket
+  in if Text.null afterLabel
+      then Nothing
+      else
+        let afterMid = Text.drop 2 afterLabel
+            (dest, afterDest) = Text.breakOn ")" afterMid
+        in if Text.null afterDest
+            then Nothing
+            else Just (1 + Text.length label + 2 + Text.length dest + 1)
+
+findTermInLine :: Text -> Text -> Maybe (Int, Text)
+findTermInLine needle line
+  | Text.null needle = Nothing
+  | otherwise =
+      let lowerNeedle = Text.toLower needle
+          needleLen = Text.length needle
+          searchSeg (segOffset, segText) =
+            let lowerSeg = Text.toLower segText
+                loop pos =
+                  let sub = Text.drop pos lowerSeg
+                      (before, rest) = Text.breakOn lowerNeedle sub
+                  in if Text.null rest
+                      then Nothing
+                      else
+                        let rel = pos + Text.length before
+                            absPos = segOffset + rel
+                            prevCh = if absPos > 0 then Just (Text.index line (absPos - 1)) else Nothing
+                            afterIdx = absPos + needleLen
+                            nextCh = if afterIdx < Text.length line then Just (Text.index line afterIdx) else Nothing
+                        in if isUnlinkedBoundary prevCh && isUnlinkedBoundary nextCh
+                            then Just (absPos, Text.take needleLen (Text.drop absPos line))
+                            else loop (rel + 1)
+            in loop 0
+      in listToMaybe [hit | seg <- plainProseSegments line, Just hit <- [searchSeg seg]]
+
+findUnlinkedTermInMarkdown :: [Text] -> Text -> Maybe (Int, Int, Text, Text, Text, Text)
+findUnlinkedTermInMarkdown terms content =
+  let ls = Text.splitOn "\n" content
+      hasFm = case ls of
+        (firstLine : _) -> Text.strip firstLine == "---"
+        _ -> False
+      scan _ _ _ [] = Nothing
+      scan ln inFm fence (line : rest)
+        | inFm =
+            let st = Text.strip line
+                stillFm = not (ln > 0 && (st == "---" || st == "..."))
+            in scan (ln + 1) stillFm fence rest
+        | Just (fChar, fLen) <- fence =
+            let trimmed = Text.dropWhile (== ' ') line
+                fenceRun = Text.takeWhile (== fChar) trimmed
+                closes = Text.length fenceRun >= fLen && Text.null (Text.strip (Text.drop (Text.length fenceRun) trimmed))
+            in scan (ln + 1) False (if closes then Nothing else fence) rest
+        | otherwise =
+            let trimmed = Text.dropWhile (== ' ') line
+            in if "```" `Text.isPrefixOf` trimmed || "~~~" `Text.isPrefixOf` trimmed
+                then
+                  let fChar = fromMaybe '`' (fst <$> Text.uncons trimmed)
+                      fLen = Text.length (Text.takeWhile (== fChar) trimmed)
+                  in scan (ln + 1) False (Just (fChar, fLen)) rest
+                else
+                  case listToMaybe [(term, col, matched) | term <- terms, Just (col, matched) <- [findTermInLine term line]] of
+                    Just (term, col, matched) ->
+                      let rawBefore = Text.take col line
+                          rawAfter = Text.drop (col + Text.length matched) line
+                          snBefore = if Text.length rawBefore > 38 then "…" <> Text.takeEnd 36 rawBefore else rawBefore
+                          snAfter = if Text.length rawAfter > 46 then Text.take 44 rawAfter <> "…" else rawAfter
+                      in Just (ln, col, term, snBefore, matched, snAfter)
+                    Nothing -> scan (ln + 1) False Nothing rest
+  in scan 0 hasFm Nothing ls
+
+replaceFirstUnlinkedTerm :: Text -> Text -> Text -> Maybe Text
+replaceFirstUnlinkedTerm matchTerm targetRef content =
+  case findUnlinkedTermInMarkdown [matchTerm] content of
+    Nothing -> Nothing
+    Just (lineIdx, col, _, _, matched, _) ->
+      let ls = Text.splitOn "\n" content
+          updated =
+            [ if idx == lineIdx
+                then
+                  let prefix = Text.take col line
+                      suffix = Text.drop (col + Text.length matched) line
+                  in prefix <> "[" <> matched <> "](" <> targetRef <> ")" <> suffix
+                else line
+            | (idx, line) <- zip [0 ..] ls
+            ]
+      in Just (Text.intercalate "\n" updated)
+
+queryUnlinkedMentions :: Database -> Text -> (Text, Text, Text, Maybe Text, Text) -> Set.Set Text -> IO [Value]
+queryUnlinkedMentions database repositoryId (targetKind, targetId, targetTitle, targetPath, targetLinkRef) alreadyLinked = do
+  let terms = unlinkedCandidateTerms targetKind targetTitle targetPath
+      repoQuery = "?repo=" <> urlComponent repositoryId
+      shortId = Text.toLower (Text.take 8 targetId)
+      alreadyExplicit txt =
+        let low = Text.toLower txt
+        in (Text.length targetId >= 8 && shortId `Text.isInfixOf` low)
+           || targetLinkRef `Text.isInfixOf` txt
+           || maybe False (`Text.isInfixOf` txt) targetPath
+  if null terms
+    then pure []
+    else do
+      docRows <- query database
+        "SELECT id,path,COALESCE(title,''),content FROM documents ORDER BY updated_at DESC LIMIT 120"
+        []
+      issueRows <- query database
+        "SELECT id,title,body FROM issues WHERE removed_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 120"
+        []
+      let docHits =
+            [ object
+                [ "sourceKind" .= ("doc" :: Text)
+                , "sourceId" .= did
+                , "label" .= lastPathPart dpath
+                , "title" .= (if Text.null dtitle then lastPathPart dpath else dtitle)
+                , "href" .= ("/doc/" <> urlComponent did <> repoQuery)
+                , "matchTerm" .= matchTerm
+                , "snippetBefore" .= snBefore
+                , "snippetMatch" .= snMatch
+                , "snippetAfter" .= snAfter
+                , "targetLinkRef" .= targetLinkRef
+                ]
+            | [SqlText did, SqlText dpath, SqlText dtitle, SqlText dcontent] <- docRows
+            , did /= targetId
+            , not (Set.member did alreadyLinked)
+            , not (alreadyExplicit dcontent)
+            , Just (_, _, matchTerm, snBefore, snMatch, snAfter) <- [findUnlinkedTermInMarkdown terms dcontent]
+            ]
+          issueHits =
+            [ object
+                [ "sourceKind" .= ("issue" :: Text)
+                , "sourceId" .= iid
+                , "label" .= Text.take 8 iid
+                , "title" .= ititle
+                , "href" .= ("/issue/" <> urlComponent iid <> repoQuery)
+                , "matchTerm" .= matchTerm
+                , "snippetBefore" .= snBefore
+                , "snippetMatch" .= snMatch
+                , "snippetAfter" .= snAfter
+                , "targetLinkRef" .= targetLinkRef
+                ]
+            | [SqlText iid, SqlText ititle, SqlText ibody] <- issueRows
+            , iid /= targetId
+            , not (Set.member iid alreadyLinked)
+            , not (alreadyExplicit ibody)
+            , Just (_, _, matchTerm, snBefore, snMatch, snAfter) <- [findUnlinkedTermInMarkdown terms ibody]
+            ]
+      pure (take 8 (docHits <> issueHits))
 
 resolveWebIssueRef :: Database -> Text -> IO (Either Text Text)
 resolveWebIssueRef database rawRef = do
@@ -1727,7 +2980,7 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
   commentAction <- encodeBase64Url <$> randomBytes 16
   rejectAction <- encodeBase64Url <$> randomBytes 16
   rows <- query database
-    "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at,removed_at,removal_reason,removal_actor,removal_agent_id FROM issues WHERE id=?"
+    "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at,removed_at,removal_reason,removal_actor,removal_agent_id,revision FROM issues WHERE id=?"
     [SqlText identifier]
   tags <- query database "SELECT tag FROM issue_tags WHERE issue_id=? ORDER BY tag"
     [SqlText identifier]
@@ -1756,21 +3009,29 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
       failingAnchorCount = length [() | (_, _, "absent", True) <- anchorStatuses]
   workspace0 <- loadWorkspace database leases refs markdown noFilters
   let commitTexts = case rows of
-        [[_, _, SqlText body, _, _, _, _, _, _, _, SqlNull, _, _, _]] ->
+        [[_, _, SqlText body, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
           body : [cBody | [_, SqlText cBody, _, _, _] <- comments]
         _ -> []
   workspace <- withResolvedCommits repo workspace0 commitTexts
   (backlinks, fileMentions, convMentions) <- case rows of
-    [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlNull, _, _, _]] ->
+    [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
       (,,) <$> findBacklinks database "issue" issueId Nothing
            <*> queryFileMentions repo "issue" issueId
            <*> queryConversationMentions Nothing repositoryId "issue" issueId
     _ -> pure ([], [], [])
+  unlinkedMentions <- case rows of
+    [[SqlText issueId, SqlText title, _, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
+      let linkedIds = Set.fromList $
+            [ case b of IssueBacklink iid _ _ _ _ _ _ -> iid; DocBacklink did _ _ _ _ _ -> did | b <- backlinks ] <>
+            [ tid | [_, SqlText tid, _, _] <- outgoing ] <>
+            [ sid | [_, SqlText sid, _, _] <- incoming ]
+      in queryUnlinkedMentions database repositoryId ("issue", issueId, title, Nothing, "/issue/" <> issueId) linkedIds
+    _ -> pure []
   let totalBacklinks = length backlinks + length fileMentions + length convMentions
       render status title = html status . page revision repositoryId title repos repo workspace NavRecord
   pure $ case rows of
     [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlText removedAt,
-      SqlText reason, SqlText actor, agentId]] ->
+      SqlText reason, SqlText actor, agentId, _]] ->
         render pageStatus "Removed issue" $
           breadcrumb "/" "Open work" <>
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Issue tombstone</p>" <>
@@ -1782,7 +3043,7 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
           maybe "" unsentResponse formFailure
     [[SqlText issueId, SqlText title, SqlText body, SqlText status,
       SqlText created, SqlText updated, branch, commit, dirty, archivedAt,
-      SqlNull, _, _, _]] ->
+      SqlNull, _, _, _, SqlText issueRevision]] ->
         let archived = archivedAt /= SqlNull
             blockerCount = Map.findWithDefault 0 issueId (workspaceBlockerCounts workspace)
             whyHtml = if archived || status `elem` ["done", "cancelled"]
@@ -1806,7 +3067,47 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
                    "<a href='#comments'>Comments (" <> tshow (length comments) <> ")</a>" <>
                    (if archived then "" else "<a href='#respond'>Respond</a>") <> "</nav>"
               else ""
+            repoQuery = "?repo=" <> urlComponent repositoryId
+            relOutEdges =
+              [ (tid, "issue", Text.take 8 tid, if Text.null ttitle then Text.take 8 tid else ttitle, kind, kind)
+              | [SqlText kind, SqlText tid, SqlText ttitle, _] <- outgoing
+              ]
+            relInEdges =
+              [ (sid, "issue", Text.take 8 sid, if Text.null stitle then Text.take 8 sid else stitle, kind, "incoming " <> kind)
+              | [SqlText kind, SqlText sid, SqlText stitle, _] <- incoming
+              ]
+            issueLocalGraph = localGraphJson repositoryId ("issue", issueId, title)
+              (relOutEdges <> relInEdges <> backlinkGraphEdges backlinks fileMentions <> bodyOutboundGraphEdges workspace body)
+            issueEditorCfg = object
+              [ "kind" .= ("issue" :: Text)
+              , "repoId" .= repositoryId
+              , "key" .= ("issue:" <> issueId)
+              , "content" .= body
+              , "title" .= title
+              , "baseRevision" .= issueRevision
+              , "csrf" .= csrfToken
+              , "readUrl" .= ("/api/issue/" <> issueId <> repoQuery)
+              , "saveUrl" .= ("/api/issue/" <> issueId <> "/body" <> repoQuery)
+              , "historyUrl" .= ("/api/issue/" <> issueId <> "/history" <> repoQuery)
+              , "createIssueUrl" .= ("/api/issues" <> repoQuery)
+              , "searchUrl" .= ("/api/search" <> repoQuery)
+              , "assetBaseUrl" .= ("/api/file/asset" <> repoQuery)
+              , "sourceLabel" .= ("issue " <> Text.take 8 issueId)
+              , "editable" .= not archived
+              , "placeholder" .= ("Describe the problem, context, math, or acceptance criteria…" :: Text)
+              , "refs" .= editorRefsJson repositoryId workspace
+              , "localGraph" .= issueLocalGraph
+              , "unlinkedMentions" .= unlinkedMentions
+              , "linkUnlinkedUrl" .= ("/api/unlinked/link" <> repoQuery)
+              ]
+            bodyPaper = if archived
+              then "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article>"
+              else "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-issue-" <>
+                   escape issueId <> "'>" <> editorBootstrapScript issueEditorCfg <>
+                   "<article class='markdown' data-gremlin-ssr='true'>" <>
+                   renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article></div>"
         in render pageStatus title $
+          "<div class='doc-layout'><div class='doc-main'>" <>
           breadcrumb "/" "Open work" <>
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Issue</p><h1>" <>
           escape title <> "</h1></div><div class='record-status'>" <> statusBadge status <> waitingBadge <> unblocksBadge <>
@@ -1818,13 +3119,14 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
           timeElement displayTimestamp updated <> "</span>" <> renderRepositoryState branch commit dirty <>
           "</p>" <> claimSummary csrfToken localFingerprint claims formFailure <> jumpBar <> "</header>" <>
           whyHtml <>
-          "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article>" <>
+          bodyPaper <>
           triageSection csrfToken title body status archived (not (null claims)) failingAnchorCount formFailure <>
           relationSection csrfToken archived outgoing incoming formFailure <>
           backlinksSection "issue" issueId backlinks fileMentions convMentions <>
           (if null anchors then "" else detailSection "Source anchors" (anchorStatusList anchorStatuses)) <>
           commentSection workspace comments <>
-          issueActions csrfToken commentAction rejectAction status archived formFailure
+          issueActions csrfToken commentAction rejectAction status archived formFailure <>
+          "</div><aside class='outline-rail' data-gremlin-outline='true' aria-label='On this page' hidden></aside></div>"
     _ -> render status404 "Issue not found" $
       breadcrumb "/" "Open work" <>
       emptyState False "Issue not found"
@@ -1881,11 +3183,76 @@ newIssuePage repos csrfToken repo database leases refs markdown revisionRef repo
         "' placeholder='Issue ID or 8-char prefix…'></div></div>" <>
         tagDatalist (workspaceAllTags workspace) <>
         "<div class='form-field'><label for='new-issue-body'>Description (Markdown)</label>" <>
+        "<div class='ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-new-issue'>" <>
+        editorBootstrapScript (object
+          [ "kind" .= ("new-issue" :: Text)
+          , "repoId" .= repositoryId
+          , "key" .= ("new-issue" :: Text)
+          , "content" .= initialBody
+          , "editable" .= True
+          , "searchUrl" .= ("/api/search?repo=" <> urlComponent repositoryId)
+          , "assetBaseUrl" .= ("/api/file/asset?repo=" <> urlComponent repositoryId)
+          , "formFieldSelector" .= ("#new-issue-body" :: Text)
+          , "placeholder" .= ("Context, acceptance criteria, math, tables, or links to files…" :: Text)
+          , "refs" .= editorRefsJson repositoryId workspace
+          ]) <>
         "<textarea id='new-issue-body' name='body' maxlength='65536' placeholder='Context, acceptance criteria, or links to files…'>\n" <>
-        escape initialBody <> "</textarea></div>" <>
+        escape initialBody <> "</textarea></div></div>" <>
         "<div class='form-actions'><button type='submit' class='btn-primary'>Create issue</button>" <>
         "<a class='btn-secondary' href='/'>Cancel</a></div></form></section>"
   pure (html pageStatus (page revision repositoryId "New issue" repos repo workspace NavRecord content))
+
+newDocumentPage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
+  Text -> Maybe (Status, DocFormFailure) -> IO Response
+newDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId failure = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace database leases refs markdown noFilters
+  let pageStatus = maybe status200 fst failure
+      formFailure = snd <$> failure
+      initialPath = maybe "" docFailurePath formFailure
+      initialTitle = maybe "" docFailureTitle formFailure
+      initialTags = maybe "" docFailureTags formFailure
+      initialContent = maybe "" docFailureContent formFailure
+      errBanner = maybe "" (\f -> "<p class='form-error' role='alert'>" <> escape (docFailureMessage f) <> "</p>") formFailure
+      docEditorCfg = object
+        [ "kind" .= ("new-doc" :: Text)
+        , "repoId" .= repositoryId
+        , "key" .= ("new-doc" :: Text)
+        , "content" .= initialContent
+        , "editable" .= True
+        , "searchUrl" .= ("/api/search?repo=" <> urlComponent repositoryId)
+        , "assetBaseUrl" .= ("/api/file/asset?repo=" <> urlComponent repositoryId)
+        , "formFieldSelector" .= ("#new-doc-content" :: Text)
+        , "placeholder" .= ("Write project notes, design docs, math ($E=mc^2$), or tables…" :: Text)
+        , "refs" .= editorRefsJson repositoryId workspace
+        ]
+      content =
+        breadcrumb "/docs" "Documents" <>
+        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>New document</h1></div>" <>
+        "<section class='paper create-issue-panel'>" <>
+        errBanner <>
+        "<form method='post' action='/docs' class='create-issue-form' data-live-key='create-doc-form'>" <>
+        hiddenField "csrf" csrfToken <>
+        "<div class='form-field'><label for='new-doc-path'>Virtual path</label>" <>
+        "<input id='new-doc-path' type='text' name='path' required maxlength='300' value='" <> escape initialPath <>
+        "' placeholder='gremlin:/notes/architecture.md'></div>" <>
+        "<div class='form-row'>" <>
+        "<div class='form-field'><label for='new-doc-title'>Title (optional)</label>" <>
+        "<input id='new-doc-title' type='text' name='title' maxlength='300' value='" <> escape initialTitle <>
+        "' placeholder='Defaults to filename'></div>" <>
+        "<div class='form-field'><label for='new-doc-tags'>Tags (optional)</label>" <>
+        "<input id='new-doc-tags' type='text' name='tags' list='repo-tags-list' value='" <> escape initialTags <>
+        "' placeholder='e.g. design, architecture'></div></div>" <>
+        tagDatalist (workspaceAllTags workspace) <>
+        "<div class='form-field'><label for='new-doc-content'>Content (Markdown)</label>" <>
+        "<div class='ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-new-doc'>" <>
+        editorBootstrapScript docEditorCfg <>
+        "<textarea id='new-doc-content' name='content' placeholder='Write project memory Markdown…'>\n" <>
+        escape initialContent <> "</textarea></div></div>" <>
+        "<div class='form-actions'><button type='submit' class='btn-primary'>Create document</button>" <>
+        "<a class='btn-secondary' href='/docs'>Cancel</a></div></form></section>"
+  pure (html pageStatus (page revision repositoryId "New document" repos repo workspace NavDocuments content))
 
 decisionsPage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
 decisionsPage repos csrfToken repo database leases refs markdown revisionRef repositoryId = do
@@ -2357,61 +3724,137 @@ documentToc headings
     "<li class='toc-l" <> tshow (min 4 lvl) <> "'><a href='#" <> escape ident <> "'>" <>
     renderDiagnosticText heading <> "</a></li>"
 
-documentPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
-documentPage repos repo database leases refs markdown revisionRef repositoryId identifier = do
+documentPage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
+documentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId identifier = do
   revision <- pageRevision revisionRef (Just repositoryId)
   rows <- query database
-    "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE id=?"
+    "SELECT id,path,COALESCE(title,''),content,updated_at,revision FROM documents WHERE id=?"
     [SqlText identifier]
   workspace0 <- loadWorkspace database leases refs markdown noFilters
-  let docTexts = [content | [_, _, _, SqlText content, _] <- rows]
+  let docTexts = [content | [_, _, _, SqlText content, _, _] <- rows]
   workspace <- withResolvedCommits repo workspace0 docTexts
   (backlinks, fileMentions, convMentions) <- case rows of
-    [[SqlText docId, SqlText path, _, _, _]] ->
+    [[SqlText docId, SqlText path, _, _, _, _]] ->
       (,,) <$> findBacklinks database "doc" docId (Just path)
            <*> queryFileMentions repo "doc" docId
            <*> queryConversationMentions Nothing repositoryId "doc" docId
     _ -> pure ([], [], [])
+  unlinkedMentions <- case rows of
+    [[SqlText docId, SqlText path, SqlText title, _, _, _]] ->
+      let displayTitle = if Text.null title then lastPathPart path else title
+          linkedIds = Set.fromList
+            [ case b of IssueBacklink iid _ _ _ _ _ _ -> iid; DocBacklink did _ _ _ _ _ -> did | b <- backlinks ]
+      in queryUnlinkedMentions database repositoryId ("doc", docId, displayTitle, Just path, path) linkedIds
+    _ -> pure []
   let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
   pure $ case rows of
-    [[SqlText docId, SqlText path, SqlText title, SqlText content, SqlText updated]] ->
+    [[SqlText docId, SqlText path, SqlText title, SqlText content, SqlText updated, SqlText docRevision]] ->
       let displayTitle = if Text.null title then lastPathPart path else title
           cleanedContent = stripDuplicateLeadingHeading displayTitle content
           tocHtml = documentToc (extractMarkdownHeadings 1 cleanedContent)
+          repoQuery = "?repo=" <> urlComponent repositoryId
+          docLocalGraph = localGraphJson repositoryId ("doc", docId, displayTitle)
+            (backlinkGraphEdges backlinks fileMentions <> bodyOutboundGraphEdges workspace content)
+          docEditorCfg = object
+            [ "kind" .= ("doc" :: Text)
+            , "repoId" .= repositoryId
+            , "key" .= ("doc:" <> docId)
+            , "content" .= content
+            , "title" .= displayTitle
+            , "baseRevision" .= docRevision
+            , "csrf" .= csrfToken
+            , "readUrl" .= ("/api/doc/" <> docId <> repoQuery)
+            , "saveUrl" .= ("/api/doc/" <> docId <> repoQuery)
+            , "historyUrl" .= ("/api/doc/" <> docId <> "/history" <> repoQuery)
+            , "createIssueUrl" .= ("/api/issues" <> repoQuery)
+            , "searchUrl" .= ("/api/search" <> repoQuery)
+            , "assetBaseUrl" .= ("/api/file/asset" <> repoQuery)
+            , "sourceLabel" .= path
+            , "editable" .= True
+            , "placeholder" .= ("Write Markdown, math ($E=mc^2$), or tables…" :: Text)
+            , "refs" .= editorRefsJson repositoryId workspace
+            , "localGraph" .= docLocalGraph
+            , "unlinkedMentions" .= unlinkedMentions
+            , "linkUnlinkedUrl" .= ("/api/unlinked/link" <> repoQuery)
+            ]
       in render status200 displayTitle $
+          "<div class='doc-layout'><div class='doc-main'>" <>
           breadcrumb "/docs" "Documents" <>
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Project memory</p><h1>" <>
           escape displayTitle <> "</h1></div><p class='record-meta'><span class='id-with-copy'><code>" <> escape path <>
           "</code>" <> copyButton path "Copy document path" <> "</span><span>Updated " <>
           timeElement displayTimestamp updated <> "</span></p></header>" <>
           tocHtml <>
-          "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent <>
-          "</article>" <>
-          backlinksSection "doc" docId backlinks fileMentions convMentions
+          "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-doc-" <>
+          escape docId <> "'>" <> editorBootstrapScript docEditorCfg <>
+          "<article class='markdown' data-gremlin-ssr='true'>" <>
+          renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent <>
+          "</article></div>" <>
+          backlinksSection "doc" docId backlinks fileMentions convMentions <>
+          "</div><aside class='outline-rail' data-gremlin-outline='true' aria-label='On this page' hidden></aside></div>"
     _ -> render status404 "Document not found" $
       breadcrumb "/docs" "Documents" <>
       emptyState False "Document not found" "It may have been removed or moved to another path."
 
-repositoryDocumentPage :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Response
-repositoryDocumentPage repos repo database leases refs markdown revisionRef repositoryId requestedPath requestedRef requestedWorktree = do
+repositoryDocumentPage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Response
+repositoryDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId requestedPath requestedRef requestedWorktree = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace0 <- loadWorkspace database leases refs markdown noFilters
   let renderWith ws status title = html status . page revision repositoryId title repos repo ws NavDocuments
       missing status heading message = renderWith workspace0 status heading $
         breadcrumb "/docs" "Documents" <> emptyState False heading message
-      renderMarkdownDoc eyebrow path bannerHtml content = do
+      renderMarkdownDoc writable eyebrow path bannerHtml content = do
         workspace <- withResolvedCommits repo workspace0 [content]
         let displayTitle = lastPathPart path
             cleanedContent = stripDuplicateLeadingHeading displayTitle content
             tocHtml = documentToc (extractMarkdownHeadings 1 cleanedContent)
+            ssrBody = renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent
+        paperHtml <- if writable
+          then do
+            digest <- encodeBase64Url <$> sha256 (Text.encodeUtf8 content)
+            unlinkedMentions <- queryUnlinkedMentions database repositoryId
+              ("file", path, displayTitle, Just path, path) Set.empty
+            let repoQuery = urlComponent repositoryId
+                fileLocalGraph = localGraphJson repositoryId ("file", path, displayTitle)
+                  (bodyOutboundGraphEdges workspace content)
+                fileEditorCfg = object
+                  [ "kind" .= ("file" :: Text)
+                  , "repoId" .= repositoryId
+                  , "key" .= ("file:" <> path)
+                  , "filePath" .= path
+                  , "docPath" .= path
+                  , "content" .= content
+                  , "title" .= displayTitle
+                  , "baseSha256" .= digest
+                  , "csrf" .= csrfToken
+                  , "readUrl" .= ("/api/file?path=" <> urlComponent path <> "&repo=" <> repoQuery)
+                  , "saveUrl" .= ("/api/file?repo=" <> repoQuery)
+                  , "historyUrl" .= ("/api/file/history?path=" <> urlComponent path <> "&repo=" <> repoQuery)
+                  , "fileRevisionUrl" .= ("/api/file/revision?path=" <> urlComponent path <> "&repo=" <> repoQuery)
+                  , "uploadImageUrl" .= ("/api/file/upload-image?repo=" <> repoQuery)
+                  , "createIssueUrl" .= ("/api/issues?repo=" <> repoQuery)
+                  , "searchUrl" .= ("/api/search?repo=" <> repoQuery)
+                  , "assetBaseUrl" .= ("/api/file/asset?repo=" <> repoQuery)
+                  , "sourceLabel" .= path
+                  , "editable" .= True
+                  , "placeholder" .= ("Edit repository Markdown, math, or tables…" :: Text)
+                  , "refs" .= editorRefsJson repositoryId workspace
+                  , "localGraph" .= fileLocalGraph
+                  , "unlinkedMentions" .= unlinkedMentions
+                  , "linkUnlinkedUrl" .= ("/api/unlinked/link?repo=" <> repoQuery)
+                  ]
+            pure $ "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-file-" <>
+              escape path <> "'>" <> editorBootstrapScript fileEditorCfg <>
+              "<article class='markdown' data-gremlin-ssr='true'>" <> ssrBody <> "</article></div>"
+          else pure ("<article class='markdown paper'>" <> ssrBody <> "</article>")
         pure $ renderWith workspace status200 displayTitle $
+          "<div class='doc-layout'><div class='doc-main'>" <>
           breadcrumb "/docs" "Documents" <>
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>" <> escape eyebrow <> "</p><h1>" <>
           escape displayTitle <> "</h1></div><p class='record-meta'><span class='id-with-copy'><code>" <> escape path <>
           "</code>" <> copyButton path "Copy file path" <> "</span></p></header>" <>
-          bannerHtml <> tocHtml <>
-          "<article class='markdown paper'>" <>
-          renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent <> "</article>"
+          bannerHtml <> tocHtml <> paperHtml <>
+          "</div><aside class='outline-rail' data-gremlin-outline='true' aria-label='On this page' hidden></aside></div>"
       normalizedRequest = requestedPath >>= normalizePortablePath
   case normalizedRequest of
     Nothing -> pure (missing status404 "File not found"
@@ -2436,7 +3879,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                     commitLink = "<a class='commit-ref-link' href='/commit/" <> escape refSha <> "'><code>" <> escape (Text.take 8 refSha) <> "</code></a>"
                     banner = fileNotice "info"
                       ("Viewing <code>" <> escape path <> "</code> from " <> refLabel <> " (" <> commitLink <> ")" <> checkoutLink <> ".")
-                renderMarkdownDoc "Repository file (Git revision)" path banner content
+                renderMarkdownDoc False "Repository file (Git revision)" path banner content
               Left msg -> pure (missing status404 "File not found at revision" (escape msg))
 
       -- Explicit ?worktree=<key> (opt-in only, strictly matched against git worktree list)
@@ -2453,7 +3896,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                     banner = fileNotice "warn"
                       ("Uncommitted working copy from sibling worktree <code>" <> escape (worktreeLabel wt) <>
                        "</code> (" <> branchNote <> ") — not in the current checkout.")
-                renderMarkdownDoc "Sibling worktree file" path banner content
+                renderMarkdownDoc False "Sibling worktree file" path banner content
               Left msg -> pure (missing status404 "File not found in worktree" (escape msg))
 
       -- Default lookup: fast path -> gitignored local file -> branches / history / worktrees / filename matches
@@ -2461,7 +3904,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
         | path `elem` workspaceRepositoryMarkdown workspace0 -> do
             result <- readRepositoryMarkdown repo path
             case result of
-              Right content -> renderMarkdownDoc "Repository file" path "" content
+              Right content -> renderMarkdownDoc True "Repository file" path "" content
               Left message -> pure (missing status422 "File cannot be shown" (escape message))
         | otherwise -> do
             localIgnored <- safeRepositoryMarkdownPath repo path
@@ -2472,7 +3915,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                   Right content ->
                     let banner = fileNotice "info"
                           "Gitignored local file — present in this checkout, excluded from <code>/docs</code> by <code>.gitignore</code>."
-                    in renderMarkdownDoc "Local file (gitignored)" path banner content
+                    in renderMarkdownDoc True "Local file (gitignored)" path banner content
                   Left message -> pure (missing status422 "File cannot be shown" (escape message))
               else do
                 branchMatches <- findPathInLocalBranches repo path
@@ -2517,7 +3960,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                             banner = fileNotice "info"
                               ("Not in current checkout — showing committed copy from local branch <code>" <> escape firstBranch <>
                                "</code> (" <> commitLink <> ")" <> extraLinksHtml otherBranches <> ".")
-                        in renderMarkdownDoc "Repository file (other branch)" path banner content
+                        in renderMarkdownDoc False "Repository file (other branch)" path banner content
                       Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc [] historyMatch matchingWorktrees sameNameDocs sameNameRepo
                   -- Priority 2: renamed or deleted in current branch's Git history
                   [] -> case historyMatch of
@@ -2533,7 +3976,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                                     ("Moved from <code>" <> escape path <> "</code> to <a href='/file?path=" <> escape (urlComponent newPath) <>
                                      "'><code>" <> escape newPath <> "</code></a> in commit " <> commitLink <> " (" <> timeElement displayTimestamp date <> ")" <>
                                      extraLinksHtml [] <> ".")
-                              in renderMarkdownDoc "Repository file (moved)" newPath banner content
+                              in renderMarkdownDoc False "Repository file (moved)" newPath banner content
                             Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                         else renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                     Just (HistoryDeleted deleteSha parentSha date subject) -> do
@@ -2544,7 +3987,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                               banner = fileNotice "warn"
                                 ("Deleted in commit " <> commitLink <> " (" <> timeElement displayTimestamp date <> ") — showing last revision before deletion" <>
                                  extraLinksHtml [] <> ".")
-                          in renderMarkdownDoc "Repository file (deleted)" path banner content
+                          in renderMarkdownDoc False "Repository file (deleted)" path banner content
                         Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                     Just (HistoryRevision sha date subject) -> do
                       blobRes <- readGitMarkdownBlob repo sha path
@@ -2554,7 +3997,7 @@ repositoryDocumentPage repos repo database leases refs markdown revisionRef repo
                               banner = fileNotice "warn"
                                 ("Not in working tree — showing last committed revision from " <> commitLink <>
                                  " (" <> timeElement displayTimestamp date <> ")" <> extraLinksHtml [] <> ".")
-                          in renderMarkdownDoc "Repository file (Git history)" path banner content
+                          in renderMarkdownDoc False "Repository file (Git history)" path banner content
                         Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                     Nothing ->
                       renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
@@ -2747,8 +4190,8 @@ documentsPage repos repo database leases refs markdown revisionRef repositoryId 
            "</p>" <> documentTree expandDefault route rows <> "</section>"
       title = "Documents" <> maybe "" (\value -> " matching “" <> value <> "”") needle
       content =
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>" <> escape title <> "</h1></div>" <>
+        "<div class='workspace-heading workspace-heading-row'><div><p class='eyebrow'>" <> escape (repositoryName repo) <>
+        "</p><h1>" <> escape title <> "</h1></div><a class='btn-primary new-doc-btn' href='/docs/new'>+ New doc</a></div>" <>
         listFilter repositoryId "/docs" [] needle "Filter by title or path" <>
         (case needle of
           Nothing -> ""
@@ -4052,10 +5495,10 @@ page revision repositoryId title repos repo workspace location content =
   "<!doctype html><html lang='en'><head><meta charset='utf-8'>" <>
   "<meta name='viewport' content='width=device-width,initial-scale=1'><title>" <>
   escape title <> " · Gremlin</title><link rel='icon' href='/assets/gremlin-icon.png?v=2'>" <>
-  "<script src='/theme.js'></script><style>" <> styles <>
+  "<script src='/theme.js'></script><link rel='stylesheet' href='/assets/editor.css'><style>" <> styles <>
   "</style><script src='/live.js' data-revision='" <> escape revision <>
   "' data-repository='" <> escape repositoryId <>
-  "' defer></script></head><body><a class='skip-link' href='#main'>Skip to workspace</a>" <>
+  "' defer></script><script src='/assets/editor.js' defer></script></head><body><a class='skip-link' href='#main'>Skip to workspace</a>" <>
   -- The narrow-screen navigation drawer works without JavaScript via the checkbox,
   -- while live.js wires the accessible button in topbar.
   "<input type='checkbox' id='nav-toggle' class='nav-toggle' aria-hidden='true' tabindex='-1'>" <>
@@ -4089,6 +5532,8 @@ keyboardHelpDialog =
   "<div><dt><kbd>Enter</kbd></dt><dd>Open selected issue</dd></div>" <>
   "<div><dt><kbd>n</kbd></dt><dd>Create a new issue</dd></div>" <>
   "<div><dt><kbd>c</kbd></dt><dd>Focus comment box on an issue</dd></div>" <>
+  "<div><dt><kbd>⌘S</kbd></dt><dd>Save current Markdown document or issue draft</dd></div>" <>
+  "<div><dt><kbd>⌘E</kbd></dt><dd>Toggle Live Preview / Raw Source editor mode</dd></div>" <>
   "<div><dt><kbd>?</kbd></dt><dd>Toggle this help dialog</dd></div>" <>
   "<div><dt><kbd>Esc</kbd></dt><dd>Close dialogs, menus, or blur search</dd></div>" <>
   "</dl></div></div>"
@@ -4580,6 +6025,7 @@ data CommitSummary = CommitSummary
 data MarkdownLinkResolver = MarkdownLinkResolver
   { mdLink :: !(Text -> Maybe Text)
   , mdMissingFileLink :: !(Text -> Maybe (Text, Text))
+  , mdImageSrc :: !(Text -> Maybe Text)
   , mdRefPrefixes :: !(Map.Map Text RefTarget)
   , mdDocPaths :: !(Map.Map Text (Text, Text))
   , mdRepoMarkdown :: !(Set.Set Text)
@@ -4643,8 +6089,8 @@ renderBlocks offset resolve (line : rest)
   | isRule line = textBuilder "<hr>" <> renderBlocks offset resolve rest
   | isBlockquote line =
       let (quoted, remaining) = span isBlockquote (line : rest)
-      in textBuilder "<blockquote>" <> renderBlocks offset resolve (map unquoteLine quoted) <>
-         textBuilder "</blockquote>" <> renderBlocks offset resolve remaining
+      in renderBlockquoteOrCallout offset resolve (map unquoteLine quoted) <>
+         renderBlocks offset resolve remaining
   | Just marker <- markdownListMarker line
   , listIndent marker <= 3 =
       let (items, remaining) = collectListItems marker rest
@@ -4669,6 +6115,49 @@ headingBuilder resolve level heading =
      escapedBuilder identifier <> textBuilder "'>" <>
      renderInlineBuilder resolve True heading <> textBuilder "</h" <> textBuilder tag <>
      textBuilder ">"
+
+parseCalloutHeader :: Text -> Maybe (Text, Text, Text, Maybe Bool, Text)
+parseCalloutHeader raw =
+  let trimmed = Text.strip raw
+  in case Text.stripPrefix "[!" trimmed of
+    Nothing -> Nothing
+    Just afterOpen -> case Text.breakOn "]" afterOpen of
+      (rawKind, rest)
+        | not (Text.null rest) ->
+            let kindKey = Text.toLower (Text.strip rawKind)
+                afterClose = Text.drop 1 rest
+                (foldState, afterFold) = case Text.uncons afterClose of
+                  Just ('+', r) -> (Just True, r)
+                  Just ('-', r) -> (Just False, r)
+                  _ -> (Nothing, afterClose)
+                customTitle = Text.strip afterFold
+            in case kindKey of
+              "note" -> Just ("note", "Note", "ⓘ", foldState, if Text.null customTitle then "Note" else customTitle)
+              "tip" -> Just ("tip", "Tip", "✦", foldState, if Text.null customTitle then "Tip" else customTitle)
+              "warning" -> Just ("warning", "Warning", "▲", foldState, if Text.null customTitle then "Warning" else customTitle)
+              "important" -> Just ("important", "Important", "◆", foldState, if Text.null customTitle then "Important" else customTitle)
+              "caution" -> Just ("caution", "Caution", "⊘", foldState, if Text.null customTitle then "Caution" else customTitle)
+              _ -> Nothing
+      _ -> Nothing
+
+renderBlockquoteOrCallout :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
+renderBlockquoteOrCallout offset resolve innerLines = case innerLines of
+  (firstLine : bodyLines)
+    | Just (kindClass, _, icon, foldState, titleText) <- parseCalloutHeader firstLine ->
+        let bodyHtml = if null bodyLines then mempty else renderBlocks offset resolve bodyLines
+            titleHtml = "<span class='callout-icon' aria-hidden='true'>" <> icon <> "</span><span>" <>
+              escape titleText <> "</span>"
+        in case foldState of
+          Just isOpen ->
+            textBuilder ("<details class='callout callout-" <> kindClass <> "'" <> (if isOpen then " open" else "") <>
+              "><summary class='callout-title'>" <> titleHtml <> "</summary><div class='callout-body'>") <>
+            bodyHtml <> textBuilder "</div></details>"
+          Nothing ->
+            textBuilder ("<aside class='callout callout-" <> kindClass <> "'><p class='callout-title'>" <>
+              titleHtml <> "</p><div class='callout-body'>") <>
+            bodyHtml <> textBuilder "</div></aside>"
+  _ ->
+    textBuilder "<blockquote>" <> renderBlocks offset resolve innerLines <> textBuilder "</blockquote>"
 
 -- CommonMark line endings: a plain newline is a soft break, rendered as
 -- whitespace. Two trailing spaces become the equivalent backslash hard break,
@@ -5283,6 +6772,9 @@ renderImage resolve label target
   | supportedDataImage target = textBuilder "<img src='" <> escapedBuilder target <>
       textBuilder "' alt='" <> escapedBuilder label <>
       textBuilder "' loading='lazy' decoding='async'>"
+  | Just assetUrl <- mdImageSrc resolve target = textBuilder "<img src='" <> escapedBuilder assetUrl <>
+      textBuilder "' alt='" <> escapedBuilder label <>
+      textBuilder "' loading='lazy' decoding='async'>"
   | isExternalLink target = textBuilder "<span class='image-reference'>Image: " <>
       externalLink target (escapedBuilder displayLabel) <> textBuilder "</span>"
   | Just href <- mdLink resolve target = textBuilder "<span class='image-reference'>Image: " <>
@@ -5316,7 +6808,7 @@ isExternalLink target = any (`Text.isPrefixOf` foldedPrefix)
   foldedPrefix = Text.toCaseFold (Text.take 8 target)
 
 defaultMarkdownLink :: MarkdownLinkResolver
-defaultMarkdownLink = MarkdownLinkResolver defaultLink (const Nothing) Map.empty Map.empty Set.empty Map.empty True
+defaultMarkdownLink = MarkdownLinkResolver defaultLink (const Nothing) (const Nothing) Map.empty Map.empty Set.empty Map.empty True
 
 defaultLink :: Text -> Maybe Text
 defaultLink target =
@@ -5332,6 +6824,7 @@ workspaceMarkdownLink :: Workspace -> Maybe Text -> MarkdownLinkResolver
 workspaceMarkdownLink workspace basePath = MarkdownLinkResolver
   { mdLink = resolve
   , mdMissingFileLink = resolveMissing
+  , mdImageSrc = resolveImage
   , mdRefPrefixes = workspaceRefPrefixes workspace
   , mdDocPaths = workspaceDocPaths workspace
   , mdRepoMarkdown = allRepoMarkdown
@@ -5339,6 +6832,14 @@ workspaceMarkdownLink workspace basePath = MarkdownLinkResolver
   , mdAutolinks = True
   }
  where
+  resolveImage target =
+    let (rawPath, _) = splitLinkFragment target
+    in if Text.null rawPath || isExternalLink rawPath || "gremlin:/" `Text.isPrefixOf` rawPath
+         then Nothing
+         else case resolveMarkdownPath basePath rawPath of
+           Just resolved | validRepositoryImagePath resolved ->
+             Just ("/api/file/asset?path=" <> urlComponent resolved)
+           _ -> Nothing
   allRepoMarkdown = Set.union (Set.fromList (workspaceRepositoryMarkdown workspace))
     (workspaceLocalMarkdown workspace)
   documents = [(identifier, path) |
@@ -5645,6 +7146,29 @@ liveScript = javascript status200
 themeScript :: Response
 themeScript = javascript status200 (Text.decodeUtf8 themeJavascript)
 
+editorScript :: Response
+editorScript = responseBuilder status200
+  ((hContentType, "text/javascript; charset=utf-8") : securityHeaders)
+  (BSBuilder.byteString editorJavascript)
+
+editorStyle :: Response
+editorStyle = responseBuilder status200
+  ((hContentType, "text/css; charset=utf-8") : securityHeaders)
+  (BSBuilder.byteString editorStylesheet)
+
+mermaidScript :: Response
+mermaidScript = responseBuilder status200
+  [ (hContentType, "text/javascript; charset=utf-8")
+  , (hContentEncoding, "gzip")
+  , ("Vary", "Accept-Encoding")
+  , (hCacheControl, "public, max-age=3600")
+  , ("X-Content-Type-Options", "nosniff")
+  ]
+  (BSBuilder.byteString mermaidJavascriptGzip)
+
+katexFontMap :: Map.Map Text BS.ByteString
+katexFontMap = Map.fromList [(Text.pack name, bytes) | (name, bytes) <- katexFonts]
+
 styles :: Text
 styles = Text.unlines
   [ ".live-indicator .live-label{width:auto;height:auto;border-radius:0;background:none;box-shadow:none}.live-indicator[data-state='reconnecting']>span:first-child{background:var(--amber)}.retained-draft{color:var(--muted);font-size:.8rem}.issue-actions button:disabled{opacity:.5;cursor:not-allowed}.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.live-changed{outline:3px solid transparent;outline-offset:2px;animation:live-changed 2.4s ease-out}@keyframes live-changed{from{outline-color:color-mix(in srgb,var(--amber) 70%,transparent)}}@media(prefers-reduced-motion:reduce){.live-changed{animation:none}}"
@@ -5732,7 +7256,7 @@ cookieName token = "gremlin_token_" <> Text.take 12 token
 
 securityHeaders :: ResponseHeaders
 securityHeaders =
-  [ ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+  [ ("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
   , ("X-Content-Type-Options", "nosniff")
   -- no-referrer also makes Chrome send Origin: null on native form POSTs.
   -- Retain same-origin provenance while still hiding referrers off-origin.

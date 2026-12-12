@@ -169,7 +169,7 @@
       if (href.startsWith('#')) continue;
       const url = new URL(href, base);
       if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/file' ||
-          url.pathname === '/docs' || url.pathname === '/decisions' || url.pathname === '/health' ||
+          url.pathname === '/docs' || url.pathname === '/docs/new' || url.pathname === '/decisions' || url.pathname === '/health' ||
           url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc|commit|conversation)\//.test(url.pathname))) {
         url.searchParams.set('repo', repository);
         link.setAttribute('href', url.pathname + url.search + url.hash);
@@ -180,6 +180,12 @@
       if (url.origin !== location.origin) continue;
       url.searchParams.set('repo', repository);
       form.setAttribute('action', url.pathname + url.search);
+    }
+    for (const img of doc.querySelectorAll("img[src^='/api/file/asset']")) {
+      const url = new URL(img.getAttribute('src'), base);
+      if (url.origin !== location.origin) continue;
+      url.searchParams.set('repo', repository);
+      img.setAttribute('src', url.pathname + url.search);
     }
   }
   function pinLocation(repository) {
@@ -211,6 +217,23 @@
       current.nodeValue = incoming.nodeValue;
       return;
     }
+    // Preserve mounted unified CodeMirror 6 editors across live SSE patches;
+    // deliver the incoming bootstrap payload so the editor can 3-way merge cleanly.
+    if (current.matches('[data-gremlin-outline]')) {
+      return;
+    }
+    if (current.matches('[data-gremlin-editor]')) {
+      const nextBoot = incoming.querySelector('script.editor-bootstrap[type="application/json"]');
+      if (nextBoot) {
+        try {
+          const payload = JSON.parse(nextBoot.textContent || '{}');
+          window.dispatchEvent(new CustomEvent('gremlin:editor-incoming', {
+            detail: {host: current, payload}
+          }));
+        } catch {}
+      }
+      return;
+    }
     const keepAttribute = name =>
       (current.matches('details') && name === 'open') ||
       (current.matches('#kbd-modal') && name === 'hidden') ||
@@ -236,6 +259,10 @@
     if (current.matches('input[type=checkbox]:disabled')) current.checked = incoming.checked;
   }
   function retainDraft(node) {
+    if (node.nodeType === Node.ELEMENT_NODE &&
+        node.matches('.gslash-menu, .gwiki-menu, .gsel-bubble, .ged-zen-bar, .gfn-tooltip, .ghist-backdrop, .gdraft-backdrop, .gtbl-menu')) {
+      return true;
+    }
     if (node.nodeType !== Node.ELEMENT_NODE || !node.matches('form, .issue-actions, .reject-disclosure') ||
         ![...node.querySelectorAll('textarea')].some(input => input.value.trim())) return false;
     for (const button of node.querySelectorAll('button')) button.disabled = true;
@@ -292,6 +319,20 @@
     const items = [];
     items.push({kind: 'action', id: 'jump', title: 'Quick jump to issue, doc, file, tag, or commit', subtitle: 'Search workspace', shortcut: '⌘P', run: () => openPalette('jump')});
     items.push({kind: 'action', id: 'new', title: 'Create new issue', subtitle: '/new', shortcut: 'n', href: '/new'});
+    items.push({kind: 'action', id: 'new-doc', title: 'Create new document', subtitle: '/docs/new', href: '/docs/new'});
+    const saveEditorBtn = document.querySelector('.ged-btn-save:not([hidden])');
+    if (saveEditorBtn) {
+      items.push({kind: 'action', id: 'editor-save', title: 'Save current document', subtitle: 'Write unsaved Markdown draft', shortcut: '⌘S', run: () => saveEditorBtn.click()});
+    }
+    const modeEditorBtn = document.querySelector('.ged-mode-btn');
+    if (modeEditorBtn) {
+      items.push({kind: 'action', id: 'editor-mode', title: 'Toggle Live Preview / Source mode', subtitle: 'Markdown editor view', shortcut: '⌘E', run: () => modeEditorBtn.click()});
+      items.push({kind: 'action', id: 'editor-zen', title: 'Toggle Focus / Zen mode', subtitle: 'Distraction-free writing sheet', shortcut: '⌘⇧F', run: () => window.GremlinEditor?.toggleZen?.()});
+    }
+    const taskPill = document.querySelector('.ged-task-pill:not([hidden])');
+    if (taskPill) {
+      items.push({kind: 'action', id: 'editor-sort-tasks', title: 'Sort completed tasks to bottom', subtitle: 'Checklist tidy', run: () => window.GremlinEditor?.sortTasks?.()});
+    }
     if (document.getElementById('list-filter-q')) {
       items.push({kind: 'action', id: 'filter', title: 'Focus filter input', subtitle: 'Filter issues on this page', shortcut: '/', run: () => { const s = document.getElementById('list-filter-q'); if (s) { s.focus(); s.select(); } }});
     }
@@ -516,11 +557,15 @@
   let previewShowTimer, previewHideTimer, previewAnchor, previewFetchCtrl;
   const previewEl = () => document.getElementById('hover-preview');
 
+  const PREVIEW_ANCHOR_SELECTOR = 'a[href], [data-href]';
+
   function previewTargetFor(link) {
-    if (!link || !link.matches('a[href]')) return null;
+    if (!link || !link.matches(PREVIEW_ANCHOR_SELECTOR)) return null;
     if (link.closest('.nav-link, .breadcrumb, .repo-switcher, .issue-card h3, .jump-bar, .hover-preview, .cmd-palette')) return null;
+    const rawHref = link.getAttribute('href') || link.getAttribute('data-href');
+    if (!rawHref) return null;
     let url;
-    try { url = new URL(link.getAttribute('href'), location.href); } catch { return null; }
+    try { url = new URL(rawHref, location.href); } catch { return null; }
     if (url.origin !== location.origin) return null;
     // Tag pills & sidebar tag filters
     if (link.matches('.tag-pill, .tag-filter')) {
@@ -683,7 +728,7 @@
       clearTimeout(previewHideTimer);
       return;
     }
-    const link = event.target.closest('a[href]');
+    const link = event.target.closest(PREVIEW_ANCHOR_SELECTOR);
     const target = previewTargetFor(link);
     if (!target) return;
     clearTimeout(previewHideTimer);
@@ -695,11 +740,11 @@
   });
 
   document.addEventListener('mouseout', event => {
-    const fromLink = event.target.closest('a[href]');
+    const fromLink = event.target.closest(PREVIEW_ANCHOR_SELECTOR);
     const fromCard = event.target.closest('#hover-preview');
     if (!fromLink && !fromCard) return;
     const to = event.relatedTarget;
-    if (to && (to.closest?.('#hover-preview') || (previewAnchor && to.closest?.('a[href]') === previewAnchor))) return;
+    if (to && (to.closest?.('#hover-preview') || (previewAnchor && to.closest?.(PREVIEW_ANCHOR_SELECTOR) === previewAnchor))) return;
     clearTimeout(previewShowTimer);
     clearTimeout(previewHideTimer);
     previewHideTimer = setTimeout(hidePreview, 180);
@@ -718,10 +763,11 @@
     const scroll = [...document.querySelectorAll('.sidebar, textarea, pre, .table-scroll')]
       .map(node => [node, node.scrollLeft, node.scrollTop]);
     const x = window.scrollX, y = window.scrollY;
-    const anchor = [...document.querySelectorAll('#main .issue-card, #main .markdown > *, #main .record-header, #main .detail-section')]
+    const anchor = [...document.querySelectorAll('#main .issue-card, #main .ged-host, #main .markdown > *, #main .record-header, #main .detail-section')]
       .find(node => { const box = node.getBoundingClientRect(); return box.bottom > 80 && box.top < innerHeight; });
     const top = anchor?.getBoundingClientRect().top;
     patchChildren(document.body, incoming.body);
+    window.GremlinEditor?.mountAll();
     document.title = incoming.title;
     syncTheme();
     if (focused?.isConnected && document.activeElement !== focused) focused.focus({preventScroll: true});
