@@ -55,15 +55,19 @@ import Gremlin.Conversations
   , ConversationDetail (..)
   , ConversationIndexStats (..)
   , ConversationLink (..)
+  , ConversationListFilter (..)
   , ConversationMention (..)
   , ConversationSummary (..)
   , ConversationTurn (..)
   , conversationConfigPath
+  , emptyConversationIndexStats
   , isRepoConversationsEnabled
-  , listRepoConversations
   , loadConversationConfig
-  , loadConversationDetailFocused
+  , loadConversationDetailAndStatsWithConfig
   , loadConversationStats
+  , loadConversationStatsWithConfig
+  , loadRepoConversationsPageWithConfig
+  , loadTopLevelConversationCountWithConfig
   , queryConversationMentions
   )
 import Gremlin.Crypto (randomBytes, sha256)
@@ -1339,11 +1343,12 @@ healthPage repos repo database leases refs markdown revisionRef repositoryId req
 repoPage :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> [(Text, Text)] -> Database -> [LiveLease] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
 repoPage repos csrfToken repo context refs database leases markdown revisionRef repositoryId maybeNotice = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
-  configEntries <- loadConfigEntries database
   convCfg <- loadConversationConfig
   cfgPath <- conversationConfigPath
   convStats <- loadConversationStats Nothing repositoryId
+  workspace <- loadWorkspaceWithConvCount (isRepoConversationsEnabled convCfg repositoryId, cisTotalConversations convStats)
+    repo database leases refs markdown noFilters
+  configEntries <- loadConfigEntries database
   (fileScanCount, fileMentionCount) <- loadFileIndexStats repo
   let state = trustContextState context
       proto = trustStateProtocol state
@@ -1741,29 +1746,18 @@ conversationsPage
   -> IORef Revisions -> Text -> Request -> IO Response
 conversationsPage repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
-  convStats <- loadConversationStats Nothing repositoryId
-  allConvs <- if workspaceConversationsEnabled workspace
-    then listRepoConversations Nothing repositoryId
-    else pure []
-  let activeSource = mfilter (not . Text.null) (Text.strip <$> queryText "source" request)
+  convCfg <- loadConversationConfig
+  let convsEnabled = isRepoConversationsEnabled convCfg repositoryId
+      activeSource = mfilter (not . Text.null) (Text.strip <$> queryText "source" request)
       activeFilter = mfilter (`elem` ["running", "pinned", "mentioned"]) (Text.strip <$> queryText "filter" request)
       needle = mfilter (not . Text.null) (Text.strip <$> queryText "q" request)
-      matchesConv ConversationSummary {..} =
-        maybe True (== csSource) activeSource &&
-        (case activeFilter of
-          Just "running" -> csStatus == "running"
-          Just "pinned" -> csPinned
-          Just "mentioned" -> csMentionCount > 0
-          _ -> True) &&
-        case needle of
-          Nothing -> True
-          Just q ->
-            let lq = Text.toLower q
-                hay = Text.toLower (csTitle <> " " <> csConvId <> " " <> fromMaybe "" csGitBranch <> " " <> fromMaybe "" csModel)
-            in lq `Text.isInfixOf` hay
-      shown = filter matchesConv allConvs
-      convListHref src flt q = "/conversations" <> queryHref
+      listFlt = ConversationListFilter activeSource activeFilter needle
+  (convStats, shown) <- if convsEnabled
+    then loadRepoConversationsPageWithConfig convCfg Nothing repositoryId listFlt
+    else pure (emptyConversationIndexStats, [])
+  workspace <- loadWorkspaceWithConvCount (convsEnabled, cisTotalConversations convStats)
+    repo database leases refs markdown noFilters
+  let convListHref src flt q = "/conversations" <> queryHref
         ([("source", s) | Just s <- [src]] <>
          [("filter", f) | Just f <- [flt]] <>
          [("q", qv) | Just qv <- [q]])
@@ -2732,14 +2726,18 @@ data Workspace = Workspace
 -- Navigation counts honor the dashboard's filters so they match its listing.
 loadWorkspace :: Repository -> Text -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
 loadWorkspace repo repositoryId database leases refs repositoryMarkdown filters = do
-  WebWorkspaceBase {..} <- loadWebWorkspaceBase database
-  cfg <- loadRepoConfig database
-  hasCommits <- repoHasCommits repo
   convCfg <- loadConversationConfig
   let convsEnabled = isRepoConversationsEnabled convCfg repositoryId
   convCount <- if convsEnabled
-    then cisTotalConversations <$> loadConversationStats Nothing repositoryId
+    then loadTopLevelConversationCountWithConfig convCfg Nothing repositoryId
     else pure 0
+  loadWorkspaceWithConvCount (convsEnabled, convCount) repo database leases refs repositoryMarkdown filters
+
+loadWorkspaceWithConvCount :: (Bool, Int) -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
+loadWorkspaceWithConvCount (convsEnabled, convCount) repo database leases refs repositoryMarkdown filters = do
+  WebWorkspaceBase {..} <- loadWebWorkspaceBase database
+  cfg <- loadRepoConfig database
+  hasCommits <- repoHasCommits repo
   let totalLeaseRefs = length (filter (("refs/gremlin/leases/" `Text.isPrefixOf`) . fst) refs)
   graph <- loadHealthGraphWithLeases database leases totalLeaseRefs
   let report = analyzeHealth cfg graph
@@ -2999,11 +2997,10 @@ conversationPage
   -> IORef Revisions -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Bool -> IO Response
 conversationPage repos repo database leases refs markdown revisionRef repositoryId rawRoute maybeTType maybeTId maybeLaunched showAll = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
-  convStats <- loadConversationStats Nothing repositoryId
-  let (srcPart, restPart) = Text.breakOn "/" rawRoute
+  convCfg <- loadConversationConfig
+  let convsEnabled = isRepoConversationsEnabled convCfg repositoryId
+      (srcPart, restPart) = Text.breakOn "/" rawRoute
       convIdPart = Text.drop 1 restPart
-      renderWith ws status title = html status . page revision repositoryId title repos repo ws (NavConversationDetail convIdPart convStats)
       maybeTarget = case (maybeTType, maybeTId) of
         (Just tt, Just tid) | not (Text.null tt) && not (Text.null tid) -> Just (tt, tid)
         _ -> Nothing
@@ -3013,30 +3010,47 @@ conversationPage repos repo database leases refs markdown revisionRef repository
         Just ("commit", sha) -> breadcrumb ("/commit/" <> urlComponent sha) ("Commit " <> Text.take 10 sha)
         _ -> breadcrumb "/conversations" "Agent conversations"
   if Text.null srcPart || Text.null convIdPart
-    then pure $ renderWith workspace0 status404 "Conversation not found" $
-      backBreadcrumb <> emptyState False "Conversation not found" (text "No valid conversation route was requested.")
+    then do
+      convStats <- if convsEnabled
+        then loadConversationStatsWithConfig convCfg Nothing repositoryId
+        else pure emptyConversationIndexStats
+      workspace0 <- loadWorkspaceWithConvCount (convsEnabled, cisTotalConversations convStats)
+        repo database leases refs markdown noFilters
+      let renderWith ws status title = html status . page revision repositoryId title repos repo ws (NavConversationDetail convIdPart convStats)
+      pure $ renderWith workspace0 status404 "Conversation not found" $
+        backBreadcrumb <> emptyState False "Conversation not found" (text "No valid conversation route was requested.")
     else do
-      detailRes <- loadConversationDetailFocused Nothing repositoryId srcPart convIdPart maybeTarget
+      (convStats, detailRes) <- loadConversationDetailAndStatsWithConfig convCfg Nothing repositoryId srcPart convIdPart maybeTarget
         (mfilter (not . Text.null) maybeLaunched) showAll
+      workspace0 <- loadWorkspaceWithConvCount (convsEnabled, cisTotalConversations convStats)
+        repo database leases refs markdown noFilters
+      let renderWith ws status title = html status . page revision repositoryId title repos repo ws (NavConversationDetail convIdPart convStats)
       case detailRes of
         Left err -> pure $ renderWith workspace0 status404 "Conversation not found" $
           backBreadcrumb <> emptyState False "Conversation not found" (text err)
         Right ConversationDetail {..} -> do
           let totalTurns = length cdTurns
               matchedSet = Set.fromList cdMatchedTurnIndices
-              -- Window around the matching turn(s) when not showing all.
+              maxDefaultTurns = 40
+              -- Window around the matching turn(s) when focused, or show the latest turns for long transcripts unless ?all=1.
               (hiddenBefore, visibleTurns, hiddenAfter) =
-                if showAll || null cdMatchedTurnIndices || (totalTurns <= 3 && not cdWindowClippedBefore && not cdWindowClippedAfter)
+                if showAll
                   then (0, cdTurns, 0)
-                  else
-                    let firstHit = minimum cdMatchedTurnIndices
-                        lastHit = maximum cdMatchedTurnIndices
-                        -- Show the matched turn(s); if multiple scattered hits, show the first hit cleanly unless ?all=1.
-                        focusEnd = if lastHit - firstHit <= 2 then lastHit else firstHit
-                        beforeCount = length [t | t <- cdTurns, ctIndex t < firstHit]
-                        shown = [t | t <- cdTurns, ctIndex t >= firstHit && ctIndex t <= focusEnd]
-                        afterCount = length [t | t <- cdTurns, ctIndex t > focusEnd]
-                    in (beforeCount, shown, afterCount)
+                  else if null cdMatchedTurnIndices
+                    then if totalTurns > maxDefaultTurns
+                      then (totalTurns - maxDefaultTurns, drop (totalTurns - maxDefaultTurns) cdTurns, 0)
+                      else (0, cdTurns, 0)
+                    else if totalTurns <= 3 && not cdWindowClippedBefore && not cdWindowClippedAfter
+                      then (0, cdTurns, 0)
+                      else
+                        let firstHit = minimum cdMatchedTurnIndices
+                            lastHit = maximum cdMatchedTurnIndices
+                            -- Show the matched turn(s); if multiple scattered hits, show the first hit cleanly unless ?all=1.
+                            focusEnd = if lastHit - firstHit <= 2 then lastHit else firstHit
+                            beforeCount = length [t | t <- cdTurns, ctIndex t < firstHit]
+                            shown = [t | t <- cdTurns, ctIndex t >= firstHit && ctIndex t <= focusEnd]
+                            afterCount = length [t | t <- cdTurns, ctIndex t > focusEnd]
+                        in (beforeCount, shown, afterCount)
               turnTexts = concat
                 [ maybe [] pure (ctUserPrompt t) <> maybe [] pure (ctAssistantAnswer t)
                 | t <- visibleTurns
@@ -3053,7 +3067,9 @@ conversationPage repos repo database leases refs markdown revisionRef repository
               childHref cid = conversationHref cid targetParams <> (if isJust maybeTarget then "#match" else "")
               baseHref = conversationHref cdConvId
                 (targetParams <> maybe [] (\c -> ["launched=" <> urlComponent c]) cdLaunchFocus)
-              allHref = baseHref <> (if "?" `Text.isInfixOf` baseHref then "&all=1" else "?all=1") <> "#match"
+              hasMatchAnchor = isJust maybeTarget || isJust cdLaunchFocus || not (null cdMatchedTurnIndices)
+              allHref = baseHref <> (if "?" `Text.isInfixOf` baseHref then "&all=1" else "?all=1") <>
+                if hasMatchAnchor then "#match" else ""
               focusHref = baseHref
               childTitles = Map.fromList [(clConvId c, clTitle c) | c <- cdChildren]
               -- Each ancestor links to the turn where it launched the next conversation on the path.
@@ -3111,7 +3127,9 @@ conversationPage repos repo database leases refs markdown revisionRef repository
                 maybeHtml cdCreatedAt (\t -> el "span" [] (text "Created " <> timeElement displayTimestamp t)) <>
                 maybeHtml cdLastMessagedAt (\t -> el "span" [] (text "Last messaged " <> timeElement displayTimestamp t)) <>
                 maybeHtml cdLastOpenedAt (\t -> el "span" [] (text "Last opened " <> timeElement displayTimestamp t)) <>
-                el "span" [] (text (tshow totalTurns <> if totalTurns == 1 then " turn" else " turns"))
+                el "span" [] (text (if cdWindowClippedBefore || cdWindowClippedAfter
+                  then "Showing " <> tshow (length visibleTurns) <> if length visibleTurns == 1 then " turn" else " turns"
+                  else tshow totalTurns <> if totalTurns == 1 then " turn" else " turns"))
               ellipsisBar clipped count dirLabel =
                 whenHtml (clipped || count > 0) $
                   let labelTxt = if clipped
@@ -3122,11 +3140,18 @@ conversationPage repos repo database leases refs markdown revisionRef repository
                          el "strong" [] (text labelTxt) <>
                          el "small" [] (text "Show full conversation")
                        )
-              focusBar = whenHtml (showAll && not (null cdMatchedTurnIndices) && totalTurns > 3) $
-                el "div" [class_ "conv-view-bar"]
-                  ( el "span" [] (text ("Showing all " <> tshow totalTurns <> " turns")) <>
-                    el "a" [class_ "btn-secondary", href_ focusHref] (text "Focus matching turn")
-                  )
+              focusBar =
+                if showAll && not (null cdMatchedTurnIndices) && totalTurns > 3
+                  then el "div" [class_ "conv-view-bar"]
+                    ( el "span" [] (text ("Showing all " <> tshow totalTurns <> " turns")) <>
+                      el "a" [class_ "btn-secondary", href_ focusHref] (text "Focus matching turn")
+                    )
+                  else if showAll && null cdMatchedTurnIndices && totalTurns > maxDefaultTurns
+                    then el "div" [class_ "conv-view-bar"]
+                      ( el "span" [] (text ("Showing all " <> tshow totalTurns <> " turns")) <>
+                        el "a" [class_ "btn-secondary", href_ focusHref] (text "Show latest turns")
+                      )
+                    else mempty
               renderTurn ConversationTurn {..} =
                 let isMatch = Set.member ctIndex matchedSet
                     isFirstMatch = isMatch && Just ctIndex == listToMaybe cdMatchedTurnIndices
@@ -3558,18 +3583,21 @@ conversationsSidebar workspace location =
   let (activeSource, activeFilter, stats) = case location of
         NavConversations src flt st -> (src, flt, st)
         NavConversationDetail _ st -> (Nothing, Nothing, st)
-        _ -> (Nothing, Nothing, ConversationIndexStats 0 0 [])
+        _ -> (Nothing, Nothing, emptyConversationIndexStats)
       isAll = case location of
         NavConversations Nothing Nothing _ -> True
         _ -> False
+      badgeCls n = if n == 0 then "nav-badge-zero" else ""
   in sidebarHeader "Conversations" Nothing <>
      el "nav" [class_ "primary-nav", aria_ "label" "Conversation views"]
-       ( sidebarLink isAll "/conversations" "All conversations" (tshow (cisTotalConversations stats))
-           (if cisTotalConversations stats == 0 then "nav-badge-zero" else "") <>
-         sidebarLink (activeFilter == Just "running") "/conversations?filter=running" "Running" "" "" <>
-         sidebarLink (activeFilter == Just "pinned") "/conversations?filter=pinned" "Pinned" "" "" <>
-         sidebarLink (activeFilter == Just "mentioned") "/conversations?filter=mentioned" "With mentions" (tshow (cisTotalMentions stats))
-           (if cisTotalMentions stats == 0 then "nav-badge-zero" else "")
+       ( sidebarLink isAll "/conversations" "All conversations"
+           (tshow (cisTotalConversations stats)) (badgeCls (cisTotalConversations stats)) <>
+         sidebarLink (activeFilter == Just "running") "/conversations?filter=running" "Running"
+           (tshow (cisRunningConversations stats)) (badgeCls (cisRunningConversations stats)) <>
+         sidebarLink (activeFilter == Just "pinned") "/conversations?filter=pinned" "Pinned"
+           (tshow (cisPinnedConversations stats)) (badgeCls (cisPinnedConversations stats)) <>
+         sidebarLink (activeFilter == Just "mentioned") "/conversations?filter=mentioned" "With mentions"
+           (tshow (cisMentionedConversations stats)) (badgeCls (cisMentionedConversations stats))
        ) <>
      whenHtml (not (null (cisBySource stats)))
        ( el "section" [class_ "side-section"]

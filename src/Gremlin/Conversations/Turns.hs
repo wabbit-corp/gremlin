@@ -25,7 +25,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Int (Int64)
 import Data.List (mapAccumL, nub)
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -511,8 +511,8 @@ parseStructuredTurns
 parseStructuredTurns source fpath targetOff maybeTarget extraNeedles launchNeedles showAll = do
   sizeRes <- tryIOError (fromIntegral <$> getFileSize fpath :: IO Int64)
   let fileSize = either (const 0) id sizeRes
-      useWindow = not showAll && fileSize > 4 * 1024 * 1024 && isJust targetOff
-  case (useWindow, targetOff) of
+      largeFile = not showAll && fileSize > 4 * 1024 * 1024
+  case (largeFile, targetOff) of
     (True, Just off) -> do
       let winRadius = 2 * 1024 * 1024 :: Int64
           winStart = max 0 (off - winRadius)
@@ -523,6 +523,20 @@ parseStructuredTurns source fpath targetOff maybeTarget extraNeedles launchNeedl
         else do
           fullTurns <- scanRange 0 Nothing
           pure (fullTurns, False, False)
+    (True, Nothing) | isNothing maybeTarget -> do
+      let tailWin = 2 * 1024 * 1024 :: Int64
+          winStart = max 0 (fileSize - tailWin)
+      turns <- scanRange winStart Nothing
+      if not (null turns)
+        then pure (turns, winStart > 0, False)
+        else do
+          let wideStart = max 0 (fileSize - 8 * 1024 * 1024)
+          wideTurns <- if wideStart < winStart then scanRange wideStart Nothing else pure []
+          if not (null wideTurns)
+            then pure (wideTurns, wideStart > 0, False)
+            else do
+              fullTurns <- scanRange 0 Nothing
+              pure (fullTurns, False, False)
     _ -> do
       fullTurns <- scanRange 0 Nothing
       pure (fullTurns, False, False)

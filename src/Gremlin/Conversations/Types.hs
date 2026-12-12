@@ -15,6 +15,9 @@ module Gremlin.Conversations.Types
   , ConversationDetail (..)
   , ConversationSummary (..)
   , ConversationIndexStats (..)
+  , emptyConversationIndexStats
+  , ConversationListFilter (..)
+  , noConversationListFilter
   , PeekTurnResult (..)
   , ScanMode (..)
   , LineMentionAcc (..)
@@ -271,10 +274,26 @@ data ConversationSummary = ConversationSummary
 
 data ConversationIndexStats = ConversationIndexStats
   { cisTotalConversations :: !Int
+  , cisRunningConversations :: !Int
+  , cisPinnedConversations :: !Int
+  , cisMentionedConversations :: !Int
   , cisTotalMentions :: !Int
   , cisBySource :: ![(Text, Int)]
   }
   deriving stock (Eq, Show)
+
+emptyConversationIndexStats :: ConversationIndexStats
+emptyConversationIndexStats = ConversationIndexStats 0 0 0 0 0 []
+
+data ConversationListFilter = ConversationListFilter
+  { clfSource :: !(Maybe Text)
+  , clfFilter :: !(Maybe Text)
+  , clfQuery :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show)
+
+noConversationListFilter :: ConversationListFilter
+noConversationListFilter = ConversationListFilter Nothing Nothing Nothing
 
 data PeekTurnResult = PeekTurnResult
   { peekSource :: !Text

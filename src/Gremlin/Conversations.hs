@@ -12,6 +12,9 @@ module Gremlin.Conversations
   , ConversationDetail (..)
   , ConversationSummary (..)
   , ConversationIndexStats (..)
+  , emptyConversationIndexStats
+  , ConversationListFilter (..)
+  , noConversationListFilter
   , PeekTurnResult (..)
   , defaultConversationConfig
   , defaultConversationSourcePaths
@@ -36,9 +39,13 @@ module Gremlin.Conversations
   , loadConversationDetail
   , loadConversationDetailFocused
   , loadConversationDetailFocusedWithConfig
+  , loadConversationDetailAndStatsWithConfig
   , loadConversationStats
+  , loadConversationStatsWithConfig
+  , loadTopLevelConversationCountWithConfig
   , listRepoConversations
   , listRepoConversationsWithConfig
+  , loadRepoConversationsPageWithConfig
   , clearRepoConversationIndex
   , findFirstLineContaining
   , peekConversationMention
@@ -69,9 +76,13 @@ import Gremlin.Conversations.Store
   , loadConversationDetail
   , loadConversationDetailFocused
   , loadConversationDetailFocusedWithConfig
+  , loadConversationDetailAndStatsWithConfig
   , loadConversationStats
+  , loadConversationStatsWithConfig
+  , loadTopLevelConversationCountWithConfig
   , listRepoConversations
   , listRepoConversationsWithConfig
+  , loadRepoConversationsPageWithConfig
   , newConversationWorkspaceOwner
   , queryConversationMentions
   , queryConversationMentionsWithConfig

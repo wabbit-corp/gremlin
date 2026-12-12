@@ -22,7 +22,7 @@ import Gremlin.Anchors
 import Gremlin.Commands
 import Gremlin.Config
 import Gremlin.Conversations
-import Gremlin.Conversations.Turns (classifyUserMessage, parseAntigravityJsonlLine, stripXmlBlock, updateClaudeMeta)
+import Gremlin.Conversations.Turns (classifyUserMessage, parseAntigravityJsonlLine, parseStructuredTurns, stripXmlBlock, updateClaudeMeta)
 import Gremlin.Conversations.Types (ClassifiedUserMsg (..), ClaudeMetaAcc (..), emptyClaudeMetaAcc, isConfinedUnder)
 import Gremlin.Crypto
 import Gremlin.App (runGremlin, runGremlinWithEnv)
@@ -3277,10 +3277,47 @@ testPhaseCConversations = withScratch "phase-c-conversations" $ \root ->
             && maybe False ("All checks passed for 3b13ccfd." `Text.isInfixOf`) (ctAssistantAnswer t)) (cdTurns d)
       Left err -> ioError (userError ("expected T3 detail Right, got: " <> Text.unpack err))
 
-    -- Verify stats & clearRepoConversationIndex
+    -- Verify stats exclude subagents and match top-level conversations, plus CTE listing & filters
     stats1 <- loadConversationStats (Just idxPath) repoId
-    assert "loadConversationStats reports indexed conversations and mentions"
-      (cisTotalConversations stats1 >= 4 && cisTotalMentions stats1 >= 4)
+    assertEqual "loadConversationStats counts top-level conversations only (excluding ag-sub)"
+      4 (cisTotalConversations stats1)
+    assertEqual "loadConversationStats per-tool counts exclude subagents"
+      (Just 1) (lookup "antigravity" (cisBySource stats1))
+    assertEqual "loadConversationStats counts unique top-level conversations with mentions"
+      4 (cisMentionedConversations stats1)
+    assert "loadConversationStats reports total mention rows"
+      (cisTotalMentions stats1 >= 4)
+    (pageStats, pageConvs) <- loadRepoConversationsPageWithConfig defaultConversationConfig (Just idxPath) repoId noConversationListFilter
+    assertEqual "loadRepoConversationsPageWithConfig stats match loadConversationStats" stats1 pageStats
+    assertEqual "loadRepoConversationsPageWithConfig lists all 4 top-level conversations" 4 (length pageConvs)
+    assert "CTE listing rolls up subagent mentions and subagent count onto ag-parent" $
+      any (\cs -> csSource cs == "antigravity" && csConvId cs == "ag-parent"
+        && csSubagentCount cs == 1 && csMentionCount cs == 3) pageConvs
+    (_, codexOnly) <- loadRepoConversationsPageWithConfig defaultConversationConfig (Just idxPath) repoId
+      (ConversationListFilter (Just "codex") Nothing Nothing)
+    assertEqual "SQL source filter returns only codex conversations" ["cx-shared"] (map csConvId codexOnly)
+    (_, queryOnly) <- loadRepoConversationsPageWithConfig defaultConversationConfig (Just idxPath) repoId
+      (ConversationListFilter Nothing Nothing (Just "steward"))
+    assertEqual "SQL query filter matches title substring case-insensitively" ["ag-parent"] (map csConvId queryOnly)
+
+    -- Verify tail-windowing for large (>4 MiB) transcripts when opening without target focus
+    let bigPath = root </> "large-codex.jsonl"
+        fillerLine = "{\"type\":\"response_item\",\"ordinal\":2,\"timestamp\":\"2026-11-28T09:01:00Z\",\"payload\":{\"type\":\"reasoning\",\"summary\":\"" <> replicate 4000 'x' <> "\"}}\n"
+    writeFile bigPath $ concat
+      ( "{\"type\":\"response_item\",\"ordinal\":1,\"timestamp\":\"2026-11-28T09:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Early prompt alpha\"}}\n"
+      : replicate 1200 fillerLine
+      <> ["{\"type\":\"response_item\",\"ordinal\":1202,\"timestamp\":\"2026-11-28T10:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Final prompt omega\"}}\n"]
+      )
+    (tailTurns, tailClippedBefore, tailClippedAfter) <- parseStructuredTurns "codex" bigPath Nothing Nothing [] [] False
+    assertEqual "Large transcript default view clips earlier bytes" (True, False) (tailClippedBefore, tailClippedAfter)
+    assert "Large transcript default view shows final turn" (any (\t -> ctUserPrompt t == Just "Final prompt omega") tailTurns)
+    assert "Large transcript default view omits early turn" (not (any (\t -> ctUserPrompt t == Just "Early prompt alpha") tailTurns))
+    (allTurns, allClippedBefore, allClippedAfter) <- parseStructuredTurns "codex" bigPath Nothing Nothing [] [] True
+    assertEqual "Large transcript ?all=1 view does not clip" (False, False) (allClippedBefore, allClippedAfter)
+    assert "Large transcript ?all=1 view includes both early and final turns"
+      (any (\t -> ctUserPrompt t == Just "Early prompt alpha") allTurns
+        && any (\t -> ctUserPrompt t == Just "Final prompt omega") allTurns)
+
     clearRepoConversationIndex (Just idxPath) repoId
     stats2 <- loadConversationStats (Just idxPath) repoId
     assertEqual "clearRepoConversationIndex wipes stats for that repo" (0, 0) (cisTotalConversations stats2, cisTotalMentions stats2)

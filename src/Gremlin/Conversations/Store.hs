@@ -21,9 +21,13 @@ module Gremlin.Conversations.Store
   , loadConversationDetail
   , loadConversationDetailFocused
   , loadConversationDetailFocusedWithConfig
+  , loadConversationDetailAndStatsWithConfig
   , loadConversationStats
+  , loadConversationStatsWithConfig
+  , loadTopLevelConversationCountWithConfig
   , listRepoConversations
   , listRepoConversationsWithConfig
+  , loadRepoConversationsPageWithConfig
   , clearRepoConversationIndex
   , findFirstLineContaining
   , forgetConversation
@@ -672,62 +676,30 @@ loadConversationDetailFocused maybeIdxPath repoId source convId maybeTarget mayb
 loadConversationDetailFocusedWithConfig
   :: ConversationConfig -> Maybe FilePath -> Text -> Text -> Text -> Maybe (Text, Text) -> Maybe Text -> Bool
   -> IO (Either Text ConversationDetail)
-loadConversationDetailFocusedWithConfig cfg maybeIdxPath repoId source convId maybeTarget maybeLaunched showAll = do
+loadConversationDetailFocusedWithConfig cfg maybeIdxPath repoId source convId maybeTarget maybeLaunched showAll =
+  snd <$> loadConversationDetailAndStatsWithConfig cfg maybeIdxPath repoId source convId maybeTarget maybeLaunched showAll
+
+loadConversationDetailAndStatsWithConfig
+  :: ConversationConfig -> Maybe FilePath -> Text -> Text -> Text -> Maybe (Text, Text) -> Maybe Text -> Bool
+  -> IO (ConversationIndexStats, Either Text ConversationDetail)
+loadConversationDetailAndStatsWithConfig cfg maybeIdxPath repoId source convId maybeTarget maybeLaunched showAll = do
   let sources = enabledConversationSources cfg repoId
-  if source `notElem` sources
-    then pure (Left "Conversation indexing is disabled for this repository or source.")
-    else do
-      dbPath <- maybe conversationsIndexPath pure maybeIdxPath
-      exists <- doesFileExist dbPath
-      if not exists
-        then pure (Left "Conversation index has not been initialized yet.")
+  dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+  exists <- doesFileExist dbPath
+  if null sources
+    then pure (emptyConversationIndexStats, Left "Conversation indexing is disabled for this repository or source.")
+    else if not exists
+      then pure (emptyConversationIndexStats, Left "Conversation index has not been initialized yet.")
+      else if source `notElem` sources
+        then do
+          stats <- withCurrentConversationIndex dbPath emptyConversationIndexStats $ \idxDb ->
+            queryConversationStatsOnDb idxDb repoId (Just sources)
+          pure (stats, Left "Conversation indexing is disabled for this repository or source.")
         else do
-          metaRes <- withCurrentConversationIndex dbPath Nothing $ \idxDb -> do
-            convRows <- query idxDb
-              ("SELECT title,status,archived,pinned,created_at,last_messaged_at,last_opened_at," <>
-               "git_branch,model,source_path,parent_conv_id,is_subagent,spawn_parent_conv_id," <>
-               "provider_source,provider_conv_id " <>
-               "FROM conversations WHERE source=? AND conv_id=? AND repo_id=? LIMIT 1")
-              [SqlText source, SqlText convId, SqlText repoId]
-            case convRows of
-              [[SqlText title, SqlText st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, srcPathVal, parentVal, isSubVal, spawnVal, provSrcVal, provIdVal]] -> do
-                (targetOff, extraNeedles) <- case maybeTarget of
-                  Just (tType, tId) -> do
-                    mRows <- query idxDb
-                      ("SELECT first_byte_offset,snippet FROM conversation_mentions " <>
-                       "WHERE source=? AND conv_id=? AND repo_id=? AND target_type=? AND target_id=? LIMIT 1")
-                      [SqlText source, SqlText convId, SqlText repoId, SqlText tType, SqlText tId]
-                    pure $ case mRows of
-                      [[offVal, SqlText snip]] ->
-                        (sqlMaybeInt offVal, extractGremlinPathNeedles snip)
-                      _ -> (Nothing, [])
-                  Nothing -> pure (Nothing, [])
-                envRows <- query idxDb "SELECT value FROM meta WHERE key='t3_environment_id' LIMIT 1" []
-                let mT3EnvId = case envRows of
-                      [[SqlText eid]] -> nonEmptyText eid
-                      _ -> Nothing
-                mWrappedT3 <- if source == "t3"
-                  then pure (Just convId)
-                  else do
-                    wRows <- query idxDb
-                      ("SELECT conv_id FROM conversations WHERE repo_id=? AND source='t3' " <>
-                       "AND provider_source=? AND provider_conv_id=? AND status<>'deleted' LIMIT 1")
-                      [SqlText repoId, SqlText source, SqlText convId]
-                    pure $ case wRows of
-                      [[SqlText t3Cid]] -> Just t3Cid
-                      _ -> Nothing
-                let mProv = (,) <$> nonEmptySqlText provSrcVal <*> nonEmptySqlText provIdVal
-                    appLinks = appLinksFor mT3EnvId source convId mProv mWrappedT3
-                    resumeCmd = resumeCmdFor source convId `orElseMaybe` (mProv >>= uncurry resumeCmdFor)
-                    isSub = sqlInt isSubVal /= 0
-                lineage <- if isSub
-                  then conversationLineage idxDb repoId source convId (nonEmptySqlText spawnVal) (nonEmptySqlText parentVal)
-                  else pure []
-                children <- conversationChildren idxDb repoId source convId
-                focusChild <- maybe (pure Nothing) (launchingChild idxDb repoId source convId) maybeLaunched
-                pure (Just ( title, st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, nonEmptySqlText srcPathVal
-                           , targetOff, extraNeedles, isSub, lineage, children, focusChild, appLinks, resumeCmd ))
-              _ -> pure Nothing
+          (stats, metaRes) <- withCurrentConversationIndex dbPath (emptyConversationIndexStats, Nothing) $ \idxDb -> do
+            st <- queryConversationStatsOnDb idxDb repoId (Just sources)
+            meta <- queryConversationDetailMetaOnDb idxDb repoId source convId maybeTarget maybeLaunched
+            pure (st, meta)
           case metaRes of
             Just (title, st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, mSrcPath, targetOff, extraNeedles, isSub, lineage, children, focusChild, appLinks, resumeCmd) -> do
               launchOff <- case (focusChild >>= launchNeedle source, mSrcPath) of
@@ -747,7 +719,7 @@ loadConversationDetailFocusedWithConfig cfg maybeIdxPath repoId source convId ma
               let matchedIdxs = case focusChild of
                     Just child -> take 1 [ctIndex t | t <- turns, ctMatchesTarget t || child `elem` ctLaunched t]
                     Nothing -> [ctIndex t | t <- turns, ctMatchesTarget t]
-              pure $ Right ConversationDetail
+              pure (stats, Right ConversationDetail
                 { cdSource = source
                 , cdConvId = convId
                 , cdTitle = title
@@ -770,28 +742,145 @@ loadConversationDetailFocusedWithConfig cfg maybeIdxPath repoId source convId ma
                 , cdLineage = lineage
                 , cdChildren = children
                 , cdLaunchFocus = focusChild
-                }
-            _ -> pure (Left "Conversation not found in local index for this repository.")
+                })
+            _ -> pure (stats, Left "Conversation not found in local index for this repository.")
+ where
+  queryConversationDetailMetaOnDb idxDb rId src cid mTarget mLaunched = do
+    convRows <- query idxDb
+      ("SELECT title,status,archived,pinned,created_at,last_messaged_at,last_opened_at," <>
+       "git_branch,model,source_path,parent_conv_id,is_subagent,spawn_parent_conv_id," <>
+       "provider_source,provider_conv_id " <>
+       "FROM conversations WHERE source=? AND conv_id=? AND repo_id=? LIMIT 1")
+      [SqlText src, SqlText cid, SqlText rId]
+    case convRows of
+      [[SqlText title, SqlText st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, srcPathVal, parentVal, isSubVal, spawnVal, provSrcVal, provIdVal]] -> do
+        (targetOff, extraNeedles) <- case mTarget of
+          Just (tType, tId) -> do
+            mRows <- query idxDb
+              ("SELECT first_byte_offset,snippet FROM conversation_mentions " <>
+               "WHERE source=? AND conv_id=? AND repo_id=? AND target_type=? AND target_id=? LIMIT 1")
+              [SqlText src, SqlText cid, SqlText rId, SqlText tType, SqlText tId]
+            pure $ case mRows of
+              [[offVal, SqlText snip]] ->
+                (sqlMaybeInt offVal, extractGremlinPathNeedles snip)
+              _ -> (Nothing, [])
+          Nothing -> pure (Nothing, [])
+        envRows <- query idxDb "SELECT value FROM meta WHERE key='t3_environment_id' LIMIT 1" []
+        let mT3EnvId = case envRows of
+              [[SqlText eid]] -> nonEmptyText eid
+              _ -> Nothing
+        mWrappedT3 <- if src == "t3"
+          then pure (Just cid)
+          else do
+            wRows <- query idxDb
+              ("SELECT conv_id FROM conversations WHERE repo_id=? AND source='t3' " <>
+               "AND provider_source=? AND provider_conv_id=? AND status<>'deleted' LIMIT 1")
+              [SqlText rId, SqlText src, SqlText cid]
+            pure $ case wRows of
+              [[SqlText t3Cid]] -> Just t3Cid
+              _ -> Nothing
+        let mProv = (,) <$> nonEmptySqlText provSrcVal <*> nonEmptySqlText provIdVal
+            appLinks = appLinksFor mT3EnvId src cid mProv mWrappedT3
+            resumeCmd = resumeCmdFor src cid `orElseMaybe` (mProv >>= uncurry resumeCmdFor)
+            isSub = sqlInt isSubVal /= 0
+        lineage <- if isSub
+          then conversationLineage idxDb rId src cid (nonEmptySqlText spawnVal) (nonEmptySqlText parentVal)
+          else pure []
+        children <- conversationChildren idxDb rId src cid
+        focusChild <- maybe (pure Nothing) (launchingChild idxDb rId src cid) mLaunched
+        pure (Just ( title, st, archVal, pinVal, crVal, lmVal, loVal, brVal, mdlVal, nonEmptySqlText srcPathVal
+                   , targetOff, extraNeedles, isSub, lineage, children, focusChild, appLinks, resumeCmd ))
+      _ -> pure Nothing
+
+queryConversationStatsOnDb :: Database -> Text -> Maybe [Text] -> IO ConversationIndexStats
+queryConversationStatsOnDb _ _ (Just []) = pure emptyConversationIndexStats
+queryConversationStatsOnDb idxDb repoId maybeSources = do
+  let (srcClause, srcParams) = case maybeSources of
+        Nothing -> ("", [])
+        Just srcs ->
+          (" AND source IN (" <> Text.intercalate "," (map (const "?") srcs) <> ")", map SqlText srcs)
+      (mSrcClause, mSrcParams) = case maybeSources of
+        Nothing -> ("", [])
+        Just srcs ->
+          (" AND m.source IN (" <> Text.intercalate "," (map (const "?") srcs) <> ")", map SqlText srcs)
+  convRows <- query idxDb
+    ("SELECT source, COUNT(*), " <>
+     "SUM(CASE WHEN status='running' THEN 1 ELSE 0 END), " <>
+     "SUM(CASE WHEN pinned<>0 THEN 1 ELSE 0 END) " <>
+     "FROM conversations WHERE repo_id=? AND status<>'deleted' AND is_subagent=0" <>
+     srcClause <> " GROUP BY source ORDER BY source")
+    (SqlText repoId : srcParams)
+  mentionRows <- query idxDb
+    ("SELECT COUNT(*), COALESCE(SUM(row_cnt), 0) FROM (" <>
+     "  SELECT m.source AS src, " <>
+     "         CAST(CASE WHEN c.is_subagent=1 AND c.parent_conv_id IS NOT NULL " <>
+     "                   THEN c.parent_conv_id ELSE m.conv_id END AS TEXT) AS root_id, " <>
+     "         COUNT(*) AS row_cnt " <>
+     "  FROM conversation_mentions m " <>
+     "  JOIN conversations c ON c.repo_id=m.repo_id AND c.source=m.source AND c.conv_id=m.conv_id " <>
+     "  JOIN conversations r ON r.repo_id=m.repo_id AND r.source=m.source " <>
+     "   AND r.conv_id=CAST(CASE WHEN c.is_subagent=1 AND c.parent_conv_id IS NOT NULL " <>
+     "                           THEN c.parent_conv_id ELSE m.conv_id END AS TEXT) " <>
+     "  WHERE m.repo_id=? AND r.is_subagent=0 AND r.status<>'deleted'" <> mSrcClause <> " " <>
+     "  GROUP BY src, root_id)")
+    (SqlText repoId : mSrcParams)
+  let bySrc = [(s, fromIntegral (sqlInt c)) | [SqlText s, c, _, _] <- convRows]
+      totalConvs = sum (map snd bySrc)
+      runningConvs = sum [fromIntegral (sqlInt r) | [_, _, r, _] <- convRows]
+      pinnedConvs = sum [fromIntegral (sqlInt p) | [_, _, _, p] <- convRows]
+      (mentionedConvs, totalMentions) = case mentionRows of
+        [[mc, tm]] -> (fromIntegral (sqlInt mc), fromIntegral (sqlInt tm))
+        _ -> (0, 0)
+  pure ConversationIndexStats
+    { cisTotalConversations = totalConvs
+    , cisRunningConversations = runningConvs
+    , cisPinnedConversations = pinnedConvs
+    , cisMentionedConversations = mentionedConvs
+    , cisTotalMentions = totalMentions
+    , cisBySource = bySrc
+    }
 
 loadConversationStats :: Maybe FilePath -> Text -> IO ConversationIndexStats
 loadConversationStats maybeIdxPath repoId = do
   dbPath <- maybe conversationsIndexPath pure maybeIdxPath
   exists <- doesFileExist dbPath
   if not exists
-    then pure (ConversationIndexStats 0 0 [])
-    else withCurrentConversationIndex dbPath (ConversationIndexStats 0 0 []) $ \idxDb -> do
-      convRows <- query idxDb
-        "SELECT source,count(*) FROM conversations WHERE repo_id=? AND status<>'deleted' GROUP BY source ORDER BY source"
-        [SqlText repoId]
-      mentionRows <- query idxDb
-        "SELECT count(*) FROM conversation_mentions WHERE repo_id=?"
-        [SqlText repoId]
-      let bySrc = [(s, fromIntegral (sqlInt c)) | [SqlText s, c] <- convRows]
-          totalConvs = sum (map snd bySrc)
-          totalMentions = case mentionRows of
+    then pure emptyConversationIndexStats
+    else withCurrentConversationIndex dbPath emptyConversationIndexStats $ \idxDb ->
+      queryConversationStatsOnDb idxDb repoId Nothing
+
+loadConversationStatsWithConfig :: ConversationConfig -> Maybe FilePath -> Text -> IO ConversationIndexStats
+loadConversationStatsWithConfig cfg maybeIdxPath repoId = do
+  let sources = enabledConversationSources cfg repoId
+  if null sources
+    then pure emptyConversationIndexStats
+    else do
+      dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+      exists <- doesFileExist dbPath
+      if not exists
+        then pure emptyConversationIndexStats
+        else withCurrentConversationIndex dbPath emptyConversationIndexStats $ \idxDb ->
+          queryConversationStatsOnDb idxDb repoId (Just sources)
+
+loadTopLevelConversationCountWithConfig :: ConversationConfig -> Maybe FilePath -> Text -> IO Int
+loadTopLevelConversationCountWithConfig cfg maybeIdxPath repoId = do
+  let sources = enabledConversationSources cfg repoId
+  if null sources
+    then pure 0
+    else do
+      dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+      exists <- doesFileExist dbPath
+      if not exists
+        then pure 0
+        else withCurrentConversationIndex dbPath 0 $ \idxDb -> do
+          rows <- query idxDb
+            ("SELECT COUNT(*) FROM conversations " <>
+             "WHERE repo_id=? AND status<>'deleted' AND is_subagent=0 " <>
+             "AND source IN (" <> Text.intercalate "," (map (const "?") sources) <> ")")
+            (map SqlText (repoId : sources))
+          pure $ case rows of
             [[c]] -> fromIntegral (sqlInt c)
             _ -> 0
-      pure (ConversationIndexStats totalConvs totalMentions bySrc)
 
 listRepoConversations :: Maybe FilePath -> Text -> IO [ConversationSummary]
 listRepoConversations maybeIdxPath repoId = do
@@ -805,19 +894,76 @@ listRepoConversationsWithConfig cfg maybeIdxPath repoId = do
   exists <- doesFileExist dbPath
   if null sources || not exists
     then pure []
-    else withCurrentConversationIndex dbPath [] $ \idxDb -> do
-      rows <- query idxDb
-        ("SELECT c.source,c.conv_id,c.title,c.status,c.archived,c.pinned," <>
-         "c.created_at,c.last_messaged_at,c.git_branch,c.model," <>
-         "COALESCE((SELECT SUM(m.mention_count) FROM conversation_mentions m " <>
-         "  WHERE m.repo_id=c.repo_id AND m.source=c.source AND " <>
-         "  (m.conv_id=c.conv_id OR m.conv_id IN (SELECT sc.conv_id FROM conversations sc WHERE sc.repo_id=c.repo_id AND sc.source=c.source AND sc.parent_conv_id=c.conv_id AND sc.is_subagent=1))), 0)," <>
-         "(SELECT COUNT(*) FROM conversations sc WHERE sc.repo_id=c.repo_id AND sc.source=c.source AND sc.spawn_parent_conv_id=c.conv_id AND sc.is_subagent=1 AND sc.status<>'deleted') " <>
-         "FROM conversations c " <>
-         "WHERE c.repo_id=? AND c.status<>'deleted' AND c.is_subagent=0 " <>
-         "AND c.source IN (" <> Text.intercalate "," (map (const "?") sources) <> ") " <>
-         "ORDER BY c.archived ASC, CASE WHEN c.status='running' THEN 0 ELSE 1 END, c.pinned DESC, COALESCE(c.last_messaged_at, c.created_at, '') DESC LIMIT 200")
-        (map SqlText (repoId : sources))
+    else withCurrentConversationIndex dbPath [] $ \idxDb ->
+      queryRepoConversationsOnDb idxDb repoId sources noConversationListFilter
+
+loadRepoConversationsPageWithConfig
+  :: ConversationConfig -> Maybe FilePath -> Text -> ConversationListFilter
+  -> IO (ConversationIndexStats, [ConversationSummary])
+loadRepoConversationsPageWithConfig cfg maybeIdxPath repoId flt = do
+  let sources = enabledConversationSources cfg repoId
+  dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+  exists <- doesFileExist dbPath
+  if null sources || not exists
+    then pure (emptyConversationIndexStats, [])
+    else withCurrentConversationIndex dbPath (emptyConversationIndexStats, []) $ \idxDb -> do
+      stats <- queryConversationStatsOnDb idxDb repoId (Just sources)
+      convs <- queryRepoConversationsOnDb idxDb repoId sources flt
+      pure (stats, convs)
+
+queryRepoConversationsOnDb :: Database -> Text -> [Text] -> ConversationListFilter -> IO [ConversationSummary]
+queryRepoConversationsOnDb idxDb repoId enabledSources ConversationListFilter {..} = do
+  let activeSources = case clfSource of
+        Just s -> [s | s `elem` enabledSources]
+        Nothing -> enabledSources
+  if null activeSources
+    then pure []
+    else do
+      let (filterClause, filterParams) = case clfFilter of
+            Just "running" -> (" AND c.status='running'", [])
+            Just "pinned" -> (" AND c.pinned<>0", [])
+            Just "mentioned" -> (" AND COALESCE(mt.total_mentions, 0) > 0", [])
+            _ -> ("", [])
+          (queryClause, queryParams) = case clfQuery of
+            Just q | not (Text.null q) ->
+              ( " AND instr(lower(c.title || ' ' || c.conv_id || ' ' || COALESCE(c.git_branch,'') || ' ' || COALESCE(c.model,'')), ?) > 0"
+              , [SqlText (Text.toLower q)]
+              )
+            _ -> ("", [])
+          sql =
+            "WITH mention_totals AS (" <>
+            "  SELECT m.source AS source," <>
+            "         CAST(CASE WHEN c.is_subagent=1 AND c.parent_conv_id IS NOT NULL" <>
+            "                   THEN c.parent_conv_id ELSE m.conv_id END AS TEXT) AS root_conv_id," <>
+            "         SUM(m.mention_count) AS total_mentions" <>
+            "  FROM conversation_mentions m" <>
+            "  JOIN conversations c" <>
+            "    ON c.repo_id=m.repo_id AND c.source=m.source AND c.conv_id=m.conv_id" <>
+            "  WHERE m.repo_id=?" <>
+            "  GROUP BY m.source, root_conv_id" <>
+            "), " <>
+            "subagent_counts AS (" <>
+            "  SELECT source, spawn_parent_conv_id AS parent_id, COUNT(*) AS cnt" <>
+            "  FROM conversations" <>
+            "  WHERE repo_id=? AND is_subagent=1 AND status<>'deleted' AND spawn_parent_conv_id IS NOT NULL" <>
+            "  GROUP BY source, spawn_parent_conv_id" <>
+            ") " <>
+            "SELECT c.source,c.conv_id,c.title,c.status,c.archived,c.pinned," <>
+            "c.created_at,c.last_messaged_at,c.git_branch,c.model," <>
+            "COALESCE(mt.total_mentions, 0), COALESCE(sc.cnt, 0) " <>
+            "FROM conversations c " <>
+            "LEFT JOIN mention_totals mt ON mt.source=c.source AND mt.root_conv_id=c.conv_id " <>
+            "LEFT JOIN subagent_counts sc ON sc.source=c.source AND sc.parent_id=c.conv_id " <>
+            "WHERE c.repo_id=? AND c.status<>'deleted' AND c.is_subagent=0 " <>
+            "AND c.source IN (" <> Text.intercalate "," (map (const "?") activeSources) <> ")" <>
+            filterClause <> queryClause <> " " <>
+            "ORDER BY c.archived ASC, CASE WHEN c.status='running' THEN 0 ELSE 1 END, " <>
+            "c.pinned DESC, COALESCE(c.last_messaged_at, c.created_at, '') DESC LIMIT 200"
+          params =
+            [SqlText repoId, SqlText repoId, SqlText repoId] <>
+            map SqlText activeSources <>
+            filterParams <> queryParams
+      rows <- query idxDb sql params
       envRows <- query idxDb "SELECT value FROM meta WHERE key='t3_environment_id' LIMIT 1" []
       let mT3EnvId = case envRows of
             [[SqlText eid]] -> nonEmptyText eid
