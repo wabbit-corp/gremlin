@@ -32,6 +32,7 @@ module Gremlin.Query
 import Control.Exception (Handler (..), IOException, catches)
 import Control.Monad (unless, when)
 import Data.Aeson (Value, object, (.=))
+import Data.Bifunctor (first)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -45,6 +46,7 @@ import Gremlin.TagExpression
   , TagFilter
   , combinedTagExpression
   , parseTagExpression
+  , renderTagParseError
   )
 import Gremlin.TUI.Markdown (Block, parseMarkdown)
 import Gremlin.Types
@@ -402,7 +404,7 @@ setTuiTags :: Text -> TuiQuery -> Either Text TuiQuery
 setTuiTags raw q
   | Text.null (Text.strip raw) = Right q {tuiTags = raw, tuiTagExpr = Nothing}
   | otherwise = do
-      expr <- parseTagExpression raw
+      expr <- first renderTagParseError (parseTagExpression raw)
       Right q {tuiTags = raw, tuiTagExpr = Just expr}
 
 readTuiIssues :: Database -> TuiQuery -> IO TuiResult

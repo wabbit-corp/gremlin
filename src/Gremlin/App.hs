@@ -1,5 +1,8 @@
 module Gremlin.App
   ( runGremlin
+  , runGremlinWithEnv
+  , HostEnv (..)
+  , defaultHostEnv
   ) where
 
 import Control.Applicative ((<|>))
@@ -24,7 +27,7 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as TextIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime,
-  getCurrentTime, parseTimeM)
+  parseTimeM)
 import Gremlin.Anchor
   ( RollbackAnchor (..)
   , advanceGovernanceHead
@@ -89,6 +92,7 @@ import Gremlin.CLI.Types
 import Gremlin.Database
 import Gremlin.Event (canonicalJson, decodeJsonStrict)
 import Gremlin.Health
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Identity
 import Gremlin.Lease
 import Gremlin.Projection
@@ -112,9 +116,9 @@ import Gremlin.TagExpression (combinedTagExpression)
 import Gremlin.Trust
 import Gremlin.TUI (TuiBackend (..), initialQuery, readTuiIssues, readTuiDetail, requireTerminal, runTui)
 import Gremlin.Types
-import Gremlin.Web (removeGremlinRepository, repairGremlinDaemonState, serveGremlin,
+import Gremlin.Web (removeGremlinRepository, serveGremlin,
   stopGremlinDaemon, unregisterGremlinRepositoryIfRunning)
-import Gremlin.Web.Daemon (DaemonControlError (..))
+import Gremlin.Web.Daemon (DaemonControlError (..), repairGremlinDaemonStateWithEnv)
 import System.Directory
   ( createDirectoryIfMissing
   , canonicalizePath
@@ -148,7 +152,8 @@ import Wabbit.CLI
   )
 
 data AppEnv = AppEnv
-  { envOptions :: !GlobalOptions
+  { envHost :: !HostEnv
+  , envOptions :: !GlobalOptions
   , envFormat :: !(IORef MessageFormat)
   }
 
@@ -223,9 +228,12 @@ rejectUnknownFields label allowed value = do
   unless (null unknown) (fail (label <> " contains unknown fields: " <> Text.unpack (Text.intercalate ", " unknown)))
 
 runGremlin :: GremlinRequest -> IO Int
-runGremlin (GremlinRequest options command) = do
+runGremlin = runGremlinWithEnv defaultHostEnv
+
+runGremlinWithEnv :: HostEnv -> GremlinRequest -> IO Int
+runGremlinWithEnv hostEnv (GremlinRequest options command) = do
   formatRef <- newIORef (fromMaybe Human (globalMessageFormat options))
-  let env = AppEnv options formatRef
+  let env = AppEnv hostEnv options formatRef
       handle failure = emitError env failure >> pure (exitCodeFor failure)
       handleRefused (HealthRefused findings) = emitHealthRefused env findings >> pure 6
       fromDatabaseError = \case
@@ -267,7 +275,7 @@ dispatchCommand env = \case
   Init public roles -> runInit env public roles
   Status -> withContext env $ \repo identity context database -> do
     events <- ensureProjection repo context database
-    (leases, totalLeaseRefs) <- activeLeasesWithCount repo (trustVerificationView context)
+    (leases, totalLeaseRefs) <- activeLeasesWithCountWithEnv (envHost env) repo (trustVerificationView context)
     cfg <- loadRepoConfig database
     let bloat = leaseBloatFinding cfg (HealthGraph Map.empty totalLeaseRefs (length leases))
         warnings = maybe [] pure bloat
@@ -294,7 +302,7 @@ dispatchCommand env = \case
     count <- if preCommit
       then ensureProjection repo context database
       else rebuildProjection repo context database
-    (leases, totalLeaseRefs) <- activeLeasesWithCount repo (trustVerificationView context)
+    (leases, totalLeaseRefs) <- activeLeasesWithCountWithEnv (envHost env) repo (trustVerificationView context)
     cfg <- loadRepoConfig database
     let bloat = leaseBloatFinding cfg (HealthGraph Map.empty totalLeaseRefs (length leases))
         warnings = maybe [] pure bloat
@@ -315,7 +323,7 @@ dispatchCommand env = \case
       ]) warnings
     when (not (null conflicts && null stagedRuntime && replicaValid)) (throwIO DoctorFailure)
   Cache CacheRebuild -> withRepositoryLock env $ \repo -> do
-    identity <- selectedIdentity (envOptions env)
+    identity <- selectedIdentity env
     context <- loadTrust repo identity
     unless (globalHistorical (envOptions env)) (validateAnchor repo context)
     count <- rebuildCacheAtomically repo context
@@ -336,7 +344,7 @@ dispatchCommand env = \case
     trustRefs <- listRefTips repo "refs/gremlin/trust/"
     when (null trustRefs) $
       throwGremlinError ErrNotInitialized "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`"
-    identity <- selectedIdentity (envOptions env)
+    identity <- selectedIdentity env
     context <- loadTrust repo identity
     unless (globalHistorical (envOptions env)) (validateAnchor repo context)
     ensureUsableCache repo context
@@ -430,10 +438,9 @@ reviewCommandMutates = \case
 
 runInit :: AppEnv -> Bool -> Bool -> IO ()
 runInit env public roles = withRepositoryLock env $ \repo0 -> do
-  let options = envOptions env
   ensureRuntimeLayout repo0
   existing <- listRefTips repo0 "refs/gremlin/trust/"
-  identity <- selectedIdentity options
+  identity <- selectedIdentity env
   if not (null existing) then do
     repo <- ensureLocalReplica repo0
     context <- loadTrust repo identity
@@ -477,18 +484,18 @@ runDoctorRepair env = withRepositoryLock env $ \repo0 -> do
     throwGremlinError ErrNotInitialized "Gremlin is not initialized; there is no canonical state to repair from"
   replicaWasValid <- pure (maybe False validReplicaId (repositoryReplicaId repo0))
   repo <- ensureLocalReplica repo0
-  staleRefLocks <- cleanupStaleRefLocks repo
+  staleRefLocks <- cleanupStaleRefLocks (envHost env) repo
   staging <- listRefTips repo "refs/gremlin-staging/"
   forM_ staging $ \(refName, oid) ->
     void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack oid])
   cacheDebris <- cleanupCacheDebris repo
-  identity <- selectedIdentity options
+  identity <- selectedIdentity env
   context <- loadTrust repo identity
   anchorRepairs <- repairRollbackAnchor repo context
   governanceRepairs <- repairGovernanceCheckpoint repo context
-  daemonRepaired <- repairGremlinDaemonState
+  daemonRepaired <- repairGremlinDaemonStateWithEnv (envHost env)
   count <- rebuildCacheAtomically repo context
-  _ <- activeLeases repo (trustVerificationView context)
+  _ <- activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
   key <- projectionKey context
   conflicts <- withFileLock (cacheLockPath repo) Shared $ \_ ->
     withDatabase (databasePath repo) key $ \database -> do
@@ -526,9 +533,9 @@ cleanupCacheDebris repo = do
     forM_ paths removeIfPresent
     pure paths
 
-cleanupStaleRefLocks :: Repository -> IO [FilePath]
-cleanupStaleRefLocks repo = do
-  now <- getCurrentTime
+cleanupStaleRefLocks :: HostEnv -> Repository -> IO [FilePath]
+cleanupStaleRefLocks hostEnv repo = do
+  now <- hostNow hostEnv
   let root = repositoryCommonGitDir repo </> "refs" </> "gremlin"
       visit path = do
         directory <- doesDirectoryExist path
@@ -642,13 +649,13 @@ runSync :: AppEnv -> SyncCommand -> IO ()
 runSync env syncCommand = withRepositoryLock env $ \repo0 -> do
   let options = envOptions env
   _ <- ensureLocalReplica repo0
-  identity <- selectedIdentity options
+  identity <- selectedIdentity env
   let verify = do
         repo <- discoverRepository (globalRepo options)
         context <- loadTrust repo identity
         validateAnchor repo context
         count <- rebuildCacheAtomically repo context
-        _ <- activeLeases repo (trustVerificationView context)
+        _ <- activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
         advanceGovernanceHead repo context
         writeAnchor repo context
         pure count
@@ -666,11 +673,11 @@ runSync env syncCommand = withRepositoryLock env $ \repo0 -> do
             void (gitText temporaryRepo
               (["fetch", "--atomic", repositoryRoot repo0] <> localRefspecs))
           _ <- syncPullRefsWith compareLeaseRefDocuments temporaryRepo resolvedRemote
-          stagedIdentity <- selectedIdentity options
+          stagedIdentity <- selectedIdentity env
           stagedContext <- loadTrust temporaryRepo stagedIdentity
           validateAnchor temporaryRepo stagedContext
           void (rebuildCacheAtomically temporaryRepo stagedContext)
-          _ <- activeLeases temporaryRepo (trustVerificationView stagedContext)
+          _ <- activeLeasesWithEnv (envHost env) temporaryRepo (trustVerificationView stagedContext)
           desiredRefs <- listRefTips temporaryRepo "refs/gremlin/"
           stageId <- newEntityId
           let stagePrefix = "refs/gremlin-staging/" <> stageId <> "/"
@@ -780,7 +787,7 @@ runIssue env command = case command of
     let queryLimit = case sortMode of
           SortUpdated -> limit
           SortImpact -> Nothing
-    rows <- readyIssues repo context database tagFilterValue queryLimit
+    rows <- readyIssues (envHost env) repo context database tagFilterValue queryLimit
     emitIssues env repo context database sortMode limit rows
   IssueShow reference -> withContext env $ \repo _ context database -> do
     refresh repo context database
@@ -793,7 +800,7 @@ runIssue env command = case command of
     anchors <- query database "SELECT path,snippet,predicate FROM issue_anchors WHERE issue_id=? ORDER BY path,snippet" [SqlText identifier]
     resolutions <- query database "SELECT event_id,actor,agent_id,forced,COALESCE(reason,''),failed_anchors,created_at FROM issue_resolutions WHERE issue_id=? ORDER BY created_at,event_id" [SqlText identifier]
     conflicts <- query database "SELECT event_id,operation,COALESCE(expected_revision,''),COALESCE(actual_revision,''),detail FROM conflicts WHERE entity_type='issue' AND entity_id=? ORDER BY event_id" [SqlText identifier]
-    claims <- filter ((== identifier) . leaseIssue) <$> activeLeases repo (trustVerificationView context)
+    claims <- filter ((== identifier) . leaseIssue) <$> activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
     emit env (issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims)
   IssueEdit reference title body bodyFile status force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
@@ -814,7 +821,7 @@ runIssue env command = case command of
       ["operation" .= ("issue.edit" :: Text), "id" .= identifier, "title" .= title,
        "body" .= changedBody, "anchors" .= fmap issueAnchors changedBody,
        "status" .= status, "base_revision" .= baseRevision, "updated_at" .= now])
-    renewed <- renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim env repo context identity identifier
     currentStatus <- query database "SELECT status FROM issues WHERE id=?" [SqlText identifier]
     statusValue <- case currentStatus of
       [[SqlText value]] -> pure value
@@ -835,7 +842,7 @@ runIssue env command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("issue.comment" :: Text), "id" .= identifier,
        "comment_id" .= comment, "body" .= body, "created_at" .= now])
-    renewed <- renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim env repo context identity identifier
     emit env (object
       [ "comment_id" .= comment
       , "issue_id" .= identifier
@@ -850,7 +857,7 @@ runIssue env command = case command of
     identifier <- case requested of
       Just reference -> resolveIssue database reference
       Nothing -> do
-        rows <- readyIssues repo context database (TagFilter [] Nothing) (Just 1)
+        rows <- readyIssues (envHost env) repo context database (TagFilter [] Nothing) (Just 1)
         case rows of
           (SqlText value : _):_ -> pure value
           _ -> throwGremlinError ErrClaimUnavailable "no ready issue is available"
@@ -860,7 +867,7 @@ runIssue env command = case command of
         throwGremlinError ErrValidation "cannot claim a done or cancelled issue"
       [[SqlText _]] -> pure ()
       _ -> throwGremlinError ErrInternal "invalid issue projection"
-    lease <- claimIssue repo (trustVerificationView context) identity agent identifier duration
+    lease <- claimIssueWithEnv (envHost env) repo (trustVerificationView context) identity agent identifier duration
     emit env (leaseJson lease)
   IssueRelease reference force -> withLockedContext env $ \repo identity context database -> do
     let options = envOptions env
@@ -871,7 +878,7 @@ runIssue env command = case command of
     let fingerprint = publicIdentityFingerprint (identityPublic identity)
     warnings <- evaluatePendingHealth cfg repo context database force
       (virtReleaseClaim identifier fingerprint agent)
-    lease <- releaseIssue repo (trustVerificationView context) identity agent identifier
+    lease <- releaseIssueWithEnv (envHost env) repo (trustVerificationView context) identity agent identifier
     emitWithWarnings env (leaseJson lease) warnings
   IssueTag add reference tags force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
@@ -885,7 +892,7 @@ runIssue env command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("issue.tag" :: Text), "id" .= identifier, "base_revision" .= baseRevision,
        "updated_at" .= now, "add" .= add, "tags" .= normalizedTags])
-    renewed <- renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim env repo context identity identifier
     emitWithWarnings env (object
       [ "id" .= identifier
       , "updated" .= True
@@ -915,7 +922,7 @@ runIssue env command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("issue.link" :: Text), "id" .= sourceId, "add" .= add,
        "kind" .= Text.pack (show normalizedKind), "target" .= normalizedTarget, "updated_at" .= now])
-    renewed <- renewOwnClaim options repo context identity sourceId
+    renewed <- renewOwnClaim env repo context identity sourceId
     emitWithWarnings env (object
       [ "id" .= identifier
       , "target" .= targetId
@@ -943,7 +950,7 @@ runIssue env command = case command of
          "base_revision" .= baseRevision,
          "updated_at" .= now, "force" .= force, "reason" .= reason,
          "failed_anchors" .= failures])
-      released <- releaseOwnClaim options repo context identity identifier
+      released <- releaseOwnClaim env repo context identity identifier
       emitWithWarnings env (object
         [ "id" .= identifier
         , "status" .= ("done" :: Text)
@@ -962,7 +969,7 @@ runIssue env command = case command of
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("issue.reopen" :: Text), "id" .= identifier,
        "base_revision" .= baseRevision, "updated_at" .= now])
-    renewed <- renewOwnClaim options repo context identity identifier
+    renewed <- renewOwnClaim env repo context identity identifier
     emitWithWarnings env (object
       [ "id" .= identifier
       , "updated" .= True
@@ -982,7 +989,7 @@ runIssue env command = case command of
       _ -> throwGremlinError ErrInternal "invalid issue projection"
     unless (status `elem` ["done", "cancelled"]) $
       throwGremlinError ErrValidation "an issue cannot be removed unless it is done or cancelled"
-    leases <- activeLeases repo (trustVerificationView context)
+    leases <- activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
     when (any ((== identifier) . leaseIssue) leases) $
       throwGremlinError ErrValidation "a claimed issue cannot be removed; release its claim first"
     cfg <- loadRepoConfig database
@@ -1030,7 +1037,7 @@ runIssue env command = case command of
     refresh repo context database
     identifier <- resolveAnyIssue database reference
     cfg <- loadRepoConfig database
-    (leases, totalRefs) <- activeLeasesWithCount repo (trustVerificationView context)
+    (leases, totalRefs) <- activeLeasesWithCountWithEnv (envHost env) repo (trustVerificationView context)
     graph <- loadHealthGraphWithLeases database leases totalRefs
     report <- maybe (throwGremlinError ErrNotFound ("unknown issue: " <> identifier)) pure
       (explainWhy cfg graph identifier)
@@ -1055,7 +1062,7 @@ runIssueArchive env archive references status before dryRun =
       throwGremlinError ErrValidation "unarchive requires at least one issue ID"
     when (null references && not (isJust status || isJust before)) $
       throwGremlinError ErrValidation "bulk archive requires --status or --before"
-    cutoff <- traverse parseArchiveCutoff before
+    cutoff <- traverse (parseArchiveCutoff (envHost env)) before
     rows <- if null references
       then query database
         ("SELECT id,title,status,archived_at,revision,updated_at FROM issues " <>
@@ -1077,7 +1084,7 @@ runIssueArchive env archive references status before dryRun =
         | currentStatus `elem` ["done", "cancelled"] -> pure ()
         | otherwise -> throwGremlinError ErrValidation "an issue cannot be archived unless it is done or cancelled"
       _ -> throwGremlinError ErrInternal "invalid issue archive projection"
-    leases <- activeLeases repo (trustVerificationView context)
+    leases <- activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
     let claimed = [identifier | identifier <- identifiers,
           any ((== identifier) . leaseIssue) leases]
     when (archive && not (null claimed)) $ throwGremlinError ErrValidation
@@ -1109,9 +1116,9 @@ runIssueArchive env archive references status before dryRun =
       | [SqlText identifier, SqlText title, SqlText currentStatus, _, _, SqlText updated] <- rows]
     ]
 
-parseArchiveCutoff :: Text -> IO Text
-parseArchiveCutoff raw = do
-  now <- getCurrentTime
+parseArchiveCutoff :: HostEnv -> Text -> IO Text
+parseArchiveCutoff hostEnv raw = do
+  now <- hostNow hostEnv
   let trimmed = Text.strip raw
       value = Text.toLower trimmed
       duration = do
@@ -1298,7 +1305,7 @@ runReview env command = case command of
   ReviewOpen rawTarget quote maybePrefix maybeSuffix body -> do
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
-    identity <- selectedIdentity options
+    identity <- selectedIdentity env
     (rid, tkind, tid) <- cmdOpenReview (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) (ReviewTargetAuto rawTarget)
       quote (fromMaybe "" maybePrefix) (fromMaybe "" maybeSuffix) body
@@ -1312,21 +1319,21 @@ runReview env command = case command of
   ReviewReply reference body -> do
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
-    identity <- selectedIdentity options
+    identity <- selectedIdentity env
     (replyId, rid, _, _) <- cmdReplyReview (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) reference body
     emit env (object ["id" .= replyId, "review_id" .= rid, "replied" .= True])
   ReviewResolve reference note -> do
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
-    identity <- selectedIdentity options
+    identity <- selectedIdentity env
     (rid, _, _) <- cmdResolveReview (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) reference note
     emit env (object ["id" .= rid, "status" .= ("resolved" :: Text), "resolved" .= True])
   ReviewReopen reference -> do
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
-    identity <- selectedIdentity options
+    identity <- selectedIdentity env
     (rid, _, _) <- cmdReopenReview (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) reference
     emit env (object ["id" .= rid, "status" .= ("open" :: Text), "reopened" .= True])
@@ -1414,7 +1421,7 @@ runAdmin env command = case command of
     emit env (object ["verified_events" .= count, "git_gc" .= True])
   AdminDeinit dryRun confirmation -> runDeinit env dryRun confirmation
   AdminAnchorShow -> withRepositoryMode env Shared $ \repo -> do
-    identity <- selectedIdentity (envOptions env)
+    identity <- selectedIdentity env
     context <- loadTrust repo identity
     stored <- readAnchor repo context
     emit env (object ["repository_id" .= trustStateRepository (trustContextState context),
@@ -1422,7 +1429,7 @@ runAdmin env command = case command of
       "anchored_data_frontier" .= maybe [] rollbackAnchorData stored,
       "current_trust" .= trustStateId (trustContextState context)])
   AdminAnchorAccept expected reason -> withRepositoryLock env $ \repo -> do
-    identity <- selectedIdentity (envOptions env)
+    identity <- selectedIdentity env
     context <- loadTrust repo identity
     stored <- readAnchor repo context
     let expectedValue = if expected == "none" then Nothing else Just expected
@@ -1436,7 +1443,7 @@ runDeinit :: AppEnv -> Bool -> Maybe Text -> IO ()
 runDeinit env dryRun confirmation = do
   let options = envOptions env
   repo <- discoverRepository (globalRepo options)
-  (repositoryId, resuming) <- deinitRepositoryIdentity options repo
+  (repositoryId, resuming) <- deinitRepositoryIdentity env repo
   case confirmation of
     Just supplied -> unless (supplied == repositoryId) $
       throwGremlinError ErrValidation ("invalid --confirm: value does not match this repository ID; expected " <>
@@ -1444,7 +1451,7 @@ runDeinit env dryRun confirmation = do
     Nothing -> unless dryRun $ throwGremlinError ErrValidation
       ("--confirm is required; first run `gremlin admin deinit --dry-run`, then rerun with --confirm " <>
         repositoryId)
-  plan <- buildDeinitPlan repo repositoryId
+  plan <- buildDeinitPlan (envHost env) repo repositoryId
   if dryRun
     then emit env (deinitPlanJson repo repositoryId True resuming plan)
     else do
@@ -1455,7 +1462,7 @@ runDeinit env dryRun confirmation = do
       (refsRemoved, cachesRemoved, excludeRemoved) <-
         withRepositoryModeAt options Exclusive repo $ \lockedRepo ->
           withFileLock governanceLock Exclusive $ \_ -> do
-            current <- buildDeinitPlan lockedRepo repositoryId
+            current <- buildDeinitPlan (envHost env) lockedRepo repositoryId
             mapM_ removePathForcibly (deinitPlanWorktreeCaches current)
             excludeChanged <- removeGremlinExclude lockedRepo
             removed <- updateRefsAtomically lockedRepo (deinitPlanRefs current) []
@@ -1478,8 +1485,8 @@ runDeinit env dryRun confirmation = do
         , "git_objects" .= ("unreachable objects are left for normal Git garbage collection" :: Text)
         ])
 
-deinitRepositoryIdentity :: GlobalOptions -> Repository -> IO (Text, Bool)
-deinitRepositoryIdentity options repo = do
+deinitRepositoryIdentity :: AppEnv -> Repository -> IO (Text, Bool)
+deinitRepositoryIdentity env repo = do
   trustRefs <- listRefTips repo "refs/gremlin/trust/"
   if null trustRefs
     then do
@@ -1490,18 +1497,18 @@ deinitRepositoryIdentity options repo = do
         throwGremlinError ErrValidation "deinitialization marker belongs to another repository checkout"
       pure (deinitRepositoryId marker, True)
     else do
-      identity <- selectedIdentity options
+      identity <- selectedIdentity env
       context <- loadTrust repo identity
       authorizeAdmin context identity
       pure (trustStateRepository (trustContextState context), False)
 
-buildDeinitPlan :: Repository -> Text -> IO DeinitPlan
-buildDeinitPlan repo repositoryId = do
+buildDeinitPlan :: HostEnv -> Repository -> Text -> IO DeinitPlan
+buildDeinitPlan hostEnv repo repositoryId = do
   refs <- deinitRefs repo
   roots <- repositoryWorktrees repo
   attached <- filterM (isAttachedWorktree repo) roots
   caches <- filterM pathExistsIncludingSymlink [root </> ".gremlin" | root <- attached]
-  home <- gremlinHomeDirectory
+  home <- hostHomeDir hostEnv
   pure DeinitPlan
     { deinitPlanRefs = refs
     , deinitPlanRefLogs =
@@ -1618,7 +1625,7 @@ runExport env format output = withContext env $ \repo _ context database -> do
   rendered <- case format of
     OutputJson -> do
       (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, allLeases, impacts) <-
-        loadBulkIssueMetadata repo context database
+        loadBulkIssueMetadata (envHost env) repo context database
       let enrichedIssues =
             [ enrichIssueJson tagsByIssue outgoingByIssue incomingByIssue claimsByIssue allLeases impacts
                 issueFields row
@@ -1644,10 +1651,9 @@ runBackup env backup = case backup of
       when (null refs) (throwGremlinError ErrNotInitialized "repository has no Gremlin refs")
       void (gitText repo (["bundle", "create", path] <> map Text.unpack refs))
       emit env (object ["created" .= path, "refs" .= length refs])
-  BackupVerify path -> verifyBackup (envOptions env) path >>= emit env
+  BackupVerify path -> verifyBackup env path >>= emit env
   BackupRestore path -> withRepositoryLock env $ \lockedRepo -> do
-      let options = envOptions env
-      void (verifyBackup options path)
+      void (verifyBackup env path)
       current <- listRefTips lockedRepo "refs/gremlin/"
       headsText <- gitText lockedRepo ["bundle", "list-heads", path]
       let heads = [(refName, oid) | line <- Text.lines headsText,
@@ -1664,18 +1670,18 @@ runBackup env backup = case backup of
           rollback = restoreRefs lockedRepo current
       (do
         void (gitText lockedRepo (["fetch", "--atomic", path] <> refspecs))
-        identity <- selectedIdentity options
+        identity <- selectedIdentity env
         context <- loadTrust lockedRepo identity
         validateAnchor lockedRepo context
         void (rebuildCacheAtomically lockedRepo context)
-        _ <- activeLeases lockedRepo (trustVerificationView context)
+        _ <- activeLeasesWithEnv (envHost env) lockedRepo (trustVerificationView context)
         void (ensureLocalReplica lockedRepo)
         advanceGovernanceHead lockedRepo context
         writeAnchor lockedRepo context) `onException` rollback
       emit env (object ["restored" .= path, "refs" .= length refs])
 
-verifyBackup :: GlobalOptions -> FilePath -> IO Value
-verifyBackup options path = do
+verifyBackup :: AppEnv -> FilePath -> IO Value
+verifyBackup env path = do
   bundle <- canonicalizePath path
   withTemporaryRepository "backup-verify" $ \temporary -> do
     temporaryRepo0 <- discoverRepository (Just temporary)
@@ -1689,10 +1695,10 @@ verifyBackup options path = do
     temporaryRepo <- ensureLocalReplica temporaryRepo0
     let refspecs = [Text.unpack refName <> ":" <> Text.unpack refName | refName <- refs]
     void (gitText temporaryRepo (["fetch", "--atomic", bundle] <> refspecs))
-    identity <- selectedIdentity options
+    identity <- selectedIdentity env
     context <- loadTrust temporaryRepo identity
     count <- rebuildCacheAtomically temporaryRepo context
-    leases <- activeLeases temporaryRepo (trustVerificationView context)
+    leases <- activeLeasesWithEnv (envHost env) temporaryRepo (trustVerificationView context)
     pure (object
       [ "verified" .= path
       , "refs" .= length refs
@@ -1730,7 +1736,7 @@ withContextAt env repo action = do
   trustRefs <- listRefTips repo "refs/gremlin/trust/"
   when (null trustRefs) $
     throwGremlinError ErrNotInitialized "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`"
-  identity <- selectedIdentity options
+  identity <- selectedIdentity env
   context <- loadTrust repo identity
   unless (globalHistorical options) (validateAnchor repo context)
   withUsableCache repo context $ \database -> do
@@ -1761,7 +1767,7 @@ withTrustMutation env action = withRepositoryLock env $ \repo -> do
   when (globalHistorical options) $
     throwGremlinError ErrValidation "--historical is read-only and cannot be used with trust mutations"
   repoWithReplica <- ensureLocalReplica repo
-  identity <- selectedIdentity options
+  identity <- selectedIdentity env
   initialContext <- loadTrust repoWithReplica identity
   path <- governanceHeadPath initialContext
   createDirectoryIfMissing True (takeDirectory path)
@@ -1798,11 +1804,11 @@ withRepositoryModeAt :: GlobalOptions -> SharedExclusive -> Repository ->
   (Repository -> IO a) -> IO a
 withRepositoryModeAt options = withRepositoryLockMode (globalLockTimeoutSeconds options)
 
-selectedIdentity :: GlobalOptions -> IO Identity
-selectedIdentity options = do
-  path <- case globalIdentity options of
+selectedIdentity :: AppEnv -> IO Identity
+selectedIdentity env = do
+  path <- case globalIdentity (envOptions env) of
     Just selected -> pure selected
-    Nothing -> ensureDefaultIdentity
+    Nothing -> ensureDefaultIdentityWithEnv (envHost env)
   loadIdentity path
 
 refresh :: Repository -> TrustContext -> Database -> IO ()
@@ -1854,20 +1860,21 @@ listIssues database status tagFilterValue archives readyOnly claimed limit = que
     " ORDER BY i.updated_at,i.id" <> limitClause
   parameters = statusParameters <> tagParameters <> map SqlText claimed <> limitParameters
 
-readyIssues :: Repository -> TrustContext -> Database -> TagFilter -> Maybe Int -> IO [[SqlValue]]
-readyIssues repo context database tagFilterValue limit = do
-  claimed <- map leaseIssue <$> activeLeases repo (trustVerificationView context)
+readyIssues :: HostEnv -> Repository -> TrustContext -> Database -> TagFilter -> Maybe Int -> IO [[SqlValue]]
+readyIssues hostEnv repo context database tagFilterValue limit = do
+  claimed <- map leaseIssue <$> activeLeasesWithEnv hostEnv repo (trustVerificationView context)
   listIssues database (Just "ready") tagFilterValue ExcludeArchived True claimed limit
 
 loadBulkIssueMetadata
-  :: Repository
+  :: HostEnv
+  -> Repository
   -> TrustContext
   -> Database
   -> IO (Map.Map Text [Text], Map.Map Text [[SqlValue]], Map.Map Text [[SqlValue]], Map.Map Text [Lease], [Lease], Map.Map Text Int)
-loadBulkIssueMetadata repo context database = do
+loadBulkIssueMetadata hostEnv repo context database = do
   tagRows <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY issue_id,tag" []
   relRows <- query database "SELECT source_id,kind,target_id FROM issue_relations ORDER BY source_id,kind,target_id" []
-  (leases, totalRefs) <- activeLeasesWithCount repo (trustVerificationView context)
+  (leases, totalRefs) <- activeLeasesWithCountWithEnv hostEnv repo (trustVerificationView context)
   graph <- loadHealthGraphWithLeases database leases totalRefs
   let tagsByIssue = Map.fromListWith (<>) [(iid, [tag]) | [SqlText iid, SqlText tag] <- tagRows]
       outgoingByIssue = Map.fromListWith (<>)
@@ -1917,7 +1924,7 @@ emitIssues env repo context database sortMode limit rows = do
     (SortUpdated, Short) -> emitRows env issueListFields rows
     _ -> do
       (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, allLeases, impacts) <-
-        loadBulkIssueMetadata repo context database
+        loadBulkIssueMetadata (envHost env) repo context database
       let rowId (SqlText iid : _) = iid
           rowId _ = ""
           rowUpdated (_ : _ : _ : SqlText updated : _) = updated
@@ -2105,32 +2112,32 @@ requireAgentId options = case globalAgentId options of
   Just value | not (Text.null (Text.strip value)) -> pure value
   _ -> throwGremlinError ErrValidation "claims require a non-empty --agent-id or GREMLIN_AGENT_ID"
 
-renewOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
-renewOwnClaim options repo context identity identifier = do
-  case globalAgentId options of
+renewOwnClaim :: AppEnv -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
+renewOwnClaim env repo context identity identifier = do
+  case globalAgentId (envOptions env) of
     Nothing -> pure Nothing
     Just agent -> do
       let view = trustVerificationView context
-      leases <- activeLeases repo view
+      leases <- activeLeasesWithEnv (envHost env) repo view
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
           held = find (\lease -> leaseIssue lease == identifier &&
             leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
       case held of
         Just lease | claimState leases lease /= ClaimContestedLoser ->
-          Just <$> claimIssue repo view identity agent identifier 7200
+          Just <$> claimIssueWithEnv (envHost env) repo view identity agent identifier 7200
         _ -> pure Nothing
 
-releaseOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
-releaseOwnClaim options repo context identity identifier = do
-  case globalAgentId options of
+releaseOwnClaim :: AppEnv -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
+releaseOwnClaim env repo context identity identifier = do
+  case globalAgentId (envOptions env) of
     Nothing -> pure Nothing
     Just agent -> do
       let view = trustVerificationView context
-      leases <- activeLeases repo view
+      leases <- activeLeasesWithEnv (envHost env) repo view
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
           held = any (\lease -> leaseIssue lease == identifier &&
             leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
-      if held then Just <$> releaseIssue repo view identity agent identifier else pure Nothing
+      if held then Just <$> releaseIssueWithEnv (envHost env) repo view identity agent identifier else pure Nothing
 
 timestamp :: IO Text
 timestamp = utcTimestamp

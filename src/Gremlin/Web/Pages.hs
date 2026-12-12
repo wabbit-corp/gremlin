@@ -111,7 +111,7 @@ import Gremlin.Query
   , loadWebWorkspaceBase
   )
 import Gremlin.Repository (Repository (..), gitText, isInternalEventCommit)
-import Gremlin.TagExpression (TagExpression, matchesTagExpression, parseTagExpression)
+import Gremlin.TagExpression (TagExpression, matchesTagExpression, parseTagExpression, renderTagParseError)
 import Gremlin.Trust
   ( TrustContext
   , protocolGeneration
@@ -459,7 +459,7 @@ parseQueryTagExpression Nothing = Nothing
 parseQueryTagExpression (Just raw) =
   let stripped = Text.strip raw
   in if "tags:" `Text.isPrefixOf` Text.toLower stripped
-       then Just (parseTagExpression (Text.strip (Text.drop 5 stripped)))
+       then Just (either (Left . renderTagParseError) Right (parseTagExpression (Text.strip (Text.drop 5 stripped))))
        else Nothing
 
 sortToggle :: IssueView -> IssueFilters -> Text

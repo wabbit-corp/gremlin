@@ -12,7 +12,9 @@ module Gremlin.Identity
   , publicIdentityFingerprint
   , gremlinHomeDirectory
   , defaultIdentityPath
+  , defaultIdentityPathWithEnv
   , ensureDefaultIdentity
+  , ensureDefaultIdentityWithEnv
   , loadIdentity
   , loadPublicIdentity
   , parsePublicIdentityText
@@ -36,14 +38,11 @@ import Data.Word (Word32, Word8)
 import System.Directory
   ( createDirectoryIfMissing
   , doesFileExist
-  , getHomeDirectory
   , removeFile
   , renameFile
   )
 #ifdef mingw32_HOST_OS
-import Data.Maybe (catMaybes)
 import System.Directory (pathIsSymbolicLink)
-import System.Environment (lookupEnv)
 #endif
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
@@ -58,9 +57,9 @@ import Gremlin.Crypto
   , ed25519PublicKeyBytes
   , mkEd25519PublicKey
   , mkEd25519SecretKey
-  , randomBytes
   , sha256
   )
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv, gremlinHomeDirectory)
 import Gremlin.Types (ErrorCode (..), throwGremlinError)
 
 data PublicIdentity = PublicIdentity
@@ -78,26 +77,20 @@ data Identity = Identity
   }
   deriving stock (Eq, Show)
 
-gremlinHomeDirectory :: IO FilePath
-#ifdef mingw32_HOST_OS
-gremlinHomeDirectory = do
-  userProfile <- lookupEnv "USERPROFILE"
-  homeEnv <- lookupEnv "HOME"
-  case filter (not . null) (catMaybes [userProfile, homeEnv]) of
-    override : _ -> pure override
-    [] -> getHomeDirectory
-#else
-gremlinHomeDirectory = getHomeDirectory
-#endif
-
 defaultIdentityPath :: IO FilePath
-defaultIdentityPath = do
-  home <- gremlinHomeDirectory
+defaultIdentityPath = defaultIdentityPathWithEnv defaultHostEnv
+
+defaultIdentityPathWithEnv :: HostEnv -> IO FilePath
+defaultIdentityPathWithEnv env = do
+  home <- hostHomeDir env
   pure (home </> ".gremlin" </> "keys" </> "id_default")
 
 ensureDefaultIdentity :: IO FilePath
-ensureDefaultIdentity = do
-  path <- defaultIdentityPath
+ensureDefaultIdentity = ensureDefaultIdentityWithEnv defaultHostEnv
+
+ensureDefaultIdentityWithEnv :: HostEnv -> IO FilePath
+ensureDefaultIdentityWithEnv env = do
+  path <- defaultIdentityPathWithEnv env
   let root = takeDirectory (takeDirectory path)
       keys = takeDirectory path
   createDirectoryIfMissing True keys
@@ -114,7 +107,7 @@ ensureDefaultIdentity = do
     unless privateExists $ do
       when publicExists $ throwGremlinError ErrConflict
         ("refusing to replace orphaned public key: " <> Text.pack path <> ".pub")
-      suffix <- Text.unpack . encodeBase64Url <$> randomBytes 12
+      suffix <- Text.unpack . encodeBase64Url <$> hostRandomBytes env 12
       let temporary = path <> ".tmp-" <> suffix
           cleanup = do
             removeIfPresent temporary

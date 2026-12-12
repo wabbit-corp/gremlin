@@ -2,19 +2,22 @@ module Gremlin.Watch
   ( RepositoryWatch
   , newRepositoryWatch
   , watchGeneration
+  , watchNativeActive
   , invalidateRepositoryWatch
   , clearMarkdownInventory
   , cachedMarkdownInventory
+  , cachedMarkdownInventoryWithTtl
   , startRepositoryWatch
   ) where
 
 import Control.Concurrent (MVar, modifyMVar, modifyMVar_, newMVar)
 import Control.Exception (catch, finally, onException, throwIO)
 import Control.Monad (when)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (stripPrefix)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import GHC.IO.Exception (IOErrorType (InvalidArgument))
 import Gremlin.Repository (Repository (..))
 import System.Directory (canonicalizePath)
@@ -23,34 +26,54 @@ import qualified System.FSNotify as FS
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 
 -- All state is process-local; no repository or database format changes.
-data RepositoryWatch = RepositoryWatch !(IORef Integer) !(MVar (Maybe [Text]))
+-- When no native fsnotify watcher is attached (startup failure, polling
+-- fallback, or stopped), cached inventory entries expire after a short TTL
+-- rather than staying stale indefinitely.
+data RepositoryWatch = RepositoryWatch
+  !(IORef Integer)
+  !(IORef Bool)
+  !(MVar (Maybe (UTCTime, [Text])))
   deriving stock (Eq)
 
+defaultFallbackInventoryTtl :: NominalDiffTime
+defaultFallbackInventoryTtl = 2
+
 newRepositoryWatch :: IO RepositoryWatch
-newRepositoryWatch = RepositoryWatch <$> newIORef 0 <*> newMVar Nothing
+newRepositoryWatch = RepositoryWatch <$> newIORef 0 <*> newIORef False <*> newMVar Nothing
 
 watchGeneration :: RepositoryWatch -> IO Integer
-watchGeneration (RepositoryWatch generation _) = readIORef generation
+watchGeneration (RepositoryWatch generation _ _) = readIORef generation
+
+watchNativeActive :: RepositoryWatch -> IO Bool
+watchNativeActive (RepositoryWatch _ native _) = readIORef native
 
 clearMarkdownInventory :: RepositoryWatch -> IO ()
-clearMarkdownInventory (RepositoryWatch _ inventory) =
+clearMarkdownInventory (RepositoryWatch _ _ inventory) =
   modifyMVar_ inventory (const (pure Nothing))
 
 invalidateRepositoryWatch :: RepositoryWatch -> Bool -> IO ()
-invalidateRepositoryWatch watch@(RepositoryWatch generation _) inventoryChanged = do
+invalidateRepositoryWatch watch@(RepositoryWatch generation _ _) inventoryChanged = do
   when inventoryChanged (clearMarkdownInventory watch)
   atomicModifyIORef' generation (\value -> (value + 1, ()))
 
 cachedMarkdownInventory :: RepositoryWatch -> IO [Text] -> IO [Text]
-cachedMarkdownInventory (RepositoryWatch _ inventory) fetch =
-  modifyMVar inventory $ \cached -> case cached of
-    Just paths -> pure (cached, paths)
-    Nothing -> do
-      paths <- fetch
-      pure (Just paths, paths)
+cachedMarkdownInventory = cachedMarkdownInventoryWithTtl defaultFallbackInventoryTtl
+
+cachedMarkdownInventoryWithTtl :: NominalDiffTime -> RepositoryWatch -> IO [Text] -> IO [Text]
+cachedMarkdownInventoryWithTtl fallbackTtl (RepositoryWatch _ native inventory) fetch =
+  modifyMVar inventory $ \cached -> do
+    isNative <- readIORef native
+    now <- getCurrentTime
+    case cached of
+      Just (cachedAt, paths)
+        | isNative || (fallbackTtl > 0 && diffUTCTime now cachedAt < fallbackTtl) ->
+            pure (cached, paths)
+      _ -> do
+        paths <- fetch
+        pure (Just (now, paths), paths)
 
 startRepositoryWatch :: FS.WatchManager -> Repository -> RepositoryWatch -> IO (IO ())
-startRepositoryWatch manager repo watch = do
+startRepositoryWatch manager repo watch@(RepositoryWatch _ native _) = do
   root <- canonicalizePath (repositoryRoot repo)
   common <- canonicalizePath (repositoryCommonGitDir repo)
   gitDir <- canonicalizePath (repositoryGitDir repo)
@@ -67,7 +90,10 @@ startRepositoryWatch manager repo watch = do
       FS.watchDir manager gitDir (\event -> takeFileName (FS.eventPath event) == "index")
         (\_ -> invalidateRepositoryWatch watch True))
     `onException` (safeStop stopFiles `finally` safeStop stopGit)
-  pure (safeStop stopFiles `finally` safeStop stopGit `finally` safeStop stopIndex)
+  clearMarkdownInventory watch
+  writeIORef native True
+  pure ((writeIORef native False >> clearMarkdownInventory watch)
+    `finally` safeStop stopFiles `finally` safeStop stopGit `finally` safeStop stopIndex)
  where
   relevantFile root event =
     let parts = pathSegments (makeRelative root (FS.eventPath event))

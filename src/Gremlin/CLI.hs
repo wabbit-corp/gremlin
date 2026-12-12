@@ -9,7 +9,7 @@ import Control.Applicative ((<|>))
 import Data.List.NonEmpty (NonEmpty (..))
 import Wabbit.CLI
 import Gremlin.CLI.Types
-import Gremlin.TagExpression (parseTagExpression)
+import Gremlin.TagExpression (parseTagExpression, renderTagParseError)
 import Gremlin.Types
 
 gremlinCommand :: Command IO GremlinRequest
@@ -370,7 +370,7 @@ tagExpressionArgument :: Argument IO TagExpression
 tagExpressionArgument = validatedArgument "tag expression" $ \input -> pure $
   case parseTagExpression input of
     Right expression -> valid expression
-    Left detail -> invalid (ValidationFailed ("Invalid tag expression: " <> detail) :| [])
+    Left detail -> invalid (ValidationFailed ("Invalid tag expression: " <> renderTagParseError detail) :| [])
 
 namedPath :: Text -> Text -> Opts IO FilePath
 namedPath name description = option pathArgument (Just name) description Nothing [] Nothing Normal Nothing

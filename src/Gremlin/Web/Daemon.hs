@@ -12,9 +12,13 @@ module Gremlin.Web.Daemon
   , RevisionTracker (..)
   , parseHttpResponse
   , daemonStatePath
+  , daemonStatePathWithEnv
   , readDaemonFile
+  , readDaemonFileWithEnv
   , writeDaemonFile
+  , writeDaemonFileWithEnv
   , cleanupDaemonFile
+  , cleanupDaemonFileWithEnv
   , removeIfPresent
   , createPrivateDirectory
   , setPrivateFile
@@ -45,6 +49,7 @@ module Gremlin.Web.Daemon
   , unregisterGremlinRepositoryIfRunning
   , stopGremlinDaemon
   , repairGremlinDaemonState
+  , repairGremlinDaemonStateWithEnv
   ) where
 
 import Control.Concurrent (MVar, modifyMVar_, readMVar, threadDelay)
@@ -64,7 +69,8 @@ import qualified Data.Text.Encoding as Text
 import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
 import Gremlin.Crypto (hmacSha256, randomBytes)
 import Gremlin.Event (decodeJsonStrict, rejectUnknownFields)
-import Gremlin.Identity (Identity, encodeBase64Url, gremlinHomeDirectory, identityPath)
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
+import Gremlin.Identity (Identity, encodeBase64Url, identityPath)
 import Gremlin.Repository (Repository (..))
 import Gremlin.Types (ErrorCode (..), throwGremlinError)
 import Gremlin.Watch (RepositoryWatch)
@@ -176,32 +182,44 @@ parseHttpResponse raw =
        _ -> Left ("malformed HTTP response from Gremlin web daemon: " <> Text.pack (BS8.unpack statusLine))
 
 daemonStatePath :: IO FilePath
-daemonStatePath = do
-  home <- gremlinHomeDirectory
+daemonStatePath = daemonStatePathWithEnv defaultHostEnv
+
+daemonStatePathWithEnv :: HostEnv -> IO FilePath
+daemonStatePathWithEnv env = do
+  home <- hostHomeDir env
   pure (home </> ".gremlin" </> "serve" </> "daemon.json")
 
 readDaemonFile :: IO (Maybe DaemonFile)
-readDaemonFile = do
-  path <- daemonStatePath
+readDaemonFile = readDaemonFileWithEnv defaultHostEnv
+
+readDaemonFileWithEnv :: HostEnv -> IO (Maybe DaemonFile)
+readDaemonFileWithEnv env = do
+  path <- daemonStatePathWithEnv env
   exists <- doesFileExist path
   if not exists then pure Nothing else do
     bytes <- BS.readFile path
     Just <$> either (throwIO . DaemonProtocolError . Text.pack) pure (decodeJsonStrict bytes)
 
 writeDaemonFile :: DaemonFile -> IO ()
-writeDaemonFile state = do
-  path <- daemonStatePath
+writeDaemonFile = writeDaemonFileWithEnv defaultHostEnv
+
+writeDaemonFileWithEnv :: HostEnv -> DaemonFile -> IO ()
+writeDaemonFileWithEnv env state = do
+  path <- daemonStatePathWithEnv env
   createPrivateDirectory (takeDirectory path)
-  suffix <- Text.unpack . encodeBase64Url <$> randomBytes 8
+  suffix <- Text.unpack . encodeBase64Url <$> hostRandomBytes env 8
   let temporary = path <> ".tmp-" <> suffix
   BS.writeFile temporary (LBS.toStrict (encode state))
   setPrivateFile temporary
   renameFile temporary path
 
 cleanupDaemonFile :: DaemonFile -> IO ()
-cleanupDaemonFile state = do
-  current <- readDaemonFile
-  when (current == Just state) (daemonStatePath >>= removeIfPresent)
+cleanupDaemonFile = cleanupDaemonFileWithEnv defaultHostEnv
+
+cleanupDaemonFileWithEnv :: HostEnv -> DaemonFile -> IO ()
+cleanupDaemonFileWithEnv env state = do
+  current <- readDaemonFileWithEnv env
+  when (current == Just state) (daemonStatePathWithEnv env >>= removeIfPresent)
 
 removeIfPresent :: FilePath -> IO ()
 removeIfPresent path = doesFileExist path >>= \exists -> when exists (removeFile path)
@@ -462,19 +480,22 @@ stopGremlinDaemon = do
   putStrLn "Gremlin web daemon stopped."
 
 repairGremlinDaemonState :: IO Bool
-repairGremlinDaemonState = do
-  path <- daemonStatePath
+repairGremlinDaemonState = repairGremlinDaemonStateWithEnv defaultHostEnv
+
+repairGremlinDaemonStateWithEnv :: HostEnv -> IO Bool
+repairGremlinDaemonStateWithEnv env = do
+  path <- daemonStatePathWithEnv env
   createPrivateDirectory (takeDirectory path)
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     exists <- doesFileExist path
     if not exists then pure False else do
-      result <- (Right <$> readDaemonFile) `catches`
+      result <- (Right <$> readDaemonFileWithEnv env) `catches`
         [ Handler (\(_ :: DaemonControlError) -> pure (Left ()))
         , Handler (\(_ :: IOException) -> pure (Left ()))
         ]
       case result of
         Right _ -> pure False
         Left () -> do
-          suffix <- Text.unpack . encodeBase64Url <$> randomBytes 8
+          suffix <- Text.unpack . encodeBase64Url <$> hostRandomBytes env 8
           renameFile path (path <> ".corrupt-" <> suffix)
           pure True

@@ -13,11 +13,16 @@ module Gremlin.Lease
   , LeaseCache
   , newLeaseCache
   , activeLeasesCached
+  , activeLeasesCachedWithEnv
   , activeLeases
+  , activeLeasesWithEnv
   , activeLeasesWithCount
+  , activeLeasesWithCountWithEnv
   , claimState
   , claimIssue
+  , claimIssueWithEnv
   , releaseIssue
+  , releaseIssueWithEnv
   , compareLeaseRefDocuments
   ) where
 
@@ -38,11 +43,11 @@ import Data.Time
   , addUTCTime
   , defaultTimeLocale
   , formatTime
-  , getCurrentTime
   , diffUTCTime
   , parseTimeM
   )
 import Gremlin.Crypto (sha256)
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Event
   ( SignedDocument
   , SigningDomain (DomainLease)
@@ -136,13 +141,19 @@ instance FromJSON LeaseWire where
       <*> value .: "counter" <*> value .: "released" <*> value .: "trust"
 
 activeLeases :: Repository -> TrustVerificationView -> IO [Lease]
-activeLeases repo view = fst <$> activeLeasesWithCount repo view
+activeLeases = activeLeasesWithEnv defaultHostEnv
+
+activeLeasesWithEnv :: HostEnv -> Repository -> TrustVerificationView -> IO [Lease]
+activeLeasesWithEnv env repo view = fst <$> activeLeasesWithCountWithEnv env repo view
 
 activeLeasesWithCount :: Repository -> TrustVerificationView -> IO ([Lease], Int)
-activeLeasesWithCount repo view = do
+activeLeasesWithCount = activeLeasesWithCountWithEnv defaultHostEnv
+
+activeLeasesWithCountWithEnv :: HostEnv -> Repository -> TrustVerificationView -> IO ([Lease], Int)
+activeLeasesWithCountWithEnv env repo view = do
   documents <- readRefDocuments repo "refs/gremlin/leases/"
-  leases <- forM documents $ \(refName, _oid, bytes) -> validateLease view refName bytes
-  live <- liveLeases view leases
+  leases <- forM documents $ \(refName, _oid, bytes) -> validateLease env view refName bytes
+  live <- liveLeases env view leases
   pure (live, length documents)
 
 -- Immutable object IDs are the cache keys. A trust-head change invalidates all
@@ -155,7 +166,10 @@ newLeaseCache :: IO LeaseCache
 newLeaseCache = LeaseCache <$> newMVar (Nothing, Map.empty)
 
 activeLeasesCached :: LeaseCache -> Repository -> TrustVerificationView -> IO [Lease]
-activeLeasesCached (LeaseCache cache) repo view = do
+activeLeasesCached = activeLeasesCachedWithEnv defaultHostEnv
+
+activeLeasesCachedWithEnv :: HostEnv -> LeaseCache -> Repository -> TrustVerificationView -> IO [Lease]
+activeLeasesCachedWithEnv env (LeaseCache cache) repo view = do
   leases <- modifyMVar cache $ \(basis, previous) -> do
     let state = trustViewState view
         currentBasis = (trustStateRepository state, trustStateId state)
@@ -165,17 +179,17 @@ activeLeasesCached (LeaseCache cache) repo view = do
           maybe True ((/= oid) . fst) (Map.lookup refName known)]
     documents <- readRefDocumentsAt repo changed
     validated <- forM documents $ \(refName, oid, bytes) -> do
-      lease <- validateLease view refName bytes
+      lease <- validateLease env view refName bytes
       pure (refName, (oid, lease))
     let available = Map.union (Map.fromList validated) known
         current = Map.fromList [(refName, entry) | (refName, _) <- tips,
           Just entry <- [Map.lookup refName available]]
     pure ((Just currentBasis, current), map (snd . snd) (Map.toAscList current))
-  liveLeases view leases
+  liveLeases env view leases
 
-liveLeases :: TrustVerificationView -> [Lease] -> IO [Lease]
-liveLeases view leases = do
-  now <- getCurrentTime
+liveLeases :: HostEnv -> TrustVerificationView -> [Lease] -> IO [Lease]
+liveLeases env view leases = do
+  now <- hostNow env
   -- Keep the time-dependent validation live even for cached objects (for
   -- example, after the host clock is moved backwards).
   unless (all ((<= addUTCTime 300 now) . leaseIssuedAt) leases) $
@@ -199,13 +213,16 @@ claimState leases lease
   claimant item = (leaseFingerprint item, leaseAgentId item)
 
 claimIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO Lease
-claimIssue repo view identity agentId issueId durationSeconds = do
+claimIssue = claimIssueWithEnv defaultHostEnv
+
+claimIssueWithEnv :: HostEnv -> Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO Lease
+claimIssueWithEnv env repo view identity agentId issueId durationSeconds = do
   ensureViewWriterCompatible view
   validateClaimIdentity agentId issueId
   unless (durationSeconds > 0 && durationSeconds <= 86400) $
     throwGremlinError ErrValidation "claim duration must be between 1 second and 24 hours"
-  now <- getCurrentTime
-  leases <- activeLeases repo view
+  now <- hostNow env
+  leases <- activeLeasesWithEnv env repo view
   let fingerprint = publicIdentityFingerprint (identityPublic identity)
       own = [lease | lease <- leases, leaseIssue lease == issueId,
         (leaseFingerprint lease, leaseAgentId lease) == (fingerprint, agentId)]
@@ -225,7 +242,7 @@ claimIssue repo view identity agentId issueId durationSeconds = do
         ("issue is already claimed by " <> leaseAgentId winner)
     [] -> pure ()
   refName <- leaseRef issueId fingerprint agentId
-  previous <- currentLeaseAt repo view refName
+  previous <- currentLeaseAt env repo view refName
   let counter = maybe 0 ((+ 1) . leaseCounter) previous
       wire = LeaseWire
         { wireRepository = trustStateRepository state
@@ -242,14 +259,17 @@ claimIssue repo view identity agentId issueId durationSeconds = do
   writeLease repo identity refName wire
 
 releaseIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> IO Lease
-releaseIssue repo view identity agentId issueId = do
+releaseIssue = releaseIssueWithEnv defaultHostEnv
+
+releaseIssueWithEnv :: HostEnv -> Repository -> TrustVerificationView -> Identity -> Text -> Text -> IO Lease
+releaseIssueWithEnv env repo view identity agentId issueId = do
   ensureViewWriterCompatible view
   validateClaimIdentity agentId issueId
-  now <- getCurrentTime
+  now <- hostNow env
   let fingerprint = publicIdentityFingerprint (identityPublic identity)
       state = trustViewState view
   refName <- leaseRef issueId fingerprint agentId
-  previous <- currentLeaseAt repo view refName >>= maybe
+  previous <- currentLeaseAt env repo view refName >>= maybe
     (throwGremlinError ErrValidation "this agent does not hold a claim on the issue") pure
   let wire = LeaseWire
         { wireRepository = trustStateRepository state
@@ -301,12 +321,12 @@ validateLeaseIssueId issueId = do
  where
   invalidChar c = c == '/' || c == '\\' || c == ':' || isControl c || isSpace c
 
-currentLeaseAt :: Repository -> TrustVerificationView -> Text -> IO (Maybe Lease)
-currentLeaseAt repo view refName = do
+currentLeaseAt :: HostEnv -> Repository -> TrustVerificationView -> Text -> IO (Maybe Lease)
+currentLeaseAt env repo view refName = do
   documents <- readRefDocuments repo refName
   case documents of
     [] -> pure Nothing
-    [(actualRef, _, bytes)] -> Just <$> validateLease view actualRef bytes
+    [(actualRef, _, bytes)] -> Just <$> validateLease env view actualRef bytes
     _ -> throwGremlinError ErrConflict "multiple refs matched one lease"
 
 writeLease :: Repository -> Identity -> Text -> LeaseWire -> IO Lease
@@ -315,8 +335,8 @@ writeLease repo identity refName wire = do
   _ <- writeParentlessRefDocument repo refName (encodeSignedDocument document)
   wireToLease document wire
 
-validateLease :: TrustVerificationView -> Text -> BS.ByteString -> IO Lease
-validateLease view refName bytes = do
+validateLease :: HostEnv -> TrustVerificationView -> Text -> BS.ByteString -> IO Lease
+validateLease env view refName bytes = do
   document <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeSignedDocument bytes)
   wire <- either (throwGremlinError ErrTrust . Text.pack) pure
     (AesonTypes.parseEither parseJSON (signedDocumentValue document))
@@ -337,7 +357,7 @@ validateLease view refName bytes = do
   expectedRef <- leaseRef (leaseIssue lease) (leaseFingerprint lease) (leaseAgentId lease)
   unless (refName == expectedRef) $
     throwGremlinError ErrTrust "lease ref path does not match its signed claimant and issue"
-  now <- getCurrentTime
+  now <- hostNow env
   unless (not (Text.null (Text.strip (leaseAgentId lease)))) $
     throwGremlinError ErrValidation "lease agent ID must not be empty"
   unless (leaseCounter lease >= 0) (throwGremlinError ErrValidation "lease counter must not be negative")

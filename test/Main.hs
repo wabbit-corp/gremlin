@@ -10,13 +10,13 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (digitToInt)
 import Data.Either (isLeft)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
-import Data.Time (diffUTCTime, getCurrentTime)
+import Data.Time (addUTCTime, diffUTCTime, getCurrentTime)
 import Gremlin.Anchors
 import Gremlin.Commands
 import Gremlin.Config
@@ -31,26 +31,29 @@ import Gremlin.Database
 import Gremlin.Event
 import Gremlin.FileIndex
 import Gremlin.Health
+import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Identity
 import Gremlin.Lease
 import Gremlin.PathSafety (ensureSafeSubdirectory, normalizePortableRelPath)
 import Gremlin.Projection
 import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
-import Gremlin.TagExpression (matchesTagExpression, parseTagExpression)
+import Gremlin.TagExpression (TagParseError (..), matchesTagExpression, parseTagExpression, renderTagParseError)
 import Gremlin.Trust
 import Gremlin.TUI
 import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
 import Gremlin.Web (BacklinkItem (..), CommitSummary (..), GitFileHistory (..), IssueBacklinkOrigin (..),
-  LinkedWorktree (..), MarkdownLinkResolver (..), RefTarget (..), backlinksSection, defaultMarkdownLink,
-  findBacklinks, findPathInGitHistory, findPathInLocalBranches, issueBacklinkHref, issueBacklinkOriginText,
-  listLinkedWorktrees, markdownPlainText, renderMarkdown, renderMarkdownWith, resolveCommitSummaries,
-  searchWorkspaceResults)
-import Gremlin.Web.Daemon (DaemonHttpResponse (..), parseHttpResponse)
+  LinkedWorktree (..), MarkdownLinkResolver (..), RefTarget (..), acceptsGzip, backlinksSection,
+  defaultMarkdownLink, findBacklinks, findPathInGitHistory, findPathInLocalBranches, issueBacklinkHref,
+  issueBacklinkOriginText, listLinkedWorktrees, markdownPlainText, mermaidScript, renderMarkdown,
+  renderMarkdownWith, resolveCommitSummaries, searchWorkspaceResults)
+import Gremlin.Web.Daemon (DaemonFile (..), DaemonHttpResponse (..), daemonStatePathWithEnv,
+  parseHttpResponse, readDaemonFileWithEnv, repairGremlinDaemonStateWithEnv, writeDaemonFileWithEnv)
 import Gremlin.Web.Routes (RepoRoute (..), StaticAsset (..), TopRoute (..), parseRepoRoute, parseTopRoute)
 import Gremlin.Watch
-import Network.HTTP.Types (methodDelete, methodGet, methodPost)
+import Network.HTTP.Types (hContentEncoding, methodDelete, methodGet, methodPost, status200, status406)
+import Network.Wai (defaultRequest, requestHeaders, responseHeaders, responseStatus)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory
@@ -122,6 +125,7 @@ main = do
     , ("Layer D2 typed Web Routes, Daemon HTTP parser, and pure Markdown plain text", testLayerD2WebRoutesDaemonMarkdown)
     , ("Pass 1a typed errors retire userError and classifyFailure", testPass1TypedErrors)
     , ("Pass 1b DataEvent carries typed EventPayload parsed at open boundary", testPass1bEventPayload)
+    , ("Pass 3 HostEnv injection, Watch fallback TTL, TagParseError, and mermaidScript Accept-Encoding", testPass3HostEnvAndLowFixes)
     ]
   unless (and results) exitFailure
 
@@ -150,7 +154,7 @@ testCliTagFilters = do
   case deinitConfirmed of
     Success (GremlinRequest _ (Admin (AdminDeinit False (Just "repository-id")))) [] -> pure ()
     other -> ioError (userError ("unexpected confirmed deinit parse result: " <> show other))
-  expression <- either (ioError . userError . Text.unpack) pure
+  expression <- either (ioError . userError . Text.unpack . renderTagParseError) pure
     (parseTagExpression "bug OR urgent AND documentation")
   assertEqual "AND binds more tightly than OR"
     (TagOr (TagName "bug") (TagAnd (TagName "urgent") (TagName "documentation"))) expression
@@ -3855,3 +3859,91 @@ testPass1bEventPayload = withScratch "pass1b-payload" $ \directory -> do
       other -> fail ("unexpected op: " <> show other)
     Left err -> fail ("expected Right DataEvent, got Left: " <> err)
   void (pure repo)
+
+testPass3HostEnvAndLowFixes :: IO ()
+testPass3HostEnvAndLowFixes = withScratch "pass3-hostenv-low" $ \directory -> do
+  -- 1. Explicit HostEnv injection: custom home dir & movable clock with ZERO setEnv
+  let fakeHome = directory </> "fake-home"
+  createDirectoryIfMissing True fakeHome
+  baseTime <- getCurrentTime
+  clockRef <- newIORef baseTime
+  let testEnv = defaultHostEnv
+        { hostHomeDir = pure fakeHome
+        , hostNow = readIORef clockRef
+        }
+  idPath <- defaultIdentityPathWithEnv testEnv
+  assertEqual "defaultIdentityPathWithEnv uses injected home"
+    (fakeHome </> ".gremlin" </> "keys" </> "id_default") idPath
+  daemonPath <- daemonStatePathWithEnv testEnv
+  assertEqual "daemonStatePathWithEnv uses injected home"
+    (fakeHome </> ".gremlin" </> "serve" </> "daemon.json") daemonPath
+  let sampleDaemon = DaemonFile 43210 "ctrl-tok" "browser-tok"
+  writeDaemonFileWithEnv testEnv sampleDaemon
+  readBack <- readDaemonFileWithEnv testEnv
+  assert "daemon file round-trips under injected home" (readBack == Just sampleDaemon)
+  writeFile daemonPath "{corrupt json"
+  repaired <- repairGremlinDaemonStateWithEnv testEnv
+  assert "repairGremlinDaemonStateWithEnv quarantines corrupt daemon file" repaired
+  afterRepair <- readDaemonFileWithEnv testEnv
+  assert "corrupt daemon file moved aside" (afterRepair == Nothing)
+
+  -- Movable clock expires leases deterministically without sleeping
+  (repo, id1, ctx) <- initializedRepository directory "clock-lease"
+  let view = trustVerificationView ctx
+  _ <- claimIssueWithEnv testEnv repo view id1 "agent-clock" "issue-123" 60
+  liveBefore <- activeLeasesWithEnv testEnv repo view
+  assertEqual "lease is active before injected clock expires it" 1 (length liveBefore)
+  writeIORef clockRef (addUTCTime 61 baseTime)
+  liveAfter <- activeLeasesWithEnv testEnv repo view
+  assertEqual "lease expires immediately when injected clock advances" 0 (length liveAfter)
+
+  -- 2. Watch.hs fallback inventory TTL when native watch is inactive vs active
+  let watchRoot = directory </> "watch-fallback"
+      watchCommon = watchRoot </> ".git"
+  createDirectoryIfMissing True watchCommon
+  let watchRepo = Repository watchRoot watchCommon watchCommon (watchRoot </> ".gremlin") Nothing
+  watch <- newRepositoryWatch
+  assertEqual "newRepositoryWatch starts with nativeActive = False" False =<< watchNativeActive watch
+  fetches <- newIORef (0 :: Int)
+  let fetch = modifyIORef' fetches (+ 1) >> pure ["README.md"]
+  _ <- cachedMarkdownInventoryWithTtl 0 watch fetch
+  _ <- cachedMarkdownInventoryWithTtl 0 watch fetch
+  assertEqual "inactive watch with 0s fallback TTL refreshes every call" 2 =<< readIORef fetches
+  FS.withManager $ \manager -> bracket (startRepositoryWatch manager watchRepo watch) id $ \_ -> do
+    assertEqual "active native watch sets watchNativeActive = True" True =<< watchNativeActive watch
+    _ <- cachedMarkdownInventoryWithTtl 0 watch fetch
+    _ <- cachedMarkdownInventoryWithTtl 0 watch fetch
+    assertEqual "active native watch reuses cached inventory even with 0s fallback TTL" 3 =<< readIORef fetches
+  assertEqual "stopping watch resets watchNativeActive = False" False =<< watchNativeActive watch
+
+  -- 3. TagExpression.hs returns structured TagParseError ADT
+  assertEqual "empty tag expression" (Left EmptyTagExpression) (parseTagExpression "   ")
+  assertEqual "empty quoted tag" (Left EmptyQuotedTagName) (parseTagExpression "\"\"")
+  assertEqual "unterminated quote" (Left UnterminatedQuotedTagName) (parseTagExpression "'unclosed")
+  assertEqual "missing closing paren" (Left MissingClosingParen) (parseTagExpression "(bug AND ui")
+  assertEqual "missing operand" (Left ExpectedTagOrOpenParen) (parseTagExpression "bug AND")
+  assertEqual "unexpected token"
+    (Left (UnexpectedToken "AND" "a tag name or opening parenthesis"))
+    (parseTagExpression "AND bug")
+  assertEqual "renderTagParseError preserves exact message"
+    "missing closing parenthesis" (renderTagParseError MissingClosingParen)
+
+  -- 4. mermaidScript checks Accept-Encoding per RFC 9110
+  let mkReq hdrs = defaultRequest { requestHeaders = hdrs }
+      gzipReq = mkReq [("Accept-Encoding", "gzip, deflate, br")]
+      weightedReq = mkReq [("Accept-Encoding", "br, gzip;q=0.5")]
+      rejectedWildcardReq = mkReq [("Accept-Encoding", "gzip;q=0, *;q=1")]
+      identityReq = mkReq [("Accept-Encoding", "identity")]
+      missingReq = mkReq []
+  assert "acceptsGzip matches gzip token" (acceptsGzip gzipReq)
+  assert "acceptsGzip matches positive q-value" (acceptsGzip weightedReq)
+  assert "acceptsGzip honors explicit gzip;q=0 over wildcard" (not (acceptsGzip rejectedWildcardReq))
+  assert "acceptsGzip rejects identity-only" (not (acceptsGzip identityReq))
+  assert "acceptsGzip rejects missing Accept-Encoding" (not (acceptsGzip missingReq))
+  let okResp = mermaidScript gzipReq
+      naResp = mermaidScript identityReq
+  assertEqual "mermaidScript returns 200 when gzip accepted" status200 (responseStatus okResp)
+  assertEqual "mermaidScript sets Content-Encoding: gzip" (Just "gzip") (lookup hContentEncoding (responseHeaders okResp))
+  assertEqual "mermaidScript sets Vary: Accept-Encoding on 200" (Just "Accept-Encoding") (lookup "Vary" (responseHeaders okResp))
+  assertEqual "mermaidScript returns 406 when gzip not accepted" status406 (responseStatus naResp)
+  assertEqual "mermaidScript sets Vary: Accept-Encoding on 406" (Just "Accept-Encoding") (lookup "Vary" (responseHeaders naResp))

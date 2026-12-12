@@ -26,6 +26,8 @@ module Gremlin.Web
   , findBacklinks
   , backlinksSection
   , searchWorkspaceResults
+  , acceptsGzip
+  , mermaidScript
   ) where
 
 import Control.Concurrent (MVar, forkIO, modifyMVar, modifyMVar_, newMVar, readMVar,
@@ -327,7 +329,7 @@ application registry token controlToken csrfToken revisionRef presence shutdown 
     AssetThemeJs -> send themeScript
     AssetEditorJs -> send editorScript
     AssetEditorCss -> send editorStyle
-    AssetMermaidJs -> send mermaidScript
+    AssetMermaidJs -> send (mermaidScript request)
     AssetKatexFont name -> case Map.lookup name katexFontMap of
       Just bytes -> send (font bytes)
       Nothing -> send (plain status404 "Font not found.")
@@ -743,15 +745,46 @@ editorStyle = responseBuilder status200
   ((hContentType, "text/css; charset=utf-8") : securityHeaders)
   (BSBuilder.byteString editorStylesheet)
 
-mermaidScript :: Response
-mermaidScript = responseBuilder status200
-  [ (hContentType, "text/javascript; charset=utf-8")
-  , (hContentEncoding, "gzip")
-  , ("Vary", "Accept-Encoding")
-  , (hCacheControl, "public, max-age=3600")
-  , ("X-Content-Type-Options", "nosniff")
-  ]
-  (BSBuilder.byteString mermaidJavascriptGzip)
+-- | RFC 9110 §12.5.3 check for whether the request explicitly accepts @gzip@
+-- (or wildcard @*@ without an explicit @gzip;q=0@ rejection).
+acceptsGzip :: Request -> Bool
+acceptsGzip request = case lookup "Accept-Encoding" (requestHeaders request) of
+  Nothing -> False
+  Just raw ->
+    let entries = map parseCoding (Text.splitOn "," (Text.toLower (Text.decodeUtf8 raw)))
+        explicit = lookup "gzip" entries
+        wildcard = lookup "*" entries
+    in case explicit of
+         Just q -> q > 0
+         Nothing -> maybe False (> 0) wildcard
+ where
+  parseCoding entry =
+    case map Text.strip (Text.splitOn ";" entry) of
+      [] -> ("", 0 :: Double)
+      coding : params -> (coding, parseQ params)
+  parseQ [] = 1.0
+  parseQ (param : rest) = case Text.stripPrefix "q=" (Text.replace " " "" param) of
+    Just val -> case reads (Text.unpack val) of
+      [(q, "")] | q >= 0 && q <= 1 -> q
+      _ -> 0.0
+    Nothing -> parseQ rest
+
+mermaidScript :: Request -> Response
+mermaidScript request
+  | acceptsGzip request = responseBuilder status200
+      [ (hContentType, "text/javascript; charset=utf-8")
+      , (hContentEncoding, "gzip")
+      , ("Vary", "Accept-Encoding")
+      , (hCacheControl, "public, max-age=3600")
+      , ("X-Content-Type-Options", "nosniff")
+      ]
+      (BSBuilder.byteString mermaidJavascriptGzip)
+  | otherwise = responseBuilder status406
+      [ (hContentType, "text/plain; charset=utf-8")
+      , ("Vary", "Accept-Encoding")
+      , ("X-Content-Type-Options", "nosniff")
+      ]
+      (BSBuilder.byteString "mermaid.js is served with gzip content-encoding; send Accept-Encoding: gzip")
 
 katexFontMap :: Map.Map Text BS.ByteString
 katexFontMap = Map.fromList [(Text.pack name, bytes) | (name, bytes) <- katexFonts]
