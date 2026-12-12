@@ -55,10 +55,11 @@ import System.FilePath ((</>))
 -- Public API
 -- ---------------------------------------------------------------------------
 
-appendPayload :: Repository -> Identity -> TrustContext -> Value -> IO Text
-appendPayload repo identity context payload = do
+appendPayload :: WritableRepository -> Identity -> TrustContext -> Value -> IO Text
+appendPayload wrepo identity context payload = do
   ensureWriterCompatible context
-  let state = trustContextState context
+  let repo = writableRepository wrepo
+      state = trustContextState context
       epoch = trustStateEpoch state
   tipDocuments <- readRefDocuments repo "refs/gremlin/data/"
   parents <- traverse (\(_, _, bytes) -> do
@@ -70,7 +71,7 @@ appendPayload repo identity context payload = do
   document <- createDataEvent identity (trustStateRepository state)
     visibility parents (trustStateId state) epoch (addSchema payload)
   eventId <- signedDocumentId document
-  _ <- writeEventCommit repo DataEvents (encodeSignedDocument document)
+  _ <- writeEventCommit wrepo DataEvents (encodeSignedDocument document)
   pure eventId
 
 newEntityId :: IO Text

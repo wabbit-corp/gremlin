@@ -101,8 +101,10 @@ import Gremlin.Identity
 import Gremlin.Repository
   ( EventNamespace (TrustEvents)
   , Repository
+  , WritableRepository
   , readEvents
   , readRefDocuments
+  , writableRepository
   , writeEventCommit
   )
 import Gremlin.Types (ErrorCode (..), Role (..), VisibilityMode (..), throwGremlinError)
@@ -258,7 +260,7 @@ instance FromJSON TrustWire where
       <*> value .: "protocol"
       <*> value .: "signer"
 
-initializeTrust :: Repository -> Identity -> VisibilityMode -> Bool -> IO TrustContext
+initializeTrust :: WritableRepository -> Identity -> VisibilityMode -> Bool -> IO TrustContext
 initializeTrust repo identity visibility rolesEnabled = do
   repositoryId <- encodeBase64Url <$> randomBytes 16
   epochSecret <- randomBytes 32
@@ -370,7 +372,7 @@ loadTrust repo identity = do
     validateState candidate
     pure (Map.insert eventId candidate known, parentIds <> Set.fromList (wireParents wire))
 
-trustIdentity :: Repository -> Identity -> TrustContext -> PublicIdentity -> Maybe Role -> IO TrustContext
+trustIdentity :: WritableRepository -> Identity -> TrustContext -> PublicIdentity -> Maybe Role -> IO TrustContext
 trustIdentity repo signer context newPublic requestedRole = do
   authorizeAdmin context signer
   let oldState = trustContextState context
@@ -384,7 +386,7 @@ trustIdentity repo signer context newPublic requestedRole = do
   envelopes <- wrapBundle members (trustContextEpochSecrets context)
   transition repo signer context members envelopes (trustStateEpoch oldState)
 
-rotateTrust :: Repository -> Identity -> TrustContext -> IO TrustContext
+rotateTrust :: WritableRepository -> Identity -> TrustContext -> IO TrustContext
 rotateTrust repo signer context = do
   authorizeAdmin context signer
   newSecret <- randomBytes 32
@@ -394,7 +396,7 @@ rotateTrust repo signer context = do
   envelopes <- wrapBundle (trustStateMembers state) secrets
   transitionWithSecrets repo signer context (trustStateMembers state) envelopes newEpoch secrets
 
-revokeIdentity :: Repository -> Identity -> TrustContext -> Text -> IO TrustContext
+revokeIdentity :: WritableRepository -> Identity -> TrustContext -> Text -> IO TrustContext
 revokeIdentity repo signer context fingerprint = do
   authorizeAdmin context signer
   let state = trustContextState context
@@ -408,7 +410,7 @@ revokeIdentity repo signer context fingerprint = do
   envelopes <- wrapBundle members secrets
   transitionWithSecrets repo signer context members envelopes newEpoch secrets
 
-enableRoles :: Repository -> Identity -> TrustContext -> IO TrustContext
+enableRoles :: WritableRepository -> Identity -> TrustContext -> IO TrustContext
 enableRoles repo signer context = do
   authorizeAdmin context signer
   let state = trustContextState context
@@ -417,7 +419,7 @@ enableRoles repo signer context = do
   envelopes <- wrapBundle members (trustContextEpochSecrets context)
   writeTransition repo signer context members envelopes (trustStateEpoch state) True (trustContextEpochSecrets context)
 
-setMemberRole :: Repository -> Identity -> TrustContext -> Text -> Role -> IO TrustContext
+setMemberRole :: WritableRepository -> Identity -> TrustContext -> Text -> Role -> IO TrustContext
 setMemberRole repo signer context fingerprint role = do
   authorizeAdmin context signer
   let state = trustContextState context
@@ -430,24 +432,24 @@ setMemberRole repo signer context fingerprint role = do
   transition repo signer context members envelopes (trustStateEpoch state)
 
 transition
-  :: Repository -> Identity -> TrustContext -> Map Text TrustMember -> Map Text Text -> Int
+  :: WritableRepository -> Identity -> TrustContext -> Map Text TrustMember -> Map Text Text -> Int
   -> IO TrustContext
 transition repo signer context members envelopes epoch =
   transitionWithSecrets repo signer context members envelopes epoch (trustContextEpochSecrets context)
 
 transitionWithSecrets
-  :: Repository -> Identity -> TrustContext -> Map Text TrustMember -> Map Text Text -> Int
+  :: WritableRepository -> Identity -> TrustContext -> Map Text TrustMember -> Map Text Text -> Int
   -> Map Int BS.ByteString -> IO TrustContext
 transitionWithSecrets repo signer context members envelopes epoch secrets =
   writeTransition repo signer context members envelopes epoch
     (trustStateRolesEnabled (trustContextState context)) secrets
 
 writeTransition
-  :: Repository -> Identity -> TrustContext -> Map Text TrustMember -> Map Text Text -> Int -> Bool
+  :: WritableRepository -> Identity -> TrustContext -> Map Text TrustMember -> Map Text Text -> Int -> Bool
   -> Map Int BS.ByteString -> IO TrustContext
 writeTransition repo signer context members envelopes epoch rolesEnabled secrets = do
   let old = trustContextState context
-  frontier <- currentDataFrontier repo context
+  frontier <- currentDataFrontier (writableRepository repo) context
   state <- writeTrust repo signer TrustWire
     { wireRepository = trustStateRepository old
     , wireParents = [trustStateId old]
@@ -466,7 +468,7 @@ writeTransition repo signer context members envelopes epoch rolesEnabled secrets
     , trustContextStates = Map.insert (trustStateId state) state (trustContextStates context)
     }
 
-writeTrust :: Repository -> Identity -> TrustWire -> IO TrustState
+writeTrust :: WritableRepository -> Identity -> TrustWire -> IO TrustState
 writeTrust repo identity wire = do
   document <- signDocument identity DomainTrustEvent (toJSON wire)
   eventId <- signedDocumentId document

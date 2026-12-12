@@ -444,7 +444,8 @@ runInit env public roles = withRepositoryLock env $ \repo0 -> do
   existing <- listRefTips repo0 "refs/gremlin/trust/"
   identity <- selectedIdentity env
   if not (null existing) then do
-    repo <- ensureLocalReplica repo0
+    wrepo <- ensureLocalReplica repo0
+    let repo = writableRepository wrepo
     context <- loadTrust repo identity
     validateAnchorWithEnv (envHost env) repo context
     ensureUsableCache repo context
@@ -452,7 +453,7 @@ runInit env public roles = withRepositoryLock env $ \repo0 -> do
     writeAnchorWithEnv (envHost env) repo context
     emit env (object ["initialized" .= True, "resumed" .= True,
       "repository_id" .= trustStateRepository (trustContextState context),
-      "replica_id" .= repositoryReplicaId repo])
+      "replica_id" .= Just (replicaIdText (writableReplicaId wrepo))])
   else do
     originalRefs <- listRefTips repo0 "refs/gremlin/"
     let hadReplica = isJust (repositoryReplicaId repo0)
@@ -463,8 +464,9 @@ runInit env public roles = withRepositoryLock env $ \repo0 -> do
             (repositoryCommonGitDir repo0 </> "gremlin" </> "replica-id")
     (do
       replica <- newEntityId
-      repo <- ensureReplica repo0 replica
-      context <- initializeTrust repo identity (if public then Public else Private) roles
+      wrepo <- ensureReplica repo0 replica
+      let repo = writableRepository wrepo
+      context <- initializeTrust wrepo identity (if public then Public else Private) roles
       void (rebuildCacheAtomically repo context)
       advanceGovernanceHeadWithEnv (envHost env) repo context
       writeAnchorWithEnv (envHost env) repo context
@@ -485,7 +487,7 @@ runDoctorRepair env = withRepositoryLock env $ \repo0 -> do
   when (null trustRefs) $
     throwGremlinError ErrNotInitialized "Gremlin is not initialized; there is no canonical state to repair from"
   replicaWasValid <- pure (maybe False validReplicaId (repositoryReplicaId repo0))
-  repo <- ensureLocalReplica repo0
+  repo <- writableRepository <$> ensureLocalReplica repo0
   staleRefLocks <- cleanupStaleRefLocks (envHost env) repo
   staging <- listRefTips repo "refs/gremlin-staging/"
   forM_ staging $ \(refName, oid) ->
@@ -704,8 +706,9 @@ resolveRemote repo remote = do
 
 runIssue :: AppEnv -> IssueCommand -> IO ()
 runIssue env command = case command of
-  IssueAdd title body bodyFile tags statusOpt allowCompound reason -> withMutation env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueAdd title body bodyFile tags statusOpt allowCompound reason -> withMutation env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     issueTitle <- maybe (throwGremlinError ErrValidation "issue title is required") pure title
     forM_ statusOpt validateEditableStatus
     let initialStatus = fromMaybe "backlog" statusOpt
@@ -725,11 +728,12 @@ runIssue env command = case command of
       (virtAddIssue identifier issueTitle initialStatus normalizedTags)
     now <- timestamp env
     state <- repositoryState repo
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueAdd identifier issueTitle issueBody initialStatus normalizedTags (issueAnchors issueBody) now state)
     emitWithWarnings env (object ["id" .= identifier, "title" .= issueTitle, "status" .= initialStatus]) warnings
-  IssueBatch path force -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueBatch path force -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     cfg <- loadRepoConfig database
     bytes <- BS.readFile path
     BatchSpec issues relations <- either (throwGremlinError ErrValidation . Text.pack) pure (decodeJsonStrict bytes)
@@ -752,7 +756,7 @@ runIssue env command = case command of
                   (Just sId, Just tId, Blocks) -> virtLink True tId sId g
                   _ -> g) withIssues resolvedRelations
     warnings <- evaluatePendingHealth cfg repo context database force virtualTransform
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueBatch issueWrites relationWrites)
     emitWithWarnings env (object ["created" .= length issues, "relations" .= length relations,
       "issues" .= object [AesonKey.fromText name .= identifier | (name, identifier) <- Map.toList identifierMap]]) warnings
@@ -783,8 +787,9 @@ runIssue env command = case command of
     conflicts <- query database "SELECT event_id,operation,COALESCE(expected_revision,''),COALESCE(actual_revision,''),detail FROM conflicts WHERE entity_type='issue' AND entity_id=? ORDER BY event_id" [SqlText identifier]
     claims <- filter ((== identifier) . leaseIssue) <$> activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
     emit env (issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims)
-  IssueEdit reference title body bodyFile status force -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueEdit reference title body bodyFile status force -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     forM_ status validateEditableStatus
     identifier <- resolveIssue database reference
     changedBody <- case (body, bodyFile) of
@@ -798,7 +803,7 @@ runIssue env command = case command of
         (virtSetStatus identifier newStatus False)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueEdit identifier title changedBody (fmap issueAnchors changedBody) status baseRevision now)
     renewed <- renewOwnClaim env repo context identity identifier
     currentStatus <- query database "SELECT status FROM issues WHERE id=?" [SqlText identifier]
@@ -812,13 +817,14 @@ runIssue env command = case command of
       , "claim_renewed" .= isJust renewed
       , "claim" .= fmap leaseJson renewed
       ]) warnings
-  IssueComment reference bodyOption file -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueComment reference bodyOption file -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     identifier <- resolveIssue database reference
     body <- readRequiredContent bodyOption file
     comment <- newEntityId
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueComment identifier comment body now)
     renewed <- renewOwnClaim env repo context identity identifier
     emit env (object
@@ -828,8 +834,9 @@ runIssue env command = case command of
       , "claim_renewed" .= isJust renewed
       , "claim" .= fmap leaseJson renewed
       ])
-  IssueClaim requested duration -> withLockedContext env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueClaim requested duration -> withLockedContext env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     refresh repo context database
     agent <- requireAgentId options
     identifier <- case requested of
@@ -847,8 +854,9 @@ runIssue env command = case command of
       _ -> throwGremlinError ErrInternal "invalid issue projection"
     lease <- claimIssueWithEnv (envHost env) repo (trustVerificationView context) identity agent identifier duration
     emit env (leaseJson lease)
-  IssueRelease reference force -> withLockedContext env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueRelease reference force -> withLockedContext env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     refresh repo context database
     identifier <- resolveIssue database reference
     agent <- requireAgentId options
@@ -858,8 +866,9 @@ runIssue env command = case command of
       (virtReleaseClaim identifier fingerprint agent)
     lease <- releaseIssueWithEnv (envHost env) repo (trustVerificationView context) identity agent identifier
     emitWithWarnings env (leaseJson lease) warnings
-  IssueTag add reference tags force -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueTag add reference tags force -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
         normalizedTags = normalizeTags tags
     identifier <- resolveIssue database reference
     cfg <- loadRepoConfig database
@@ -867,7 +876,7 @@ runIssue env command = case command of
       (virtTag add identifier normalizedTags)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueTag identifier add normalizedTags baseRevision now)
     renewed <- renewOwnClaim env repo context identity identifier
     emitWithWarnings env (object
@@ -876,8 +885,9 @@ runIssue env command = case command of
       , "claim_renewed" .= isJust renewed
       , "claim" .= fmap leaseJson renewed
       ]) warnings
-  IssueLink add reference rawRelation target force -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueLink add reference rawRelation target force -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     cfg <- loadRepoConfig database
     kind <- either (throwGremlinError ErrValidation) pure (resolveRelationKind cfg rawRelation)
     let resolveTarget = if add then resolveIssue database else resolveAnyIssue database
@@ -896,7 +906,7 @@ runIssue env command = case command of
       then evaluatePendingHealth cfg repo context database force (virtLink add sourceId normalizedTarget)
       else pure []
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueLink sourceId add normalizedKind normalizedTarget now)
     renewed <- renewOwnClaim env repo context identity sourceId
     emitWithWarnings env (object
@@ -908,8 +918,9 @@ runIssue env command = case command of
       ]) warnings
   IssueResolve reference force reason -> do
     when (force && maybe True Text.null reason) (throwGremlinError ErrValidation "--reason is required with --force")
-    withMutationIdentity env $ \repo identity context database -> do
-      let options = envOptions env
+    withMutationIdentity env $ \wrepo identity context database -> do
+      let repo = writableRepository wrepo
+          options = envOptions env
       identifier <- resolveIssue database reference
       failures <- failingAnchors repo database identifier
       when (not (null failures) && not force) $ throwGremlinError ErrValidation
@@ -921,7 +932,7 @@ runIssue env command = case command of
         (virtSetStatus identifier "done" False)
       baseRevision <- entityRevision database "issues" identifier
       now <- timestamp env
-      _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
         (WriteIssueResolve identifier baseRevision now force reason failures)
       released <- releaseOwnClaim env repo context identity identifier
       emitWithWarnings env (object
@@ -931,15 +942,16 @@ runIssue env command = case command of
         , "claim_released" .= isJust released
         , "claim" .= fmap leaseJson released
         ]) warnings
-  IssueReopen reference force -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueReopen reference force -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     identifier <- resolveIssue database reference
     cfg <- loadRepoConfig database
     warnings <- evaluatePendingHealth cfg repo context database force
       (virtSetStatus identifier "ready" True)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueReopen identifier baseRevision now)
     renewed <- renewOwnClaim env repo context identity identifier
     emitWithWarnings env (object
@@ -950,8 +962,9 @@ runIssue env command = case command of
       ]) warnings
   IssueArchive archive references status before dryRun ->
     runIssueArchive env archive references status before dryRun
-  IssueRemove reference reason force -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  IssueRemove reference reason force -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     when (Text.null (Text.strip reason)) (throwGremlinError ErrValidation "--reason must not be empty")
     identifier <- resolveIssue database reference
     rows <- query database "SELECT status,revision FROM issues WHERE id=? AND removed_at IS NULL"
@@ -967,7 +980,7 @@ runIssue env command = case command of
     cfg <- loadRepoConfig database
     warnings <- evaluatePendingHealth cfg repo context database force (virtRemove identifier)
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteIssueRemove identifier baseRevision now (Text.strip reason))
     emitWithWarnings env (object ["id" .= identifier, "removed" .= True,
       "removed_at" .= now, "reason" .= Text.strip reason]) warnings
@@ -1020,9 +1033,24 @@ runIssue env command = case command of
     emitRows env ["type", "id", "title", "snippet"] rows
 
 runIssueArchive :: AppEnv -> Bool -> [Text] -> Maybe Text -> Maybe Text -> Bool -> IO ()
-runIssueArchive env archive references status before dryRun =
-  (if dryRun then withContext else withMutationIdentity) env $ \repo identity context database -> do
-    let options = envOptions env
+runIssueArchive env archive references status before dryRun
+  | dryRun = withContext env $ \repo _ context database -> do
+      candidates <- selectCandidates repo context database
+      emit env (archiveResult archive True candidates)
+  | otherwise = withMutationIdentity env $ \wrepo identity context database -> do
+      let repo = writableRepository wrepo
+          options = envOptions env
+      candidates <- selectCandidates repo context database
+      if null candidates
+        then emit env (archiveResult archive False candidates)
+        else do
+          now <- timestamp env
+          let targets = [(identifier, revision) | [SqlText identifier, _, _, _, SqlText revision, _] <- candidates]
+          _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
+            (WriteIssueLifecycleBatch archive targets now)
+          emit env (archiveResult archive False candidates)
+ where
+  selectCandidates repo context database = do
     when (not archive && (isJust status || isJust before || dryRun)) $
       throwGremlinError ErrValidation "unarchive cannot be combined with bulk selectors or --dry-run"
     when (not (null references) && (isJust status || isJust before)) $
@@ -1059,15 +1087,7 @@ runIssueArchive env archive references status before dryRun =
     when (archive && not (null claimed)) $ throwGremlinError ErrValidation
       ("claimed issues cannot be archived: " <>
        Text.intercalate ", " claimed)
-    if dryRun || null candidates
-      then emit env (archiveResult archive dryRun candidates)
-      else do
-        now <- timestamp env
-        let targets = [(identifier, revision) | [SqlText identifier, _, _, _, SqlText revision, _] <- candidates]
-        _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
-          (WriteIssueLifecycleBatch archive targets now)
-        emit env (archiveResult archive False candidates)
- where
+    pure candidates
   matchesArchiveState True [_, _, _, SqlNull, _, _] = True
   matchesArchiveState False [_, _, _, SqlText _, _, _] = True
   matchesArchiveState _ _ = False
@@ -1121,8 +1141,9 @@ runTag env command = case command of
 
 runTagMutation :: AppEnv -> Bool -> Text -> Maybe Text -> Bool -> IO ()
 runTagMutation env includeArchived old replacement force =
-  withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     oldTag <- normalizeOneTag old
     newTag <- traverse normalizeOneTag replacement
     when (newTag == Just oldTag) (throwGremlinError ErrValidation "the new tag must differ from the old tag")
@@ -1144,7 +1165,7 @@ runTagMutation env includeArchived old replacement force =
             Nothing -> virtTagRemove oldTag issueIds
       warnings <- evaluatePendingHealth cfg repo context database force virtualTransform
       now <- timestamp env
-      _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
         (WriteTagMutation oldTag newTag issueIds documentIds now)
       emitWithWarnings env (tagMutationResult oldTag newTag issueIds documentIds) warnings
  where
@@ -1165,15 +1186,16 @@ uniqueTexts (value : rest) = value : uniqueTexts (filter (/= value) rest)
 
 runDoc :: AppEnv -> DocCommand -> IO ()
 runDoc env command = case command of
-  DocAdd path title file tags -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  DocAdd path title file tags -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     virtualPath <- normalizeDocPath repo path
     duplicate <- query database "SELECT id FROM documents WHERE path=?" [SqlText (Text.pack virtualPath)]
     unless (null duplicate) (throwGremlinError ErrValidation "a document already exists at that virtual path")
     content <- maybe (readStdinOrEmpty) TextIO.readFile file
     identifier <- newEntityId
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteDocAdd identifier virtualPath title content (normalizeTags tags) now)
     emit env (object ["id" .= identifier, "path" .= virtualPath])
   DocList tagFilterValue limit -> withContext env $ \repo _ context database -> do
@@ -1201,8 +1223,9 @@ runDoc env command = case command of
     _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
       (WriteDocEdit identifier newContent baseRevision now)
     emit env (object ["id" .= identifier, "updated" .= True])
-  DocMove reference path -> withMutationIdentity env $ \repo identity context database -> do
-    let options = envOptions env
+  DocMove reference path -> withMutationIdentity env $ \wrepo identity context database -> do
+    let repo = writableRepository wrepo
+        options = envOptions env
     identifier <- resolveDocument database reference
     virtualPath <- normalizeDocPath repo path
     duplicate <- query database "SELECT id FROM documents WHERE path=? AND id<>?"
@@ -1210,7 +1233,7 @@ runDoc env command = case command of
     unless (null duplicate) (throwGremlinError ErrValidation "a document already exists at that virtual path")
     baseRevision <- entityRevision database "documents" identifier
     now <- timestamp env
-    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) wrepo identity context database
       (WriteDocMove identifier virtualPath baseRevision now)
     emit env (object ["id" .= identifier, "path" .= virtualPath])
   DocRemove reference -> withMutationIdentity env $ \repo identity context database -> do
@@ -1350,15 +1373,15 @@ runAdmin env command = case command of
     updated <- trustIdentity repo identity context public role
     pure (updated, object ["trusted" .= publicIdentityFingerprint public,
       "trust" .= trustStateId (trustContextState updated)])) >>= emit env
-  AdminRevoke reference -> withTrustMutation env (\repo identity context -> do
+  AdminRevoke reference -> withTrustMutation env (\wrepo identity context -> do
     member <- resolveMember context reference
-    updated <- revokeIdentity repo identity context (trustMemberFingerprint member)
-    void (rebuildCacheAtomically repo updated)
+    updated <- revokeIdentity wrepo identity context (trustMemberFingerprint member)
+    void (rebuildCacheAtomically (writableRepository wrepo) updated)
     pure (updated, object ["revoked" .= trustMemberFingerprint member,
       "epoch" .= trustStateEpoch (trustContextState updated)])) >>= emit env
-  AdminRotate -> withTrustMutation env (\repo identity context -> do
-    updated <- rotateTrust repo identity context
-    void (rebuildCacheAtomically repo updated)
+  AdminRotate -> withTrustMutation env (\wrepo identity context -> do
+    updated <- rotateTrust wrepo identity context
+    void (rebuildCacheAtomically (writableRepository wrepo) updated)
     pure (updated, object ["rotated" .= True,
       "epoch" .= trustStateEpoch (trustContextState updated)])) >>= emit env
   AdminRolesEnable -> withTrustMutation env (\repo identity context -> do
@@ -1370,7 +1393,8 @@ runAdmin env command = case command of
     updated <- setMemberRole repo identity context (trustMemberFingerprint member) role
     pure (updated, object ["member" .= trustMemberFingerprint member, "role" .= show role,
       "trust" .= trustStateId (trustContextState updated)])) >>= emit env
-  AdminGc -> withLockedContext env $ \repo _ context database -> do
+  AdminGc -> withLockedContext env $ \wrepo _ context database -> do
+    let repo = writableRepository wrepo
     count <- rebuildProjection repo context database
     void (gitText repo ["gc"])
     emit env (object ["verified_events" .= count, "git_gc" .= True])
@@ -1647,7 +1671,7 @@ verifyBackup env path = do
           let refName = Text.strip remainder,
           "refs/gremlin/" `Text.isPrefixOf` refName]
     when (null refs) (throwGremlinError ErrValidation "backup contains no Gremlin refs")
-    temporaryRepo <- ensureLocalReplica temporaryRepo0
+    temporaryRepo <- writableRepository <$> ensureLocalReplica temporaryRepo0
     let refspecs = [Text.unpack refName <> ":" <> Text.unpack refName | refName <- refs]
     void (gitText temporaryRepo (["fetch", "--atomic", bundle] <> refspecs))
     identity <- selectedIdentity env
@@ -1699,29 +1723,30 @@ withContextAt env repo action = do
     writeIORef (envFormat env) (fromMaybe (configMessageFormat cfg) (globalMessageFormat options))
     action repo identity context database
 
-withLockedContext :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withLockedContext :: AppEnv -> (WritableRepository -> Identity -> TrustContext -> Database -> IO a) -> IO a
 withLockedContext env action = withRepositoryLock env $ \repo -> do
   when (globalHistorical (envOptions env)) $
     throwGremlinError ErrValidation "--historical is read-only and cannot be used with mutations"
-  lockedRepo <- ensureLocalReplica repo
-  withContextAt env lockedRepo $ \_ identity context database -> do
+  lockedWRepo <- ensureLocalReplica repo
+  withContextAt env (writableRepository lockedWRepo) $ \_ identity context database -> do
     ensureWriterCompatible context
     validateGovernanceForWriteWithEnv (envHost env) context
-    action lockedRepo identity context database
+    action lockedWRepo identity context database
 
-withMutation :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withMutation :: AppEnv -> (WritableRepository -> Identity -> TrustContext -> Database -> IO a) -> IO a
 withMutation = withMutationIdentity
 
-withMutationIdentity :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
+withMutationIdentity :: AppEnv -> (WritableRepository -> Identity -> TrustContext -> Database -> IO a) -> IO a
 withMutationIdentity = withLockedContext
 
 withTrustMutation :: AppEnv ->
-  (Repository -> Identity -> TrustContext -> IO (TrustContext, a)) -> IO a
+  (WritableRepository -> Identity -> TrustContext -> IO (TrustContext, a)) -> IO a
 withTrustMutation env action = withRepositoryLock env $ \repo -> do
   let options = envOptions env
   when (globalHistorical options) $
     throwGremlinError ErrValidation "--historical is read-only and cannot be used with trust mutations"
-  repoWithReplica <- ensureLocalReplica repo
+  wrepoWithReplica <- ensureLocalReplica repo
+  let repoWithReplica = writableRepository wrepoWithReplica
   identity <- selectedIdentity env
   initialContext <- loadTrust repoWithReplica identity
   path <- governanceHeadPathWithEnv (envHost env) initialContext
@@ -1740,7 +1765,7 @@ withTrustMutation env action = withRepositoryLock env $ \repo -> do
           oldContext <- loadTrust repoWithReplica identity
           void (tryGremlinOrIO (rebuildCacheAtomically repoWithReplica oldContext))
           removeIfPresent (governancePendingPath path)
-    (updated, result) <- action repoWithReplica identity context `onException` rollback
+    (updated, result) <- action wrepoWithReplica identity context `onException` rollback
     writeGovernanceHeadAt path updated
     writeAnchorWithEnv (envHost env) repoWithReplica updated
     removeIfPresent (governancePendingPath path)

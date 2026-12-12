@@ -633,10 +633,11 @@ testRepository = withScratch "repository" $ \directory -> do
   repo0 <- discoverRepository (Just directory)
   ensureRuntimeLayout repo0
   replica <- newEntityId
-  repo <- ensureReplica repo0 replica
-  context0 <- initializeTrust repo first Private False
+  wrepo <- ensureReplica repo0 replica
+  let repo = writableRepository wrepo
+  context0 <- initializeTrust wrepo first Private False
   issueId <- newEntityId
-  _ <- appendPayload repo first context0 (object
+  _ <- appendPayload wrepo first context0 (object
     [ "operation" .= ("issue.add" :: Text.Text)
     , "id" .= issueId
     , "title" .= ("Test issue" :: Text.Text)
@@ -652,22 +653,22 @@ testRepository = withScratch "repository" $ \directory -> do
   databaseBytes <- BS.readFile (repositoryRuntimeDir repo </> "test-0.sqlite3")
   assert "private SQLCipher file excludes plaintext canary"
     (not ("purple-marmot" `BS.isInfixOf` databaseBytes))
-  context1 <- trustIdentity repo first context0 (identityPublic second) Nothing
+  context1 <- trustIdentity wrepo first context0 (identityPublic second) Nothing
   loadedBySecond <- loadTrust repo second
   assertEqual "new member sees current trust head"
     (trustStateId (trustContextState context1))
     (trustStateId (trustContextState loadedBySecond))
   assertProjection repo loadedBySecond issueId
-  rotated <- rotateTrust repo first context1
+  rotated <- rotateTrust wrepo first context1
   loadedAfterRotate <- loadTrust repo second
   assertEqual "rotation advances epoch" 1 (trustStateEpoch (trustContextState rotated))
   assertEqual "member decrypts rotated bundle" (trustContextEpochIds rotated)
     (trustContextEpochIds loadedAfterRotate)
-  _ <- revokeIdentity repo first rotated (publicIdentityFingerprint (identityPublic second))
+  _ <- revokeIdentity wrepo first rotated (publicIdentityFingerprint (identityPublic second))
   final <- loadTrust repo first
   assertProjection repo final issueId
   lateId <- newEntityId
-  _ <- appendPayload repo second loadedAfterRotate (object
+  _ <- appendPayload wrepo second loadedAfterRotate (object
     [ "operation" .= ("issue.add" :: Text.Text)
     , "id" .= lateId
     , "title" .= ("Late revoked write" :: Text.Text)
@@ -686,10 +687,10 @@ testProtocolEvolution = do
     (repo, identity, context) <- initializedRepository directory "identity"
     let future = simulateProtocolUpgradeForTest 2 [] context
     before <- listRefTips repo "refs/gremlin/data/"
-    assertThrows "newer writer floor" (appendPayload repo identity future
+    assertThrows "newer writer floor" (appendTestPayload repo identity future
       (issueAdd "blocked" "Blocked old writer" ""))
     assertEqual "writer fence does not move refs" before =<< listRefTips repo "refs/gremlin/data/"
-    staleEvent <- appendPayload repo identity context (issueAdd "stale" "Stale writer" "")
+    staleEvent <- appendTestPayload repo identity context (issueAdd "stale" "Stale writer" "")
     let activated = simulateProtocolUpgradeForTest 2 [] context
         observed = simulateProtocolUpgradeForTest 2 [staleEvent] context
     key <- deriveDatabaseKey context
@@ -702,7 +703,7 @@ testProtocolEvolution = do
       assertEqual "observed pre-activation event remains valid" [[SqlText "stale"]] rows
   withScratch "protocol-operation" $ \directory -> do
     (repo, identity, context) <- initializedRepository directory "identity"
-    _ <- appendPayload repo identity context (object
+    _ <- appendTestPayload repo identity context (object
       [ "operation" .= ("issue.add" :: Text.Text)
       , "id" .= ("future-field" :: Text.Text)
       , "title" .= ("Unknown semantics" :: Text.Text)
@@ -718,7 +719,7 @@ testProtocolEvolution = do
       assertThrows "unknown operation field" (rebuildProjection repo context database)
   withScratch "projection-schema" $ \directory -> do
     (repo, identity, context) <- initializedRepository directory "identity"
-    _ <- appendPayload repo identity context (issueAdd "cache" "Cache schema" "")
+    _ <- appendTestPayload repo identity context (issueAdd "cache" "Cache schema" "")
     key <- deriveDatabaseKey context
     withDatabase (directory </> "projection.sqlite3") (Just key) $ \database -> do
       initializeSchema database
@@ -727,8 +728,8 @@ testProtocolEvolution = do
       assertThrows "projection schema mismatch" (ensureProjection repo context database)
   withScratch "required-revision" $ \directory -> do
     (repo, identity, context) <- initializedRepository directory "identity"
-    _ <- appendPayload repo identity context (issueAdd "revisioned" "Revisioned" "")
-    _ <- appendPayload repo identity context (object
+    _ <- appendTestPayload repo identity context (issueAdd "revisioned" "Revisioned" "")
+    _ <- appendTestPayload repo identity context (object
       [ "operation" .= ("issue.edit" :: Text.Text)
       , "id" .= ("revisioned" :: Text.Text)
       , "title" .= ("Missing revision" :: Text.Text)
@@ -743,13 +744,13 @@ testProtocolEvolution = do
 testIncrementalProjection :: IO ()
 testIncrementalProjection = withScratch "incremental-projection" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  _ <- appendPayload repo identity context (issueAdd "first" "First" "")
+  _ <- appendTestPayload repo identity context (issueAdd "first" "First" "")
   key <- deriveDatabaseKey context
   withDatabase (directory </> "incremental.sqlite3") (Just key) $ \database -> do
     initializeSchema database
     assertEqual "initial projection size" 1 =<< rebuildProjection repo context database
     execute database "INSERT INTO metadata(key,value) VALUES ('incremental_probe','retained')" []
-    _ <- appendPayload repo identity context (issueAdd "second" "Second" "")
+    _ <- appendTestPayload repo identity context (issueAdd "second" "Second" "")
     assertEqual "incremental projection size" 2 =<< ensureProjection repo context database
     assertEqual "incremental projection retains unrelated cache metadata"
       [[SqlText "retained"]] =<<
@@ -772,8 +773,9 @@ testSelfRevocation = withScratch "self-revocation" $ \directory -> do
   let secondKey = directory </> "second"
   generateIdentity secondKey
   second <- loadIdentity secondKey
-  context1 <- trustIdentity repo first context0 (identityPublic second) Nothing
-  updated <- revokeIdentity repo first context1
+  wrepo <- requireWritableRepository repo
+  context1 <- trustIdentity wrepo first context0 (identityPublic second) Nothing
+  updated <- revokeIdentity wrepo first context1
     (publicIdentityFingerprint (identityPublic first))
   loaded <- loadTrust repo second
   assertEqual "remaining member loads self-revocation"
@@ -784,8 +786,9 @@ testSelfRevocation = withScratch "self-revocation" $ \directory -> do
 testMissingFrontier :: IO ()
 testMissingFrontier = withScratch "missing-frontier" $ \directory -> do
   (repo, identity, context0) <- initializedRepository directory "identity"
-  _ <- appendPayload repo identity context0 (issueAdd "frontier-issue" "Frontier" "")
-  context1 <- rotateTrust repo identity context0
+  wrepo <- requireWritableRepository repo
+  _ <- appendPayload wrepo identity context0 (issueAdd "frontier-issue" "Frontier" "")
+  context1 <- rotateTrust wrepo identity context0
   dataRefs <- listRefTips repo "refs/gremlin/data/"
   mapM_ (\(refName, objectId) ->
     gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack objectId] >> pure ()) dataRefs
@@ -797,8 +800,8 @@ testMissingFrontier = withScratch "missing-frontier" $ \directory -> do
 testProjectionRegressions :: IO ()
 testProjectionRegressions = withScratch "projection-regressions" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  _ <- appendPayload repo identity context (issueAdd "empty-issue" "Empty body" "")
-  documentRevision <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (issueAdd "empty-issue" "Empty body" "")
+  documentRevision <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.add" :: Text.Text)
     , "id" .= ("doc-one" :: Text.Text)
     , "path" .= ("notes/test.md" :: Text.Text)
@@ -807,7 +810,7 @@ testProjectionRegressions = withScratch "projection-regressions" $ \directory ->
     , "tags" .= (["review"] :: [Text.Text])
     , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.add" :: Text.Text)
     , "id" .= ("doc-duplicate" :: Text.Text)
     , "path" .= ("notes/test.md" :: Text.Text)
@@ -816,12 +819,12 @@ testProjectionRegressions = withScratch "projection-regressions" $ \directory ->
     , "tags" .= ([] :: [Text.Text])
     , "updated_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.remove" :: Text.Text)
     , "id" .= ("doc-one" :: Text.Text)
     , "base_revision" .= documentRevision
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.tag" :: Text.Text)
     , "id" .= ("doc-one" :: Text.Text)
     , "add" .= True
@@ -829,7 +832,7 @@ testProjectionRegressions = withScratch "projection-regressions" $ \directory ->
     , "base_revision" .= documentRevision
     , "updated_at" .= ("2026-01-01T00:00:04Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.link" :: Text.Text)
     , "id" .= ("doc-one" :: Text.Text)
     , "add" .= True
@@ -859,9 +862,9 @@ testProjectionRegressions = withScratch "projection-regressions" $ \directory ->
 testSiblingConflict :: IO ()
 testSiblingConflict = withScratch "sibling-conflict" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  baseRevision <- appendPayload repo identity context (issueAdd "shared" "Original" "body")
-  let repoA = repo {repositoryReplicaId = Just "replica-a"}
-      repoB = repo {repositoryReplicaId = Just "replica-b"}
+  baseRevision <- appendTestPayload repo identity context (issueAdd "shared" "Original" "body")
+  let repoA = testWritableReplica repo "replica-a"
+      repoB = testWritableReplica repo "replica-b"
       edit title = object
         [ "operation" .= ("issue.edit" :: Text.Text)
         , "id" .= ("shared" :: Text.Text)
@@ -887,15 +890,15 @@ testSiblingConflict = withScratch "sibling-conflict" $ \directory -> do
 testDocumentRemovalConcurrency :: IO ()
 testDocumentRemovalConcurrency = withScratch "document-remove-conflict" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  baseRevision <- appendPayload repo identity context (object
+  baseRevision <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.add" :: Text.Text)
     , "id" .= ("shared-doc" :: Text.Text)
     , "path" .= ("notes/shared.md" :: Text.Text)
     , "content" .= ("shared" :: Text.Text)
     , "updated_at" .= ("2026-01-01T00:00:00Z" :: Text.Text)
     ])
-  let repoA = repo {repositoryReplicaId = Just "replica-a"}
-      repoB = repo {repositoryReplicaId = Just "replica-b"}
+  let repoA = testWritableReplica repo "replica-a"
+      repoB = testWritableReplica repo "replica-b"
   _ <- appendPayload repoA identity context (object
     [ "operation" .= ("doc.tag" :: Text.Text)
     , "id" .= ("shared-doc" :: Text.Text)
@@ -925,18 +928,18 @@ testDocumentRemovalConcurrency = withScratch "document-remove-conflict" $ \direc
 testDependencies :: IO ()
 testDependencies = withScratch "dependencies" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  revisionA <- appendPayload repo identity context (issueAdd "issue-a" "A" "")
-  revisionB <- appendPayload repo identity context (issueAdd "issue-b" "B" "")
-  _ <- appendPayload repo identity context (issueEdit "issue-a" revisionA "ready")
-  _ <- appendPayload repo identity context (issueEdit "issue-b" revisionB "ready")
-  _ <- appendPayload repo identity context (object
+  revisionA <- appendTestPayload repo identity context (issueAdd "issue-a" "A" "")
+  revisionB <- appendTestPayload repo identity context (issueAdd "issue-b" "B" "")
+  _ <- appendTestPayload repo identity context (issueEdit "issue-a" revisionA "ready")
+  _ <- appendTestPayload repo identity context (issueEdit "issue-b" revisionB "ready")
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.link" :: Text.Text)
     , "id" .= ("issue-a" :: Text.Text)
     , "add" .= True
     , "kind" .= ("blocks" :: Text.Text)
     , "target" .= ("issue-b" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.link" :: Text.Text)
     , "id" .= ("issue-a" :: Text.Text)
     , "add" .= True
@@ -958,8 +961,8 @@ testDependencies = withScratch "dependencies" $ \directory -> do
 testWebUserActions :: IO ()
 testWebUserActions = withScratch "web-user-actions" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  revision <- appendPayload repo identity context (issueAdd "web-issue" "Review me" "body")
-  _ <- appendPayload repo identity context (object
+  revision <- appendTestPayload repo identity context (issueAdd "web-issue" "Review me" "body")
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.comment" :: Text.Text)
     , "id" .= ("web-issue" :: Text.Text)
     , "comment_id" .= ("web-comment" :: Text.Text)
@@ -967,7 +970,7 @@ testWebUserActions = withScratch "web-user-actions" $ \directory -> do
     , "origin" .= ("user" :: Text.Text)
     , "created_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.comment" :: Text.Text)
     , "id" .= ("web-issue" :: Text.Text)
     , "comment_id" .= ("web-comment" :: Text.Text)
@@ -975,7 +978,7 @@ testWebUserActions = withScratch "web-user-actions" $ \directory -> do
     , "origin" .= ("user" :: Text.Text)
     , "created_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.comment" :: Text.Text)
     , "id" .= ("web-issue" :: Text.Text)
     , "comment_id" .= ("agent-comment" :: Text.Text)
@@ -983,7 +986,7 @@ testWebUserActions = withScratch "web-user-actions" $ \directory -> do
     , "agent_id" .= ("review-agent" :: Text.Text)
     , "created_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
     ])
-  rejectionRevision <- appendPayload repo identity context (object
+  rejectionRevision <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.reject" :: Text.Text)
     , "id" .= ("web-issue" :: Text.Text)
     , "comment_id" .= ("web-rejection" :: Text.Text)
@@ -992,7 +995,7 @@ testWebUserActions = withScratch "web-user-actions" $ \directory -> do
     , "base_revision" .= revision
     , "updated_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.reject" :: Text.Text)
     , "id" .= ("web-issue" :: Text.Text)
     , "comment_id" .= ("web-rejection" :: Text.Text)
@@ -1001,7 +1004,7 @@ testWebUserActions = withScratch "web-user-actions" $ \directory -> do
     , "base_revision" .= revision
     , "updated_at" .= ("2026-01-01T00:00:03Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.reject" :: Text.Text)
     , "id" .= ("web-issue" :: Text.Text)
     , "comment_id" .= ("duplicate-rejection" :: Text.Text)
@@ -1078,11 +1081,12 @@ testLeaseCache = withScratch "lease-cache" $ \directory -> do
   let otherPath = directory </> "other"
   generateIdentity otherPath
   other <- loadIdentity otherPath
-  trusted <- trustIdentity repo identity context (identityPublic other) Nothing
+  wrepo <- requireWritableRepository repo
+  trusted <- trustIdentity wrepo identity context (identityPublic other) Nothing
   let trustedView = trustVerificationView trusted
   _ <- claimIssue repo trustedView other "other-agent" "other-issue" 60
   assertEqual "trust extension refreshes cache" 1 . length =<< activeLeasesCached cache repo trustedView
-  revoked <- revokeIdentity repo identity trusted (publicIdentityFingerprint (identityPublic other))
+  revoked <- revokeIdentity wrepo identity trusted (publicIdentityFingerprint (identityPublic other))
   assertEqual "revoked member is no longer active" [] =<< activeLeasesCached cache repo (trustVerificationView revoked)
 
 testRepositoryWatch :: IO ()
@@ -1527,15 +1531,15 @@ testIssueLifecycle = withScratch "issue-lifecycle" $ \directory ->
 testIssueRemovalConcurrency :: IO ()
 testIssueRemovalConcurrency = withScratch "issue-remove-conflict" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  baseRevision <- appendPayload repo identity context (issueAdd "removed-issue" "Original" "body")
-  terminalRevision <- appendPayload repo identity context (object
+  baseRevision <- appendTestPayload repo identity context (issueAdd "removed-issue" "Original" "body")
+  terminalRevision <- appendTestPayload repo identity context (object
     [ "operation" .= ("issue.resolve" :: Text.Text)
     , "id" .= ("removed-issue" :: Text.Text)
     , "base_revision" .= baseRevision
     , "updated_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
     ])
-  let repoA = repo {repositoryReplicaId = Just "replica-a"}
-      repoB = repo {repositoryReplicaId = Just "replica-b"}
+  let repoA = testWritableReplica repo "replica-a"
+      repoB = testWritableReplica repo "replica-b"
   _ <- appendPayload repoA identity context (object
     [ "operation" .= ("issue.edit" :: Text.Text)
     , "id" .= ("removed-issue" :: Text.Text)
@@ -1734,10 +1738,10 @@ testSyncIsolation = withScratch "sync-isolation" $ \directory ->
     peerRepo0 <- discoverRepository (Just peer)
     peerRepo <- ensureReplica peerRepo0 "peer-replica"
     peerIdentity <- loadIdentity keyPath
-    peerContext <- loadTrust peerRepo peerIdentity
+    peerContext <- loadTrust (writableRepository peerRepo) peerIdentity
     _ <- appendPayload peerRepo peerIdentity peerContext
       (issueAdd "remote-issue" "Remote issue" "from peer")
-    _ <- syncPushRefs peerRepo (Text.pack remote)
+    _ <- syncPushRefs (writableRepository peerRepo) (Text.pack remote)
     assertEqual "validated pull installs a remote replica atomically" 0 =<<
       runGremlin (GremlinRequest options (Sync (SyncPull "origin")))
     repo <- discoverRepository (Just local)
@@ -1814,9 +1818,18 @@ initializedRepository directory keyName = do
   identity <- loadIdentity keyPath
   repo0 <- discoverRepository (Just directory)
   ensureRuntimeLayout repo0
-  repo <- ensureReplica repo0 "test-replica"
-  context <- initializeTrust repo identity Private False
-  pure (repo, identity, context)
+  wrepo <- ensureReplica repo0 "test-replica"
+  context <- initializeTrust wrepo identity Private False
+  pure (writableRepository wrepo, identity, context)
+
+testWritableReplica :: Repository -> Text.Text -> WritableRepository
+testWritableReplica repo raw =
+  either (error . Text.unpack) (asWritableRepository repo) (mkReplicaId raw)
+
+appendTestPayload :: Repository -> Identity -> TrustContext -> Value -> IO Text.Text
+appendTestPayload repo identity context payload = do
+  wrepo <- requireWritableRepository repo
+  appendPayload wrepo identity context payload
 
 withProjection
   :: FilePath -> Repository -> TrustContext -> String -> (Database -> IO a) -> IO a
@@ -1976,7 +1989,7 @@ testConfigAndVersioning = withScratch "config-versioning" $ \directory ->
     repo <- discoverRepository (Just directory)
     identity <- loadIdentity keyPath
     context <- loadTrust repo identity
-    _ <- appendPayload repo identity context (object
+    _ <- appendTestPayload repo identity context (object
       [ "operation" .= ("config.set" :: Text.Text)
       , "key" .= ("health.decision_tag" :: Text.Text)
       , "key_version" .= (99 :: Int)
@@ -3354,7 +3367,8 @@ testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
   -- 5. Trust transition rejects unverified/forged tip on refs/gremlin/data/
   forgedOid <- writeParentlessRefDocument repo "refs/gremlin/data/forged"
     "{\"format\":1,\"signed\":{\"format\":2,\"repository\":\"fake\",\"parents\":[],\"trust\":\"fake\",\"actor\":\"fake\",\"epoch\":0,\"payload\":{\"mode\":\"public\",\"value\":{}}},\"signature\":\"AAAA\",\"canonicalization\":\"rfc8785\",\"signature_suite\":\"ed25519-v1\"}"
-  assertThrows "rotateTrust rejects forged tip in refs/gremlin/data/" (rotateTrust repo id1 ctxPriv)
+  wrepoPriv <- requireWritableRepository repo
+  assertThrows "rotateTrust rejects forged tip in refs/gremlin/data/" (rotateTrust wrepoPriv id1 ctxPriv)
   void (gitText repo ["update-ref", "-d", "refs/gremlin/data/forged", Text.unpack forgedOid])
 
   -- 6. ConfigKey closes reviews.enabled bug (never parsed as relation alias)
@@ -3404,27 +3418,27 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     (failingAnchorPaths repo [("escape-link.txt", "anything")])
 
   -- 3. Projection: review.reply/resolve/reopen on missing review record explicit conflicts
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("review.reply" :: Text.Text)
     , "id" .= ("reply-orphan" :: Text.Text)
     , "review_id" .= ("missing-review-1" :: Text.Text)
     , "body" .= ("orphan reply" :: Text.Text)
     , "created_at" .= ("2026-01-01T00:00:01Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("review.resolve" :: Text.Text)
     , "id" .= ("missing-review-2" :: Text.Text)
     , "resolution_note" .= (Nothing :: Maybe Text.Text)
     , "resolved_at" .= ("2026-01-01T00:00:02Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("review.reopen" :: Text.Text)
     , "id" .= ("missing-review-3" :: Text.Text)
     , "reopened_at" .= ("2026-01-01T00:00:03Z" :: Text.Text)
     ])
 
   -- 4. Projection: wildcard-character doc IDs do not clobber unrelated reference search_index rows
-  revWild <- appendPayload repo identity context (object
+  revWild <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.add" :: Text.Text)
     , "id" .= ("doc_%" :: Text.Text)
     , "path" .= ("docs/wild.md" :: Text.Text)
@@ -3433,7 +3447,7 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     , "tags" .= ([] :: [Text.Text])
     , "updated_at" .= ("2026-01-01T00:00:04Z" :: Text.Text)
     ])
-  revOther <- appendPayload repo identity context (object
+  revOther <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.add" :: Text.Text)
     , "id" .= ("doc_other" :: Text.Text)
     , "path" .= ("docs/other.md" :: Text.Text)
@@ -3442,7 +3456,7 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     , "tags" .= ([] :: [Text.Text])
     , "updated_at" .= ("2026-01-01T00:00:05Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.link" :: Text.Text)
     , "id" .= ("doc_%" :: Text.Text)
     , "add" .= True
@@ -3451,7 +3465,7 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     , "base_revision" .= revWild
     , "updated_at" .= ("2026-01-01T00:00:06Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.link" :: Text.Text)
     , "id" .= ("doc_other" :: Text.Text)
     , "add" .= True
@@ -3460,7 +3474,7 @@ testLayerBProjectionAndAnchors = withScratch "layer-b" $ \directory -> do
     , "base_revision" .= revOther
     , "updated_at" .= ("2026-01-01T00:00:07Z" :: Text.Text)
     ])
-  _ <- appendPayload repo identity context (object
+  _ <- appendTestPayload repo identity context (object
     [ "operation" .= ("doc.remove" :: Text.Text)
     , "id" .= ("doc_%" :: Text.Text)
     , "base_revision" .= revWild
@@ -3542,7 +3556,7 @@ testLayerCCommandsAndHealth = withScratch "layer-c" $ \directory -> do
       "See [src.txt](src.txt). Passage: \"legacy_marker\"" "ready" [] Nothing False
     (issueB, _) <- cmdCreateIssue 5 repo identity Nothing "Issue B" "Dep" "ready" [] Nothing False
     -- Configure a custom depends-on alias
-    _ <- appendPayload repo identity context (object
+    _ <- appendTestPayload repo identity context (object
       [ "operation" .= ("config.set" :: Text.Text)
       , "key" .= ("relations.depends_on_aliases" :: Text.Text)
       , "key_version" .= (1 :: Int)

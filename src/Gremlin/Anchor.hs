@@ -75,6 +75,7 @@ import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
   ( EventNamespace (DataEvents)
   , Repository (..)
+  , WritableRepository
   , commitDescendsFrom
   , ensureReplica
   , ensureRuntimeLayout
@@ -84,6 +85,7 @@ import Gremlin.Repository
   , readRefDocuments
   , readRefDocumentsAt
   , replaceReplica
+  , requireWritableRepository
   , validReplicaId
   )
 import Gremlin.Trust
@@ -157,9 +159,9 @@ withRepositoryLockMode timeoutSeconds mode repo action = do
         (threadDelay 100000 >> acquire (remaining - 1)) pure
   bracket (acquire attempts) unlockFile (const (action repo))
 
-ensureLocalReplica :: Repository -> IO Repository
+ensureLocalReplica :: Repository -> IO WritableRepository
 ensureLocalReplica repo@Repository {repositoryReplicaId = Just replica}
-  | validReplicaId replica = pure repo
+  | validReplicaId replica = requireWritableRepository repo
   | otherwise = newEntityId >>= replaceReplica repo
 ensureLocalReplica repo = newEntityId >>= ensureReplica repo
 

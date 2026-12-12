@@ -2,6 +2,14 @@
 
 module Gremlin.Repository
   ( Repository (..)
+  , ReplicaId
+  , mkReplicaId
+  , replicaIdText
+  , WritableRepository
+  , writableRepository
+  , writableReplicaId
+  , asWritableRepository
+  , requireWritableRepository
   , EventNamespace (..)
   , RefMergeOrder (..)
   , discoverRepository
@@ -80,6 +88,33 @@ data Repository = Repository
   }
   deriving stock (Eq, Show)
 
+newtype ReplicaId = ReplicaId { replicaIdText :: Text }
+  deriving stock (Eq, Ord, Show)
+
+mkReplicaId :: Text -> Either Text ReplicaId
+mkReplicaId value
+  | validReplicaId value = Right (ReplicaId value)
+  | otherwise = Left "invalid Gremlin replica ID"
+
+-- | Phase-indexed witness proving that a 'Repository' has a validated local
+-- 'ReplicaId' and may append signed commits to @refs/gremlin/{data,trust}/@.
+data WritableRepository = WritableRepository
+  { writableRepository :: !Repository
+  , writableReplicaId :: !ReplicaId
+  }
+  deriving stock (Eq, Show)
+
+asWritableRepository :: Repository -> ReplicaId -> WritableRepository
+asWritableRepository repo rid =
+  WritableRepository (repo { repositoryReplicaId = Just (replicaIdText rid) }) rid
+
+requireWritableRepository :: Repository -> IO WritableRepository
+requireWritableRepository repo = case repositoryReplicaId repo of
+  Nothing -> throwGremlinError ErrNotInitialized "Gremlin replica is not initialized"
+  Just raw -> case mkReplicaId raw of
+    Left _ -> throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
+    Right rid -> pure (WritableRepository repo rid)
+
 data EventNamespace = DataEvents | TrustEvents
   deriving stock (Eq, Show)
 
@@ -152,12 +187,13 @@ ensureRuntimeLayout Repository {..} = do
   linePrefix "" = ""
   linePrefix value = if Text.last value == '\n' then "" else "\n"
 
-ensureReplica :: Repository -> Text -> IO Repository
-ensureReplica repo@Repository {repositoryReplicaId = Just existing} _
-  | validReplicaId existing = pure repo
-  | otherwise = throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
+ensureReplica :: Repository -> Text -> IO WritableRepository
+ensureReplica repo@Repository {repositoryReplicaId = Just existing} _ =
+  case mkReplicaId existing of
+    Right rid -> pure (WritableRepository repo rid)
+    Left _ -> throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
 ensureReplica repo@Repository {..} replicaId = do
-  unless (validReplicaId replicaId) (throwGremlinError ErrValidation "invalid Gremlin replica ID")
+  rid <- either (throwGremlinError ErrValidation) pure (mkReplicaId replicaId)
   ensureRuntimeLayout repo
   let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
   result <- (Right <$> writeFileExclusive path (Text.unpack replicaId <> "\n")) `catches`
@@ -165,16 +201,16 @@ ensureReplica repo@Repository {..} replicaId = do
     , Handler (\(_ :: IOException) -> pure (Left ()))
     ]
   case result of
-    Right () -> pure repo {repositoryReplicaId = Just replicaId}
+    Right () -> pure (asWritableRepository repo rid)
     Left () -> do
       existing <- Text.strip <$> TextIO.readFile path
-      unless (validReplicaId existing) $
-        throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
-      pure repo {repositoryReplicaId = Just existing}
+      existingRid <- either (const (throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"))
+        pure (mkReplicaId existing)
+      pure (asWritableRepository repo existingRid)
 
-replaceReplica :: Repository -> Text -> IO Repository
+replaceReplica :: Repository -> Text -> IO WritableRepository
 replaceReplica repo@Repository {..} replicaId = do
-  unless (validReplicaId replicaId) (throwGremlinError ErrValidation "invalid Gremlin replica ID")
+  rid <- either (throwGremlinError ErrValidation) pure (mkReplicaId replicaId)
   ensureRuntimeLayout repo
   let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
       temporary = path <> "." <> Text.unpack replicaId <> ".tmp"
@@ -182,7 +218,7 @@ replaceReplica repo@Repository {..} replicaId = do
   renameFile temporary path `finally` do
     exists <- doesFileExist temporary
     when exists (removeFile temporary)
-  pure repo {repositoryReplicaId = Just replicaId}
+  pure (asWritableRepository repo rid)
 
 validReplicaId :: Text -> Bool
 validReplicaId value = not (Text.null value) && Text.length value <= 64 && Text.all safe value
@@ -281,12 +317,10 @@ readEventsBetween repo included excluded = do
   bodies <- readObjectBodies repo (map (<> ":event.json") oids)
   pure (zip oids bodies)
 
-writeEventCommit :: Repository -> EventNamespace -> BS.ByteString -> IO Text
-writeEventCommit Repository {repositoryReplicaId = Nothing} _ _ =
-  throwGremlinError ErrNotInitialized "Gremlin replica is not initialized"
-writeEventCommit repo@Repository {repositoryReplicaId = Just replicaId} namespace body = do
-  unless (validReplicaId replicaId) $
-    throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
+writeEventCommit :: WritableRepository -> EventNamespace -> BS.ByteString -> IO Text
+writeEventCommit wrepo namespace body = do
+  let repo = writableRepository wrepo
+      replicaId = replicaIdText (writableReplicaId wrepo)
   tips <- fmap snd <$> listRefTips repo ("refs/gremlin/" <> namespaceText namespace <> "/")
   commit <- createDocumentCommit repo tips body
   let refName = "refs/gremlin/" <> namespaceText namespace <> "/" <> replicaId

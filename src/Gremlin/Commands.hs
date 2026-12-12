@@ -98,7 +98,7 @@ import Gremlin.Query
   , resolveTypedReviewTarget
   , validateDependencyAddition
   )
-import Gremlin.Repository (Repository (..), listRefTips)
+import Gremlin.Repository (Repository (..), WritableRepository, listRefTips, writableRepository)
 import Gremlin.Trust
   ( TrustContext
   , ensureWriterCompatible
@@ -168,7 +168,7 @@ withLockedMutation
   :: Int
   -> Repository
   -> Identity
-  -> (Repository -> Identity -> TrustContext -> Database -> IO a)
+  -> (WritableRepository -> Identity -> TrustContext -> Database -> IO a)
   -> IO a
 withLockedMutation = withLockedMutationWithEnv defaultHostEnv
 
@@ -177,21 +177,22 @@ withLockedMutationWithEnv
   -> Int
   -> Repository
   -> Identity
-  -> (Repository -> Identity -> TrustContext -> Database -> IO a)
+  -> (WritableRepository -> Identity -> TrustContext -> Database -> IO a)
   -> IO a
 withLockedMutationWithEnv hostEnv timeoutSeconds repo identity action =
   withRepositoryLockMode timeoutSeconds Exclusive repo $ \lockedRepo -> do
     repoWithReplica <- ensureLocalReplica lockedRepo
-    context <- loadTrust repoWithReplica identity
+    let plainRepo = writableRepository repoWithReplica
+    context <- loadTrust plainRepo identity
     ensureWriterCompatible context
-    validateAnchorWithEnv hostEnv repoWithReplica context
+    validateAnchorWithEnv hostEnv plainRepo context
     validateGovernanceForWriteWithEnv hostEnv context
-    withUsableCache repoWithReplica context $ \database ->
+    withUsableCache plainRepo context $ \database ->
       action repoWithReplica identity context database
 
 appendAndRefresh
   :: Maybe Text
-  -> Repository
+  -> WritableRepository
   -> Identity
   -> TrustContext
   -> Database
@@ -202,14 +203,14 @@ appendAndRefresh = appendAndRefreshWithEnv defaultHostEnv
 appendAndRefreshWithEnv
   :: HostEnv
   -> Maybe Text
-  -> Repository
+  -> WritableRepository
   -> Identity
   -> TrustContext
   -> Database
   -> Value
   -> IO Text
-appendAndRefreshWithEnv hostEnv agentId repo identity context database payload =
-  appendAndRefreshCheckedWithEnv hostEnv repo identity context database
+appendAndRefreshWithEnv hostEnv agentId wrepo identity context database payload =
+  appendAndRefreshCheckedWithEnv hostEnv wrepo identity context database
     (attachAgentId agentId payload) (const (pure ()))
  where
   attachAgentId Nothing value = value
@@ -218,7 +219,7 @@ appendAndRefreshWithEnv hostEnv agentId repo identity context database payload =
   attachAgentId _ value = value
 
 appendAndRefreshChecked
-  :: Repository
+  :: WritableRepository
   -> Identity
   -> TrustContext
   -> Database
@@ -229,20 +230,21 @@ appendAndRefreshChecked = appendAndRefreshCheckedWithEnv defaultHostEnv
 
 appendAndRefreshCheckedWithEnv
   :: HostEnv
-  -> Repository
+  -> WritableRepository
   -> Identity
   -> TrustContext
   -> Database
   -> Value
   -> (Text -> IO ())
   -> IO Text
-appendAndRefreshCheckedWithEnv hostEnv repo identity context database payload verify = do
+appendAndRefreshCheckedWithEnv hostEnv wrepo identity context database payload verify = do
+  let repo = writableRepository wrepo
   originals <- listRefTips repo "refs/gremlin/"
   let rollback = do
         restoreRefs repo originals
         void (tryGremlinOrIO (void (ensureProjection repo context database)))
   eventId <- (do
-    identifier <- appendPayload repo identity context payload
+    identifier <- appendPayload wrepo identity context payload
     void (ensureProjection repo context database)
     verify identifier
     pure identifier) `onException` rollback
@@ -251,14 +253,14 @@ appendAndRefreshCheckedWithEnv hostEnv repo identity context database payload ve
 
 appendNoConflict
   :: Maybe Text
-  -> Repository
+  -> WritableRepository
   -> Identity
   -> TrustContext
   -> Database
   -> Value
   -> IO Text
-appendNoConflict agentId repo identity context database payload =
-  appendAndRefreshChecked repo identity context database (attachAgentId agentId payload) $ \eventId -> do
+appendNoConflict agentId wrepo identity context database payload =
+  appendAndRefreshChecked wrepo identity context database (attachAgentId agentId payload) $ \eventId -> do
     conflicts <- query database "SELECT detail FROM conflicts WHERE event_id=?" [SqlText eventId]
     case conflicts of
       [] -> pure ()
@@ -439,7 +441,8 @@ cmdCreateIssue timeoutSeconds repo identity agentId rawTitle rawBody rawStatus r
     throwGremlinError ErrValidation "Issue titles must be 300 characters or fewer."
   when (cleanStatus `notElem` ["backlog", "ready", "in_progress", "blocked"]) $
     throwGremlinError ErrValidation "Status must be backlog, ready, in_progress, or blocked."
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    let lockedRepo = writableRepository lockedWRepo
     issueBody <- normalizeIssueBody lockedRepo (Text.strip rawBody)
     mDepId <- traverse (resolveIssueRef database) (filterNonEmpty maybeDepRef)
     identifier <- newEntityId
@@ -461,10 +464,10 @@ cmdCreateIssue timeoutSeconds repo identity agentId rawTitle rawBody rawStatus r
           ] <> if cleanStatus == "backlog"
                  then []
                  else ["schema" .= (2 :: Int), "status" .= cleanStatus]
-    void (appendNoConflict agentId lockedRepo lockedIdentity context database (object payloadFields))
+    void (appendNoConflict agentId lockedWRepo lockedIdentity context database (object payloadFields))
     forM_ mDepId $ \depId -> do
       validateDependencyAddition database identifier depId
-      void (appendNoConflict agentId lockedRepo lockedIdentity context database (object
+      void (appendNoConflict agentId lockedWRepo lockedIdentity context database (object
         [ "operation" .= ("issue.link" :: Text)
         , "id" .= identifier
         , "add" .= True
@@ -490,7 +493,8 @@ cmdSaveIssueBody
   -> Text
   -> IO SaveIssueBodyOutcome
 cmdSaveIssueBody timeoutSeconds repo identity identifier baseRevision maybeTitle nextBodyRaw =
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    let lockedRepo = writableRepository lockedWRepo
     rows <- query database
       "SELECT title,body,revision,updated_at,archived_at,removed_at FROM issues WHERE id=?"
       [SqlText identifier]
@@ -518,7 +522,7 @@ cmdSaveIssueBody timeoutSeconds repo identity identifier baseRevision maybeTitle
                   , "base_revision" .= baseRevision
                   , "updated_at" .= now
                   ]
-            newRev <- appendNoConflict Nothing lockedRepo lockedIdentity context database payload
+            newRev <- appendNoConflict Nothing lockedWRepo lockedIdentity context database payload
             pure (IssueBodySaved nextTitle newRev now)
       _ -> throwGremlinError ErrNotFound "Issue not found."
 
@@ -547,14 +551,14 @@ cmdCreateDoc timeoutSeconds repo identity agentId rawPath rawTitle content rawTa
   let candidatePath = if "gremlin:/" `Text.isPrefixOf` strippedPath
         then strippedPath
         else "gremlin:/" <> Text.dropWhile (== '/') strippedPath
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
-    normalizedPath <- Text.pack <$> normalizeDocPath lockedRepo (Text.unpack candidatePath)
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    normalizedPath <- Text.pack <$> normalizeDocPath (writableRepository lockedWRepo) (Text.unpack candidatePath)
     existing <- query database "SELECT id FROM documents WHERE path=?" [SqlText normalizedPath]
     unless (null existing) $
       throwGremlinError ErrConflict "A tracked document already exists at that path."
     identifier <- newEntityId
     now <- utcTimestamp
-    void (appendNoConflict agentId lockedRepo lockedIdentity context database (object
+    void (appendNoConflict agentId lockedWRepo lockedIdentity context database (object
       [ "operation" .= ("doc.add" :: Text)
       , "id" .= identifier
       , "path" .= normalizedPath
@@ -604,7 +608,8 @@ cmdLinkUnlinkedMention
   -> (Text -> Maybe Text)
   -> IO ()
 cmdLinkUnlinkedMention timeoutSeconds repo identity sourceKind sourceId replaceFirst =
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database ->
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    let lockedRepo = writableRepository lockedWRepo
     case sourceKind of
       "doc" -> do
         rows <- query database "SELECT content,revision FROM documents WHERE id=?" [SqlText sourceId]
@@ -614,7 +619,7 @@ cmdLinkUnlinkedMention timeoutSeconds repo identity sourceKind sourceId replaceF
               Nothing -> throwGremlinError ErrConflict "No unlinked occurrence remained to link."
               Just nextContent -> do
                 now <- utcTimestamp
-                void (appendNoConflict Nothing lockedRepo lockedIdentity context database (object
+                void (appendNoConflict Nothing lockedWRepo lockedIdentity context database (object
                   [ "operation" .= ("doc.edit" :: Text)
                   , "id" .= sourceId
                   , "content" .= nextContent
@@ -636,7 +641,7 @@ cmdLinkUnlinkedMention timeoutSeconds repo identity sourceKind sourceId replaceF
                   Just rawNextBody -> do
                     nextBody <- normalizeIssueBody lockedRepo rawNextBody
                     now <- utcTimestamp
-                    void (appendNoConflict Nothing lockedRepo lockedIdentity context database (object
+                    void (appendNoConflict Nothing lockedWRepo lockedIdentity context database (object
                       [ "operation" .= ("issue.edit" :: Text)
                       , "id" .= sourceId
                       , "title" .= currentTitle
@@ -658,7 +663,8 @@ cmdIssueAction
   -> IssueAction
   -> IO ()
 cmdIssueAction timeoutSeconds repo identity identifier action =
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    let lockedRepo = writableRepository lockedWRepo
     rows <- query database
       "SELECT revision,status,archived_at,removed_at FROM issues WHERE id=?"
       [SqlText identifier]
@@ -669,7 +675,7 @@ cmdIssueAction timeoutSeconds repo identity identifier action =
       throwGremlinError ErrConflict "Removed issues cannot be changed in the browser."
     let isArchived = archivedAt /= SqlNull
     now <- utcTimestamp
-    let runPayload = void . appendNoConflict Nothing lockedRepo lockedIdentity context database
+    let runPayload = void . appendNoConflict Nothing lockedWRepo lockedIdentity context database
     case action of
       ActReleaseClaim rawAgent -> do
         let targetAgent = Text.strip rawAgent
@@ -917,14 +923,15 @@ cmdOpenReviewWithEnv hostEnv timeoutSeconds repo identity agentId targetInput qu
     throwGremlinError ErrValidation "Review quote must not be empty."
   when (Text.null cleanBody) $
     throwGremlinError ErrValidation "Review comment body must not be empty."
-  withLockedMutationWithEnv hostEnv timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+  withLockedMutationWithEnv hostEnv timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    let lockedRepo = writableRepository lockedWRepo
     requireReviewsEnabled database
     (tkind, tid) <- case targetInput of
       ReviewTargetAuto rawTarget -> resolveReviewTarget lockedRepo database rawTarget
       ReviewTargetExplicit kind targetId -> resolveTypedReviewTarget lockedRepo database kind targetId
     rid <- newEntityId
     now <- utcTimestampWithEnv hostEnv
-    void (appendAndRefreshWithEnv hostEnv agentId lockedRepo lockedIdentity context database (object
+    void (appendAndRefreshWithEnv hostEnv agentId lockedWRepo lockedIdentity context database (object
       [ "operation" .= ("review.open" :: Text)
       , "id" .= rid
       , "target_kind" .= reviewTargetKindText tkind
@@ -1292,11 +1299,11 @@ encodeDomainWrite = \case
 executeDomainWrite
   :: HostEnv
   -> Maybe Text
-  -> Repository
+  -> WritableRepository
   -> Identity
   -> TrustContext
   -> Database
   -> DomainWrite
   -> IO Text
-executeDomainWrite hostEnv agentId repo identity context database writeCmd =
-  appendAndRefreshWithEnv hostEnv agentId repo identity context database (encodeDomainWrite writeCmd)
+executeDomainWrite hostEnv agentId wrepo identity context database writeCmd =
+  appendAndRefreshWithEnv hostEnv agentId wrepo identity context database (encodeDomainWrite writeCmd)
