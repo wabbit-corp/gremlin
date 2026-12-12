@@ -1,3 +1,5 @@
+-- | Web HTML renderer and Gremlin reference autolinker built on the shared
+-- pure Markdown AST in 'Gremlin.Markdown'.
 module Gremlin.Web.Markdown
   ( RefTarget (..)
   , CommitSummary (..)
@@ -32,16 +34,32 @@ module Gremlin.Web.Markdown
   ) where
 
 import Control.Exception (Handler (..), IOException, catches)
-import Data.Char (isAlphaNum, isDigit, isHexDigit, isSpace)
+import Data.Char (isAlphaNum, isHexDigit, isSpace)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Text.Lazy as LazyText
 import qualified Data.Text.Lazy.Builder as Builder
+import Gremlin.Markdown
+  ( MdBlock (..)
+  , MdCalloutKind (..)
+  , MdInline (..)
+  , MdListItem (..)
+  , MdListKind (..)
+  , MdTableAlign (..)
+  , extractDocumentHeadings
+  , headingIdentifier
+  , isExternalLink
+  , isLowerHexChar
+  , isWordBoundaryChar
+  , markdownDocumentPlainText
+  , parseMarkdownDocument
+  , stripDuplicateLeadingHeading
+  )
 import Gremlin.PathSafety (isRepoMarkdownPath)
 import Gremlin.Repository (Repository, gitText, gitTextInput, isInternalEventCommit)
 import Gremlin.Types (GremlinError)
@@ -69,21 +87,6 @@ data MarkdownLinkResolver = MarkdownLinkResolver
   , mdCommits :: !(Map.Map Text CommitSummary)
   , mdAutolinks :: !Bool
   }
-
-data MarkdownFence = MarkdownFence !Char !Int !Text
-
-data MarkdownListKind = UnorderedList | OrderedList
-  deriving stock (Eq)
-
-data MarkdownListMarker = MarkdownListMarker
-  { listKind :: !MarkdownListKind
-  , listIndent :: !Int
-  , listContentIndent :: !Int
-  , listStart :: !Int
-  , listBody :: !Text
-  }
-
-data TableAlignment = AlignDefault | AlignLeft | AlignCenter | AlignRight
 
 escape :: Text -> Text
 escape = Text.concatMap $ \case
@@ -117,309 +120,85 @@ renderMarkdownWith :: MarkdownLinkResolver -> Text -> Text
 renderMarkdownWith = renderMarkdownWithOffset 0
 
 renderMarkdownWithOffset :: Int -> MarkdownLinkResolver -> Text -> Text
-renderMarkdownWithOffset headingOffset resolve input = LazyText.toStrict . Builder.toLazyText $
-  renderBlocks headingOffset resolve (Text.lines input)
+renderMarkdownWithOffset headingOffset resolve input =
+  LazyText.toStrict . Builder.toLazyText $
+    foldMap (renderBlock headingOffset resolve) (parseMarkdownDocument input)
 
--- | Extract compact plain text directly from Markdown structure without
--- rendering HTML and stripping tags back out.
+-- | Extract compact plain text directly from the shared Markdown AST.
 markdownPlainText :: Text -> Text
-markdownPlainText input =
-  Text.unwords . Text.words . LazyText.toStrict . Builder.toLazyText $
-    plainBlocks (Text.lines input)
- where
-  plainBlocks [] = mempty
-  plainBlocks (line : rest)
-    | Text.null (Text.strip line) = plainBlocks rest
-    | Just fence <- markdownFence line =
-        let (codeLines, remaining) = break (closesFence fence) rest
-            afterFence = case remaining of [] -> []; _ : more -> more
-        in textBuilder (Text.intercalate " " codeLines) <> textBuilder " " <> plainBlocks afterFence
-    | Just (_, heading) <- markdownHeading line =
-        plainInline True heading <> textBuilder " " <> plainBlocks rest
-    | next : more <- rest
-    , not (startsBlock line)
-    , Just _ <- markdownSetext next =
-        plainInline True (Text.strip line) <> textBuilder " " <> plainBlocks more
-    | delimiter : more <- rest
-    , Just headings <- markdownTableRow line
-    , Just alignments <- markdownTableDelimiter delimiter
-    , length headings == length alignments =
-        let (bodyLines, remaining) = span (maybe False (const True) . markdownTableRow) more
-            bodyRows = [cells | Just cells <- map markdownTableRow bodyLines]
-            cellText cell = plainInline (Text.isInfixOf "](" cell) cell <> textBuilder " "
-        in foldMap cellText headings <> foldMap (foldMap cellText) bodyRows <> plainBlocks remaining
-    | isRule line = plainBlocks rest
-    | isBlockquote line =
-        let (quoted, remaining) = span isBlockquote (line : rest)
-            inner = map unquoteLine quoted
-            cleaned = case inner of
-              (firstLine : bodyLines)
-                | Just (_, _, _, _, titleText) <- parseCalloutHeader firstLine ->
-                    titleText : bodyLines
-              _ -> inner
-        in plainBlocks cleaned <> textBuilder " " <> plainBlocks remaining
-    | Just marker <- markdownListMarker line
-    , listIndent marker <= 3 =
-        let (items, remaining) = collectListItems marker rest
-            plainItem rawLines = case dropTrailingBlank rawLines of
-              [one] -> plainInline True (stripTaskPrefix one) <> textBuilder " "
-              manyLines -> plainBlocks manyLines <> textBuilder " "
-        in foldMap plainItem items <> plainBlocks remaining
-    | isIndentedCode line =
-        let (codeLines, remaining) = span
-              (\candidate -> Text.null (Text.strip candidate) || isIndentedCode candidate)
-              (line : rest)
-        in textBuilder (Text.intercalate " " (map dropCodeIndent codeLines)) <> textBuilder " " <> plainBlocks remaining
-    | otherwise =
-        let (paragraph, remaining) = span (not . startsBlock) (line : rest)
-        in plainInline True (paragraphText paragraph) <> textBuilder " " <> plainBlocks remaining
-
-  stripTaskPrefix line = case Text.stripPrefix "[ ] " line of
-    Just body -> body
-    Nothing -> case Text.stripPrefix "[x] " (Text.toLower line) of
-      Just lowerBody -> Text.drop (Text.length line - Text.length lowerBody) line
-      Nothing -> line
-
-  plainInline _ value | Text.null value = mempty
-  plainInline linksPossible value
-    | Just rest <- Text.stripPrefix "\\" value = case Text.uncons rest of
-        Just ('\n', after) -> textBuilder " " <> plainInline linksPossible after
-        Just (character, after) | character `elem` markdownEscapes ->
-          textBuilder (Text.singleton character) <> plainInline linksPossible after
-        _ -> textBuilder "\\" <> plainInline linksPossible rest
-    | Just (ticks, rest) <- takeDelimiterRun '`' value =
-        case findClosingRun '`' (Text.length ticks) rest of
-          Just (inside, after) ->
-            textBuilder (normalizeCodeSpan inside) <> plainInline linksPossible after
-          Nothing -> textBuilder ticks <> plainInline linksPossible rest
-    | Just rest <- Text.stripPrefix "**" value = plainDelimited linksPossible "**" rest
-    | Just rest <- Text.stripPrefix "~~" value = plainDelimited linksPossible "~~" rest
-    | Just rest <- Text.stripPrefix "*" value = plainDelimited linksPossible "*" rest
-    | linksPossible, Just rest <- Text.stripPrefix "![" value =
-        case parseMarkdownLink rest of
-          Just (label, _, after) ->
-            (if Text.null (Text.strip label) then mempty else plainInline False label) <>
-            plainInline (Text.isInfixOf "](" after) after
-          Nothing -> textBuilder "![" <> plainInline False rest
-    | linksPossible, Just rest <- Text.stripPrefix "[" value =
-        case parseMarkdownLink rest of
-          Just (label, _, after) ->
-            plainInline (Text.isInfixOf "](" label) label <>
-            plainInline (Text.isInfixOf "](" after) after
-          Nothing -> textBuilder "[" <> plainInline False rest
-    | Just rest <- Text.stripPrefix "<" value, isExternalLink rest =
-        case Text.breakOn ">" rest of
-          (target, after) | not (Text.null after) ->
-            textBuilder target <> plainInline linksPossible (Text.drop 1 after)
-          _ -> textBuilder "<" <> plainInline linksPossible rest
-    | Just rest <- Text.stripPrefix "\n" value =
-        textBuilder " " <> plainInline linksPossible rest
-    | otherwise =
-        let specials = if linksPossible then "\\`*~![<\n" else "\\`*~<\n"
-            (chunk, remainder) = Text.span (`notElem` (specials :: String)) value
-        in if Text.null chunk
-             then textBuilder (Text.take 1 value) <> plainInline linksPossible (Text.drop 1 value)
-             else textBuilder chunk <> plainInline linksPossible remainder
-
-  plainDelimited linksPossible delimiter rest = case breakOnUnescaped delimiter rest of
-    Just (inside, after) ->
-      plainInline (Text.isInfixOf "](" inside) inside <> plainInline linksPossible after
-    Nothing -> textBuilder delimiter <> plainInline linksPossible rest
-
-  markdownEscapes = "\\`*{}[]()#+-.!_>~|" :: String
-
-stripDuplicateLeadingHeading :: Text -> Text -> Text
-stripDuplicateLeadingHeading pageTitle content =
-  let strippedTitle = Text.toCaseFold (Text.strip pageTitle)
-      dropLeadingBlank = dropWhile (Text.null . Text.strip)
-  in case dropLeadingBlank (Text.lines content) of
-       (first : rest)
-         | Just (_, heading) <- markdownHeading first
-         , Text.toCaseFold (Text.strip heading) == strippedTitle ->
-             Text.unlines (dropLeadingBlank rest)
-       (first : second : rest)
-         | not (startsBlock first)
-         , Just _ <- markdownSetext second
-         , Text.toCaseFold (Text.strip first) == strippedTitle ->
-             Text.unlines (dropLeadingBlank rest)
-       _ -> content
+markdownPlainText = markdownDocumentPlainText . parseMarkdownDocument
 
 extractMarkdownHeadings :: Int -> Text -> [(Int, Text, Text)]
-extractMarkdownHeadings offset input = go False (Text.lines input)
- where
-  go _ [] = []
-  go inFence (line : rest)
-    | isJust (markdownFence line) = go (not inFence) rest
-    | inFence = go True rest
-    | Just (lvl, heading) <- markdownHeading line =
-        let finalLvl = min 6 (lvl + offset)
-        in (finalLvl, heading, headingIdentifier heading) : go False rest
-    | next : more <- rest
-    , not (startsBlock line)
-    , Just lvl <- markdownSetext next =
-        let heading = Text.strip line
-            finalLvl = min 6 (lvl + offset)
-        in (finalLvl, heading, headingIdentifier heading) : go False more
-    | otherwise = go False rest
+extractMarkdownHeadings offset = extractDocumentHeadings offset . parseMarkdownDocument
 
-renderBlocks :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderBlocks _ _ [] = mempty
-renderBlocks offset resolve (line : rest)
-  | Text.null (Text.strip line) = renderBlocks offset resolve rest
-  | Just fence <- markdownFence line =
-      let (codeLines, remaining) = break (closesFence fence) rest
-          afterFence = case remaining of [] -> []; _ : more -> more
-          MarkdownFence _ _ info = fence
-          language = Text.takeWhile (not . isSpace) (Text.strip info)
-          languageAttr = if Text.null language then mempty else
+renderBlock :: Int -> MarkdownLinkResolver -> MdBlock -> Builder.Builder
+renderBlock offset resolve = \case
+  MdCodeBlock maybeLang codeLines ->
+    let languageAttr = case maybeLang of
+          Just language | not (Text.null language) ->
             textBuilder " data-language='" <> escapedBuilder language <> textBuilder "'"
-      in textBuilder "<pre><code" <> languageAttr <> textBuilder ">" <>
-         escapedBuilder (Text.intercalate "\n" codeLines) <>
-         textBuilder "</code></pre>" <> renderBlocks offset resolve afterFence
-  | Just (level, heading) <- markdownHeading line =
-      headingBuilder resolve (min 6 (level + offset)) heading <> renderBlocks offset resolve rest
-  | next : more <- rest
-  , not (startsBlock line)
-  , Just level <- markdownSetext next =
-      headingBuilder resolve (min 6 (level + offset)) (Text.strip line) <> renderBlocks offset resolve more
-  | delimiter : more <- rest
-  , Just headings <- markdownTableRow line
-  , Just alignments <- markdownTableDelimiter delimiter
-  , length headings == length alignments =
-      let (bodyLines, remaining) = span (maybe False (const True) . markdownTableRow) more
-          bodyRows = [cells | Just cells <- map markdownTableRow bodyLines]
-      in renderTable resolve headings alignments bodyRows <> renderBlocks offset resolve remaining
-  | isRule line = textBuilder "<hr>" <> renderBlocks offset resolve rest
-  | isBlockquote line =
-      let (quoted, remaining) = span isBlockquote (line : rest)
-      in renderBlockquoteOrCallout offset resolve (map unquoteLine quoted) <>
-         renderBlocks offset resolve remaining
-  | Just marker <- markdownListMarker line
-  , listIndent marker <= 3 =
-      let (items, remaining) = collectListItems marker rest
-      in renderList offset resolve marker items <> renderBlocks offset resolve remaining
-  | isIndentedCode line =
-      let (codeLines, remaining) = span
-            (\candidate -> Text.null (Text.strip candidate) || isIndentedCode candidate)
-            (line : rest)
-      in textBuilder "<pre><code>" <>
-         escapedBuilder (Text.intercalate "\n" (map dropCodeIndent codeLines)) <>
-         textBuilder "</code></pre>" <> renderBlocks offset resolve remaining
-  | otherwise =
-      let (paragraph, remaining) = span (not . startsBlock) (line : rest)
-      in textBuilder "<p>" <> renderInlineBuilder resolve True (paragraphText paragraph) <>
-         textBuilder "</p>" <> renderBlocks offset resolve remaining
+          _ -> mempty
+    in textBuilder "<pre><code" <> languageAttr <> textBuilder ">" <>
+       escapedBuilder (Text.intercalate "\n" codeLines) <>
+       textBuilder "</code></pre>"
+  MdHeading level rawText inlines ->
+    let finalLevel = min 6 (level + offset)
+        tag = tshow finalLevel
+        identifier = headingIdentifier rawText
+    in textBuilder "<h" <> textBuilder tag <> textBuilder " id='" <>
+       escapedBuilder identifier <> textBuilder "'>" <>
+       renderInlines resolve inlines <> textBuilder "</h" <> textBuilder tag <>
+       textBuilder ">"
+  MdTable alignments headings rows ->
+    renderTable resolve headings alignments rows
+  MdThematicBreak -> textBuilder "<hr>"
+  MdBlockquote inner ->
+    textBuilder "<blockquote>" <> foldMap (renderBlock offset resolve) inner <> textBuilder "</blockquote>"
+  MdCallout kind foldState titleText inner ->
+    let (kindClass, icon) = calloutMeta kind
+        bodyHtml = foldMap (renderBlock offset resolve) inner
+        titleHtml = "<span class='callout-icon' aria-hidden='true'>" <> icon <> "</span><span>" <>
+          escape titleText <> "</span>"
+    in case foldState of
+      Just isOpen ->
+        textBuilder ("<details class='callout callout-" <> kindClass <> "'" <> (if isOpen then " open" else "") <>
+          "><summary class='callout-title'>" <> titleHtml <> "</summary><div class='callout-body'>") <>
+        bodyHtml <> textBuilder "</div></details>"
+      Nothing ->
+        textBuilder ("<aside class='callout callout-" <> kindClass <> "'><p class='callout-title'>" <>
+          titleHtml <> "</p><div class='callout-body'>") <>
+        bodyHtml <> textBuilder "</div></aside>"
+  MdList kind items ->
+    let (opening, closing) = case kind of
+          MdUnorderedList -> (textBuilder "<ul>", textBuilder "</ul>")
+          MdOrderedList start ->
+            let startAttr = if start == 1 then mempty else
+                  textBuilder " start='" <> textBuilder (tshow start) <> textBuilder "'"
+            in (textBuilder "<ol" <> startAttr <> textBuilder ">", textBuilder "</ol>")
+    in opening <> foldMap (renderListItem offset resolve) items <> closing
+  MdParagraph inlines ->
+    textBuilder "<p>" <> renderInlines resolve inlines <> textBuilder "</p>"
 
-headingBuilder :: MarkdownLinkResolver -> Int -> Text -> Builder.Builder
-headingBuilder resolve level heading =
-  let tag = tshow level
-      identifier = headingIdentifier heading
-  in textBuilder "<h" <> textBuilder tag <> textBuilder " id='" <>
-     escapedBuilder identifier <> textBuilder "'>" <>
-     renderInlineBuilder resolve True heading <> textBuilder "</h" <> textBuilder tag <>
-     textBuilder ">"
+calloutMeta :: MdCalloutKind -> (Text, Text)
+calloutMeta = \case
+  CalloutNote -> ("note", "ⓘ")
+  CalloutTip -> ("tip", "✦")
+  CalloutWarning -> ("warning", "▲")
+  CalloutImportant -> ("important", "◆")
+  CalloutCaution -> ("caution", "⊘")
 
-parseCalloutHeader :: Text -> Maybe (Text, Text, Text, Maybe Bool, Text)
-parseCalloutHeader raw =
-  let trimmed = Text.strip raw
-  in case Text.stripPrefix "[!" trimmed of
-    Nothing -> Nothing
-    Just afterOpen -> case Text.breakOn "]" afterOpen of
-      (rawKind, rest)
-        | not (Text.null rest) ->
-            let kindKey = Text.toLower (Text.strip rawKind)
-                afterClose = Text.drop 1 rest
-                (foldState, afterFold) = case Text.uncons afterClose of
-                  Just ('+', r) -> (Just True, r)
-                  Just ('-', r) -> (Just False, r)
-                  _ -> (Nothing, afterClose)
-                customTitle = Text.strip afterFold
-            in case kindKey of
-              "note" -> Just ("note", "Note", "ⓘ", foldState, if Text.null customTitle then "Note" else customTitle)
-              "tip" -> Just ("tip", "Tip", "✦", foldState, if Text.null customTitle then "Tip" else customTitle)
-              "warning" -> Just ("warning", "Warning", "▲", foldState, if Text.null customTitle then "Warning" else customTitle)
-              "important" -> Just ("important", "Important", "◆", foldState, if Text.null customTitle then "Important" else customTitle)
-              "caution" -> Just ("caution", "Caution", "⊘", foldState, if Text.null customTitle then "Caution" else customTitle)
-              _ -> Nothing
-      _ -> Nothing
+renderListItem :: Int -> MarkdownLinkResolver -> MdListItem -> Builder.Builder
+renderListItem offset resolve = \case
+  MdListInline checkbox inlines ->
+    let prefix = case checkbox of
+          Just True -> textBuilder "<input type='checkbox' disabled checked> "
+          Just False -> textBuilder "<input type='checkbox' disabled> "
+          Nothing -> mempty
+    in textBuilder "<li>" <> prefix <> renderInlines resolve inlines <> textBuilder "</li>"
+  MdListBlocks blocks ->
+    textBuilder "<li>" <> foldMap (renderBlock offset resolve) blocks <> textBuilder "</li>"
 
-renderBlockquoteOrCallout :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderBlockquoteOrCallout offset resolve innerLines = case innerLines of
-  (firstLine : bodyLines)
-    | Just (kindClass, _, icon, foldState, titleText) <- parseCalloutHeader firstLine ->
-        let bodyHtml = if null bodyLines then mempty else renderBlocks offset resolve bodyLines
-            titleHtml = "<span class='callout-icon' aria-hidden='true'>" <> icon <> "</span><span>" <>
-              escape titleText <> "</span>"
-        in case foldState of
-          Just isOpen ->
-            textBuilder ("<details class='callout callout-" <> kindClass <> "'" <> (if isOpen then " open" else "") <>
-              "><summary class='callout-title'>" <> titleHtml <> "</summary><div class='callout-body'>") <>
-            bodyHtml <> textBuilder "</div></details>"
-          Nothing ->
-            textBuilder ("<aside class='callout callout-" <> kindClass <> "'><p class='callout-title'>" <>
-              titleHtml <> "</p><div class='callout-body'>") <>
-            bodyHtml <> textBuilder "</div></aside>"
-  _ ->
-    textBuilder "<blockquote>" <> renderBlocks offset resolve innerLines <> textBuilder "</blockquote>"
-
-paragraphText :: [Text] -> Text
-paragraphText lines' = Text.intercalate "\n" (zipWith paragraphLine [1 :: Int ..] lines')
- where
-  count = length lines'
-  paragraphLine index line
-    | index < count && "  " `Text.isSuffixOf` line = Text.strip line <> "\\"
-    | otherwise = Text.strip line
-
-markdownTableDelimiter :: Text -> Maybe [TableAlignment]
-markdownTableDelimiter line = do
-  cells <- markdownTableRow line
-  traverse tableAlignment cells
-
-tableAlignment :: Text -> Maybe TableAlignment
-tableAlignment cell =
-  let stripped = Text.strip cell
-      left = ":" `Text.isPrefixOf` stripped
-      right = ":" `Text.isSuffixOf` stripped
-      withoutLeft = if left then Text.drop 1 stripped else stripped
-      hyphens = if right then Text.dropEnd 1 withoutLeft else withoutLeft
-  in if Text.length hyphens >= 3 && Text.all (== '-') hyphens
-      then Just $ case (left, right) of
-        (True, True) -> AlignCenter
-        (True, False) -> AlignLeft
-        (False, True) -> AlignRight
-        (False, False) -> AlignDefault
-      else Nothing
-
-markdownTableRow :: Text -> Maybe [Text]
-markdownTableRow raw =
-  let (foundPipe, rawCells) = splitCells False [] [] 0 (Text.unpack (Text.strip raw))
-      cells = trimOuterCells (map (Text.strip . Text.pack . reverse) (reverse rawCells))
-  in if foundPipe && not (null cells) then Just cells else Nothing
- where
-  splitCells found completed current _ [] = (found, current : completed)
-  splitCells found completed current codeTicks ('\\' : character : remaining) =
-    splitCells found completed (character : '\\' : current) codeTicks remaining
-  splitCells found completed current codeTicks ('`' : remaining) =
-    let (moreTicks, afterTicks) = span (== '`') remaining
-        count = 1 + length moreTicks
-        nextCodeTicks
-          | codeTicks == 0 = count
-          | codeTicks == count = 0
-          | otherwise = codeTicks
-    in splitCells found completed (replicate count '`' <> current) nextCodeTicks afterTicks
-  splitCells _ completed current 0 ('|' : remaining) =
-    splitCells True (current : completed) [] 0 remaining
-  splitCells found completed current codeTicks (character : remaining) =
-    splitCells found completed (character : current) codeTicks remaining
-  trimOuterCells cells =
-    let withoutLeading = case cells of
-          first : remaining | Text.null first -> remaining
-          _ -> cells
-    in case reverse withoutLeading of
-        lastCell : remaining | Text.null lastCell -> reverse remaining
-        _ -> withoutLeading
-
-renderTable :: MarkdownLinkResolver -> [Text] -> [TableAlignment] -> [[Text]] -> Builder.Builder
+renderTable :: MarkdownLinkResolver -> [[MdInline]] -> [MdTableAlign] -> [[[MdInline]]] -> Builder.Builder
 renderTable resolve headings alignments rows =
   textBuilder "<div class='table-scroll'><table><thead><tr>" <>
   foldMap (uncurry (renderTableCell resolve "th")) (zip alignments headings) <>
@@ -431,252 +210,37 @@ renderTable resolve headings alignments rows =
   columnCount = length headings
   renderRow cells = textBuilder "<tr>" <>
     foldMap (uncurry (renderTableCell resolve "td"))
-      (zip alignments (take columnCount (cells <> repeat ""))) <>
+      (zip alignments (take columnCount (cells <> repeat []))) <>
     textBuilder "</tr>"
 
-renderTableCell :: MarkdownLinkResolver -> Text -> TableAlignment -> Text -> Builder.Builder
+renderTableCell :: MarkdownLinkResolver -> Text -> MdTableAlign -> [MdInline] -> Builder.Builder
 renderTableCell resolve element alignment content =
   textBuilder "<" <> textBuilder element <> alignmentClass alignment <> textBuilder ">" <>
-  renderInlineBuilder resolve (Text.isInfixOf "](" content) content <>
+  renderInlines resolve content <>
   textBuilder "</" <> textBuilder element <> textBuilder ">"
 
-alignmentClass :: TableAlignment -> Builder.Builder
-alignmentClass alignment = case alignment of
-  AlignDefault -> mempty
-  AlignLeft -> textBuilder " class='align-left'"
-  AlignCenter -> textBuilder " class='align-center'"
-  AlignRight -> textBuilder " class='align-right'"
+alignmentClass :: MdTableAlign -> Builder.Builder
+alignmentClass = \case
+  MdAlignDefault -> mempty
+  MdAlignLeft -> textBuilder " class='align-left'"
+  MdAlignCenter -> textBuilder " class='align-center'"
+  MdAlignRight -> textBuilder " class='align-right'"
 
-markdownFence :: Text -> Maybe MarkdownFence
-markdownFence line = case Text.uncons stripped of
-  Just (marker, _) | indent <= 3 && marker `elem` ['`', '~'] ->
-    let marks = Text.takeWhile (== marker) stripped
-        count = Text.length marks
-        info = Text.drop count stripped
-    in if count >= 3 && (marker /= '`' || not (Text.any (== '`') info))
-        then Just (MarkdownFence marker count info) else Nothing
-  _ -> Nothing
- where
-  indent = leadingSpaces line
-  stripped = Text.drop indent line
+renderInlines :: MarkdownLinkResolver -> [MdInline] -> Builder.Builder
+renderInlines resolve = foldMap (renderInline resolve)
 
-closesFence :: MarkdownFence -> Text -> Bool
-closesFence (MarkdownFence marker count _) line =
-  let indent = leadingSpaces line
-      stripped = Text.drop indent line
-      marks = Text.takeWhile (== marker) stripped
-  in indent <= 3 && Text.length marks >= count &&
-    Text.all isSpace (Text.drop (Text.length marks) stripped)
-
-markdownHeading :: Text -> Maybe (Int, Text)
-markdownHeading line =
-  let indent = leadingSpaces line
-      stripped = Text.drop indent line
-      marks = Text.takeWhile (== '#') stripped
-      remainder = Text.drop (Text.length marks) stripped
-      level = Text.length marks
-      heading = trimClosingHeadingMarks (Text.strip remainder)
-  in if indent <= 3 && level >= 1 && level <= 6 &&
-      (Text.null remainder || maybe False isSpace (fst <$> Text.uncons remainder))
-      then Just (level, heading) else Nothing
-
-trimClosingHeadingMarks :: Text -> Text
-trimClosingHeadingMarks value =
-  let stripped = Text.stripEnd value
-      withoutMarks = Text.dropWhileEnd (== '#') stripped
-  in if Text.length withoutMarks < Text.length stripped &&
-      maybe False isSpace (snd <$> Text.unsnoc withoutMarks)
-      then Text.stripEnd withoutMarks else stripped
-
-markdownSetext :: Text -> Maybe Int
-markdownSetext line =
-  let stripped = Text.strip line
-  in if not (Text.null stripped) && Text.all (== '=') stripped then Just 1
-     else if Text.length stripped >= 2 && Text.all (== '-') stripped then Just 2
-     else Nothing
-
-startsBlock :: Text -> Bool
-startsBlock line = Text.null (Text.strip line) ||
-  maybe False (const True) (markdownFence line) ||
-  maybe False (const True) (markdownHeading line) || isRule line || isBullet line ||
-  isOrdered line || isBlockquote line || isIndentedCode line
-
-isRule :: Text -> Bool
-isRule line = Text.strip line `elem` ["---", "***", "___"]
-
-isBullet :: Text -> Bool
-isBullet line = maybe False ((== UnorderedList) . listKind) (markdownListMarker line)
-
-isOrdered :: Text -> Bool
-isOrdered line = maybe False ((== OrderedList) . listKind) (markdownListMarker line)
-
-markdownListMarker :: Text -> Maybe MarkdownListMarker
-markdownListMarker line =
-  let indent = leadingSpaces line
-      stripped = Text.drop indent line
-      markerBody kind markerWidth start body = Just MarkdownListMarker
-        { listKind = kind
-        , listIndent = indent
-        , listContentIndent = indent + markerWidth
-        , listStart = start
-        , listBody = Text.dropWhile isSpace body
-        }
-  in case Text.uncons stripped of
-      Just (marker, afterMarker) | marker `elem` ['-', '*', '+'] &&
-        (Text.null afterMarker || maybe False isSpace (fst <$> Text.uncons afterMarker)) ->
-          markerBody UnorderedList 2 1 afterMarker
-      _ ->
-        let digits = Text.takeWhile isDigit stripped
-            suffix = Text.drop (Text.length digits) stripped
-        in case Text.uncons suffix of
-            Just (delimiter, afterDelimiter)
-              | not (Text.null digits)
-              , Text.length digits <= 9
-              , delimiter `elem` ['.', ')']
-              , Text.null afterDelimiter || maybe False isSpace (fst <$> Text.uncons afterDelimiter)
-              -> markerBody OrderedList (Text.length digits + 2)
-                   (read (Text.unpack digits)) afterDelimiter
-            _ -> Nothing
-
-collectListItems :: MarkdownListMarker -> [Text] -> ([[Text]], [Text])
-collectListItems first = go [listBody first] (listContentIndent first) []
- where
-  kind = listKind first
-  baseIndent = listIndent first
-  go current _ completed [] = (reverse (reverse current : completed), [])
-  go current contentIndent completed remaining@(line : rest) =
-    case markdownListMarker line of
-      Just marker | listIndent marker == baseIndent && listKind marker == kind ->
-        go [listBody marker] (listContentIndent marker) (reverse current : completed) rest
-      Just marker | listIndent marker <= baseIndent ->
-        (reverse (reverse current : completed), remaining)
-      _ | Text.null (Text.strip line) -> go ("" : current) contentIndent completed rest
-        | leadingSpaces line >= contentIndent ->
-            go (Text.drop contentIndent line : current) contentIndent completed rest
-        | otherwise -> (reverse (reverse current : completed), remaining)
-
-renderList :: Int -> MarkdownLinkResolver -> MarkdownListMarker -> [[Text]] -> Builder.Builder
-renderList offset resolve marker items =
-  let (opening, closing) = case listKind marker of
-        UnorderedList -> (textBuilder "<ul>", textBuilder "</ul>")
-        OrderedList ->
-          let startAttr = if listStart marker == 1 then mempty else
-                textBuilder " start='" <> textBuilder (tshow (listStart marker)) <> textBuilder "'"
-          in (textBuilder "<ol" <> startAttr <> textBuilder ">", textBuilder "</ol>")
-  in opening <> foldMap (renderListItem offset resolve) items <> closing
-
-renderListItem :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderListItem offset resolve rawLines =
-  let lines' = dropTrailingBlank rawLines
-      contents = case lines' of
-        [one] -> renderTaskOrInline resolve one
-        _ -> renderBlocks offset resolve lines'
-  in textBuilder "<li>" <> contents <> textBuilder "</li>"
-
-renderTaskOrInline :: MarkdownLinkResolver -> Text -> Builder.Builder
-renderTaskOrInline resolve line = case Text.stripPrefix "[ ] " line of
-  Just body -> checkboxBuilder False <> renderInlineBuilder resolve True body
-  Nothing -> case Text.stripPrefix "[x] " (Text.toLower line) of
-    Just lowerBody ->
-      let originalBody = Text.drop (Text.length line - Text.length lowerBody) line
-      in checkboxBuilder True <> renderInlineBuilder resolve True originalBody
-    Nothing -> renderInlineBuilder resolve True line
- where
-  checkboxBuilder checked = textBuilder (if checked
-    then "<input type='checkbox' disabled checked> "
-    else "<input type='checkbox' disabled> ")
-
-dropTrailingBlank :: [Text] -> [Text]
-dropTrailingBlank = reverse . dropWhile (Text.null . Text.strip) . reverse
-
-isBlockquote :: Text -> Bool
-isBlockquote line = leadingSpaces line <= 3 &&
-  ">" `Text.isPrefixOf` Text.drop (leadingSpaces line) line
-
-unquoteLine :: Text -> Text
-unquoteLine line =
-  let afterMarker = Text.drop 1 (Text.drop (leadingSpaces line) line)
-  in fromMaybe afterMarker (Text.stripPrefix " " afterMarker)
-
-isIndentedCode :: Text -> Bool
-isIndentedCode line = Text.isPrefixOf "    " line || Text.isPrefixOf "\t" line
-
-dropCodeIndent :: Text -> Text
-dropCodeIndent line = fromMaybe (Text.drop 4 line) (Text.stripPrefix "\t" line)
-
-leadingSpaces :: Text -> Int
-leadingSpaces = Text.length . Text.takeWhile (== ' ')
-
-headingIdentifier :: Text -> Text
-headingIdentifier heading =
-  let step (pendingDash, reversed) character
-        | isAlphaNum character =
-            (False, character : if pendingDash && not (null reversed) then '-' : reversed else reversed)
-        | isSpace character || character == '-' = (not (null reversed), reversed)
-        | otherwise = (pendingDash, reversed)
-      (_, reversedIdentifier) = Text.foldl' step (False, []) (Text.toCaseFold heading)
-      identifier = Text.pack (reverse reversedIdentifier)
-  in if Text.null identifier then "section" else identifier
-
-renderInlineBuilder :: MarkdownLinkResolver -> Bool -> Text -> Builder.Builder
-renderInlineBuilder resolve linksPossible = renderInlineWith resolve linksPossible True
-
-renderInlineWith :: MarkdownLinkResolver -> Bool -> Bool -> Text -> Builder.Builder
-renderInlineWith _ _ _ value | Text.null value = mempty
-renderInlineWith resolve linksPossible autolinksPossible value
-  | Just rest <- Text.stripPrefix "\\" value = case Text.uncons rest of
-      Just ('\n', after) -> textBuilder "<br>\n" <> continue linksPossible autolinksPossible after
-      Just (character, after) | character `elem` markdownEscapes ->
-        escapedBuilder (Text.singleton character) <>
-        continue linksPossible autolinksPossible after
-      _ -> escapedBuilder "\\" <> continue linksPossible autolinksPossible rest
-  | Just (ticks, rest) <- takeDelimiterRun '`' value =
-      case findClosingRun '`' (Text.length ticks) rest of
-        Just (inside, after) ->
-          renderCodeSpan resolve (normalizeCodeSpan inside) <>
-          continue linksPossible autolinksPossible after
-        Nothing -> escapedBuilder ticks <> continue linksPossible autolinksPossible rest
-  | Just rest <- Text.stripPrefix "**" value =
-      renderDelimited resolve linksPossible autolinksPossible "**" "strong" rest
-  | Just rest <- Text.stripPrefix "~~" value =
-      renderDelimited resolve linksPossible autolinksPossible "~~" "del" rest
-  | Just rest <- Text.stripPrefix "*" value =
-      renderDelimited resolve linksPossible autolinksPossible "*" "em" rest
-  | linksPossible, Just rest <- Text.stripPrefix "![" value =
-      case parseMarkdownLink rest of
-        Just (label, target, after) -> renderImage resolve label target <>
-          continue (Text.isInfixOf "](" after) autolinksPossible after
-        Nothing -> escapedBuilder "![" <> continue False autolinksPossible rest
-  | linksPossible, Just rest <- Text.stripPrefix "[" value =
-      case parseMarkdownLink rest of
-        Just (label, target, after) -> renderLink resolve label target <>
-          continue (Text.isInfixOf "](" after) autolinksPossible after
-        Nothing -> escapedBuilder "[" <> continue False autolinksPossible rest
-  | autolinksPossible, Just rest <- Text.stripPrefix "<" value
-  , isExternalLink rest = case Text.breakOn ">" rest of
-      (target, after) | not (Text.null after) ->
-        externalLink target (escapedBuilder target) <>
-        continue linksPossible autolinksPossible (Text.drop 1 after)
-      _ -> escapedBuilder "<" <> continue linksPossible False rest
-  | Just rest <- Text.stripPrefix "\n" value =
-      textBuilder "\n" <> continue linksPossible autolinksPossible rest
-  | otherwise =
-      let specials = if linksPossible then "\\`*~![<\n" else "\\`*~<\n"
-          (plainText, remainder) = Text.span (`notElem` (specials :: String)) value
-      in if Text.null plainText
-          then escapedBuilder (Text.take 1 value) <>
-            continue linksPossible autolinksPossible (Text.drop 1 value)
-          else renderPlainWithAutolinks resolve plainText <>
-            continue linksPossible autolinksPossible remainder
- where
-  continue = renderInlineWith resolve
-  markdownEscapes = "\\`*{}[]()#+-.!_>~|" :: String
-
-isWordBoundaryChar :: Char -> Bool
-isWordBoundaryChar c = isAlphaNum c || c == '_'
-
-isLowerHexChar :: Char -> Bool
-isLowerHexChar c = isDigit c || (c >= 'a' && c <= 'f')
+renderInline :: MarkdownLinkResolver -> MdInline -> Builder.Builder
+renderInline resolve = \case
+  MdText value -> renderPlainWithAutolinks resolve value
+  MdSoftBreak -> textBuilder "\n"
+  MdHardBreak -> textBuilder "<br>\n"
+  MdCode code -> renderCodeSpan resolve code
+  MdStrong inner -> textBuilder "<strong>" <> renderInlines resolve inner <> textBuilder "</strong>"
+  MdEmphasis inner -> textBuilder "<em>" <> renderInlines resolve inner <> textBuilder "</em>"
+  MdStrike inner -> textBuilder "<del>" <> renderInlines resolve inner <> textBuilder "</del>"
+  MdLink rawLabel labelInlines target -> renderLink resolve rawLabel labelInlines target
+  MdImage alt target -> renderImage resolve alt target
+  MdAutoLink target -> externalLink target (escapedBuilder target)
 
 lookupRefTarget :: Map.Map Text RefTarget -> Text -> Maybe RefTarget
 lookupRefTarget prefixes hexRun
@@ -860,89 +424,8 @@ trimUrlSuffix raw = go raw ""
       | otherwise -> (current, trailing)
   countChar ch = Text.length . Text.filter (== ch)
 
-renderDelimited :: MarkdownLinkResolver -> Bool -> Bool -> Text -> Text -> Text -> Builder.Builder
-renderDelimited resolve linksPossible autolinksPossible delimiter element rest =
-  case breakOnUnescaped delimiter rest of
-    Just (inside, after) -> textBuilder "<" <> textBuilder element <> textBuilder ">" <>
-      renderInlineWith resolve (Text.isInfixOf "](" inside) autolinksPossible inside <>
-      textBuilder "</" <> textBuilder element <> textBuilder ">" <>
-      renderInlineWith resolve linksPossible autolinksPossible after
-    Nothing -> escapedBuilder delimiter <> renderInlineWith resolve linksPossible autolinksPossible rest
-
-takeDelimiterRun :: Char -> Text -> Maybe (Text, Text)
-takeDelimiterRun marker value =
-  let delimiter = Text.takeWhile (== marker) value
-  in if Text.null delimiter then Nothing else
-    Just (delimiter, Text.drop (Text.length delimiter) value)
-
-findClosingRun :: Char -> Int -> Text -> Maybe (Text, Text)
-findClosingRun marker expected = go []
- where
-  go chunks value =
-    let (plainChunk, atMarker) = Text.break (== marker) value
-    in if Text.null atMarker then Nothing else
-      let markerRun = Text.takeWhile (== marker) atMarker
-          after = Text.drop (Text.length markerRun) atMarker
-      in if Text.length markerRun == expected
-          then Just (Text.concat (reverse (plainChunk : chunks)), after)
-          else go (markerRun : plainChunk : chunks) after
-
-breakOnUnescaped :: Text -> Text -> Maybe (Text, Text)
-breakOnUnescaped delimiter = go []
- where
-  go chunks value =
-    let (before, match) = Text.breakOn delimiter value
-    in if Text.null match then Nothing
-       else if odd (Text.length (Text.takeWhileEnd (== '\\') before))
-        then go (delimiter : before : chunks) (Text.drop (Text.length delimiter) match)
-        else Just (Text.concat (reverse (before : chunks)),
-          Text.drop (Text.length delimiter) match)
-
-normalizeCodeSpan :: Text -> Text
-normalizeCodeSpan value =
-  let oneLine = Text.map (\character -> if character == '\n' then ' ' else character) value
-  in if Text.length oneLine >= 2 && Text.head oneLine == ' ' && Text.last oneLine == ' ' &&
-      Text.any (/= ' ') oneLine then Text.dropEnd 1 (Text.drop 1 oneLine) else oneLine
-
-parseMarkdownLink :: Text -> Maybe (Text, Text, Text)
-parseMarkdownLink value = do
-  (label, afterLabel) <- breakOnUnescaped "](" value
-  (rawTarget, after) <- takeBalancedTarget afterLabel
-  destination <- markdownDestination rawTarget
-  pure (label, destination, after)
-
-takeBalancedTarget :: Text -> Maybe (Text, Text)
-takeBalancedTarget = go (1 :: Int) []
- where
-  go _ _ value | Text.null value = Nothing
-  go depth chunks value =
-    let (ordinary, special) = Text.break (`elem` ("\\()" :: String)) value
-        nextChunks = if Text.null ordinary then chunks else ordinary : chunks
-    in case Text.uncons special of
-    Just ('\\', afterSlash) -> case Text.uncons afterSlash of
-      Just (escapedCharacter, after) ->
-        go depth (Text.singleton escapedCharacter : nextChunks) after
-      Nothing -> Nothing
-    Just ('(', after) -> go (depth + 1) ("(" : nextChunks) after
-    Just (')', after) | depth == 1 -> Just (Text.concat (reverse nextChunks), after)
-    Just (')', after) -> go (depth - 1) (")" : nextChunks) after
-    Just (character, after) -> go depth (Text.singleton character : nextChunks) after
-    Nothing -> Nothing
-
-markdownDestination :: Text -> Maybe Text
-markdownDestination raw =
-  let stripped = Text.strip raw
-  in case Text.stripPrefix "<" stripped of
-      Just angle -> case Text.breakOn ">" angle of
-        (destination, suffix) | not (Text.null suffix) &&
-          Text.all isSpace (Text.drop 1 suffix) -> Just destination
-        _ -> Nothing
-      Nothing ->
-        let destination = Text.takeWhile (not . isSpace) stripped
-        in if Text.null destination then Nothing else Just destination
-
-renderLink :: MarkdownLinkResolver -> Text -> Text -> Builder.Builder
-renderLink resolve label target
+renderLink :: MarkdownLinkResolver -> Text -> [MdInline] -> Text -> Builder.Builder
+renderLink resolve rawLabel labelInlines target
   | isExternalLink target = externalLink target labelHtml
   | Just href <- mdLink resolve target = textBuilder "<a href='" <> escapedBuilder href <>
       textBuilder "'>" <> labelHtml <> textBuilder "</a>"
@@ -951,7 +434,7 @@ renderLink resolve label target
       textBuilder "' title='Not in current checkout — click to search branches, history, or worktrees'>" <>
       labelHtml <> textBuilder "</a>"
   | otherwise = textBuilder "<span class='source-link'>" <> labelHtml <>
-      (if Text.strip label == target then mempty else
+      (if Text.strip rawLabel == target then mempty else
         textBuilder " <code>" <> escapedBuilder target <> textBuilder "</code>") <>
       textBuilder "</span>"
  where
@@ -963,7 +446,7 @@ renderLink resolve label target
     , mdCommits = Map.empty
     , mdAutolinks = False
     }
-  labelHtml = renderInlineBuilder labelResolve (Text.isInfixOf "](" label) label
+  labelHtml = renderInlines labelResolve labelInlines
 
 renderImage :: MarkdownLinkResolver -> Text -> Text -> Builder.Builder
 renderImage resolve label target
@@ -998,12 +481,6 @@ supportedDataImage target = Text.length target <= 4 * 1024 * 1024 &&
 externalLink :: Text -> Builder.Builder -> Builder.Builder
 externalLink target labelHtml = textBuilder "<a href='" <> escapedBuilder target <>
   textBuilder "' rel='noreferrer' target='_blank'>" <> labelHtml <> textBuilder "</a>"
-
-isExternalLink :: Text -> Bool
-isExternalLink target = any (`Text.isPrefixOf` foldedPrefix)
-  ["https://", "http://"]
- where
-  foldedPrefix = Text.toCaseFold (Text.take 8 target)
 
 defaultMarkdownLink :: MarkdownLinkResolver
 defaultMarkdownLink = MarkdownLinkResolver defaultLink (const Nothing) (const Nothing) Map.empty Map.empty Set.empty Map.empty True

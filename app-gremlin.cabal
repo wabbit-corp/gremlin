@@ -95,6 +95,7 @@ library gremlin-internal
       Gremlin.HostEnv
       Gremlin.Identity
       Gremlin.Lease
+      Gremlin.Markdown
       Gremlin.PathSafety
       Gremlin.Projection
       Gremlin.Projection.Schema

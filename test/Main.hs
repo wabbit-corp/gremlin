@@ -35,6 +35,7 @@ import Gremlin.Health
 import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Identity
 import Gremlin.Lease
+import Gremlin.Markdown (MdBlock (..), MdCalloutKind (..), MdInline (..), parseMarkdownDocument)
 import Gremlin.PathSafety (ensureSafeSubdirectory, normalizePortableRelPath)
 import Gremlin.Projection
 import Gremlin.Projection.Schema (initializeSchema)
@@ -430,7 +431,7 @@ testTui = withScratch "tui" $ \directory -> do
     archived <- readTuiIssues database base {tuiStatus = Nothing, tuiArchives = OnlyArchived}
     assertEqual "TUI archived scope excludes tombstones" ["archived"] (map tuiId (tuiIssues archived))
     details <- readTuiDetail database "backlog"
-    assert "TUI reader includes comments" (maybe False (any (== Terminal.Prose "A user comment") . detailBlocks) details)
+    assert "TUI reader includes comments" (maybe False (any (== MdParagraph [MdText "A user comment"]) . detailBlocks) details)
     assertEqual "TUI reader hides tombstones" Nothing =<< readTuiDetail database "removed"
     assert "invalid TUI tag expressions are rejected at boundary" (isLeft (setTuiTags "bug AND" base))
 
@@ -3985,3 +3986,29 @@ testPass3HostEnvAndLowFixes = withScratch "pass3-hostenv-low" $ \directory -> do
   assertEqual "mermaidScript sets Vary: Accept-Encoding on 200" (Just "Accept-Encoding") (lookup "Vary" (responseHeaders okResp))
   assertEqual "mermaidScript returns 406 when gzip not accepted" status406 (responseStatus naResp)
   assertEqual "mermaidScript sets Vary: Accept-Encoding on 406" (Just "Accept-Encoding") (lookup "Vary" (responseHeaders naResp))
+
+  -- 5. Unified Markdown AST drives Web HTML, Web plain text, and TUI rendering identically
+  let sharedMd = Text.unlines
+        [ "# Shared AST"
+        , ""
+        , "> [!WARNING] Watch out"
+        , "> Keep `one` parser for **Web** and *TUI*."
+        , ""
+        , "| Col A | Col B |"
+        , "| --- | --- |"
+        , "| `x | y` | escaped \\| pipe |"
+        ]
+      ast = parseMarkdownDocument sharedMd
+      tuiRendered = Text.intercalate "\n" . map (Text.concat . map (\(Terminal.Span _ t) -> t))
+        . Terminal.terminalLines 60 $ Terminal.parseMarkdown sharedMd
+      webHtml = renderMarkdown sharedMd
+      webPlain = markdownPlainText sharedMd
+  assertEqual "shared AST has heading, callout, and table" 3 (length ast)
+  case ast of
+    [MdHeading 1 "Shared AST" _, MdCallout CalloutWarning Nothing "Watch out" _, MdTable _ _ _] -> pure ()
+    other -> fail ("unexpected shared AST: " <> show other)
+  assert "Web HTML renders callout from shared AST" ("callout-warning" `Text.isInfixOf` webHtml)
+  assert "Web plain text renders callout title & cell from shared AST"
+    ("Watch out" `Text.isInfixOf` webPlain && "escaped | pipe" `Text.isInfixOf` webPlain)
+  assert "TUI renders callout title & cell from shared AST"
+    ("Watch out" `Text.isInfixOf` tuiRendered && "escaped | pipe" `Text.isInfixOf` tuiRendered)
