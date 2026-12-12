@@ -118,7 +118,7 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       key: 'gout-scrollspy',
       read() {
         if (window.scrollY < 40) return 0;
-        const threshold = 132;
+        const threshold = 152;
         const docTop = view.documentTop;
         let activeIdx = 0;
         for (let i = 0; i < headings.length; i += 1) {
@@ -188,12 +188,12 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
         btn.addEventListener('click', () => {
           const pos = Math.min(h.from, view.state.doc.length);
           view.dispatch({
-            effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 92 }),
+            effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 120 }),
           });
           requestAnimationFrame(() => {
             const coords = view.coordsAtPos(pos);
             if (coords) {
-              const targetTop = window.scrollY + coords.top - 96;
+              const targetTop = window.scrollY + coords.top - 120;
               window.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
             }
             updateActive();

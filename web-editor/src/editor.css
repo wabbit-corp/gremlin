@@ -27,13 +27,18 @@
   border: 1px solid var(--rule);
   border-radius: 9px;
   background: var(--surface);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .ged-shell-form .ged-toolbar {
+  position: sticky;
+  top: 56px;
+  z-index: 15;
   margin: 0;
-  padding: .45rem .7rem;
-  background: var(--paper-deep);
+  padding: .48rem .75rem;
+  border-radius: 8px 8px 0 0;
+  background: color-mix(in srgb, var(--surface-subtle, var(--paper-deep)) 94%, transparent);
+  backdrop-filter: blur(10px);
 }
 
 .ged-shell-form .ged-surface {
@@ -44,16 +49,22 @@
   min-height: 11rem;
 }
 
-/* Compact editorial toolbar integrated at top of .paper */
+/* Sticky editorial toolbar integrated flush at the top of .paper */
 .ged-toolbar {
+  position: sticky;
+  top: 56px;
+  z-index: 15;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: .45rem .75rem;
-  margin: -.45rem 0 1.1rem;
-  padding: 0 0 .7rem;
+  margin: calc(-1 * var(--paper-pad-y, 1.5rem)) calc(-1 * var(--paper-pad-x, 1.5rem)) 1.15rem;
+  padding: .62rem var(--paper-pad-x, 1.5rem);
   border-bottom: 1px solid var(--rule);
+  border-radius: 9px 9px 0 0;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(10px);
   font-family: var(--sans);
 }
 
@@ -329,9 +340,17 @@
   border-left: 2px solid var(--accent);
 }
 
-.ged-surface .cm-selectionBackground,
+.ged-surface .cm-selectionBackground {
+  background: color-mix(in srgb, var(--focus) 18%, transparent) !important;
+}
+
+.ged-surface .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: color-mix(in srgb, var(--focus) 24%, transparent) !important;
+}
+
+/* CodeMirror drawSelection() paints .cm-selectionBackground; suppress native ::selection to avoid double highlighting */
 .ged-surface .cm-content ::selection {
-  background: color-mix(in srgb, var(--focus) 22%, transparent) !important;
+  background: transparent !important;
 }
 
 .ged-surface .cm-placeholder {
@@ -2924,9 +2943,11 @@ body.is-zen-mode .ged-toolbar {
   position: sticky;
   top: 0;
   z-index: 20;
+  margin: 0 0 1.15rem;
+  padding: .55rem .25rem;
   background: color-mix(in srgb, var(--paper) 92%, transparent);
-  backdrop-filter: blur(8px);
-  border-radius: 8px;
+  backdrop-filter: blur(10px);
+  border-radius: 0;
 }
 
 body.is-zen-mode .ged-footer {

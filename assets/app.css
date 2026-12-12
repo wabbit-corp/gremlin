@@ -2025,8 +2025,10 @@ body.is-zen-mode .nav-rail {
 }
 
 .paper {
+  --paper-pad-y: clamp(1.25rem, 3vw, 2.25rem);
+  --paper-pad-x: clamp(1.25rem, 3vw, 2.25rem);
   min-width: 0;
-  padding: clamp(1.25rem, 3vw, 2.25rem);
+  padding: var(--paper-pad-y) var(--paper-pad-x);
   border: 1px solid var(--rule);
   border-radius: 10px;
   background: var(--surface);
@@ -4738,7 +4740,10 @@ kbd.cmd-palette-code {
   .brand-mark,
   .brand-mark img { width: 28px; height: 28px; }
   .workspace { padding: .85rem .75rem 2.5rem; }
-  .paper { padding: 1rem .9rem; }
+  .paper {
+    --paper-pad-y: 1rem;
+    --paper-pad-x: .9rem;
+  }
   .detail-section { padding: .85rem .9rem; }
   .cmd-palette-btn span { display: none; }
 }
