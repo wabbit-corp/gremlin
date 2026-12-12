@@ -45,9 +45,20 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
 
   let headings = [];
   let buttons = [];
+  let lastActiveIdx = -1;
+  let railHovered = false;
   let updateTimer = null;
   let scrollRaf = null;
   let mobileGraphEl = null;
+
+  const onRailEnter = () => {
+    railHovered = true;
+  };
+  const onRailLeave = () => {
+    railHovered = false;
+  };
+  rail.addEventListener('mouseenter', onRailEnter);
+  rail.addEventListener('mouseleave', onRailLeave);
   let localGraph = cfg.localGraph || null;
   let unlinkedList = Array.isArray(cfg.unlinkedMentions) ? [...cfg.unlinkedMentions] : [];
   const reviewsCtrl = callbacks.reviewsCtrl || null;
@@ -112,6 +123,27 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
 
   renderMobilePanels();
 
+  const keepActiveInView = (btn) => {
+    if (!btn || railHovered || rail.scrollHeight <= rail.clientHeight + 2) return;
+    const railRect = rail.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const relTop = btnRect.top - railRect.top + rail.scrollTop;
+    const relBottom = relTop + btnRect.height;
+    const margin = Math.min(56, rail.clientHeight * 0.25);
+    const visibleTop = rail.scrollTop + margin;
+    const visibleBottom = rail.scrollTop + rail.clientHeight - margin;
+    if (relTop < visibleTop || relBottom > visibleBottom) {
+      const desired = Math.max(
+        0,
+        Math.min(
+          rail.scrollHeight - rail.clientHeight,
+          relTop - rail.clientHeight * 0.35 + btnRect.height / 2
+        )
+      );
+      rail.scrollTo({ top: desired, behavior: 'auto' });
+    }
+  };
+
   const updateActive = () => {
     if (headings.length === 0 || rail.hidden || !view.dom.isConnected) return;
     view.requestMeasure({
@@ -136,16 +168,22 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
         return activeIdx;
       },
       write(activeIdx) {
+        const changed = activeIdx !== lastActiveIdx;
+        lastActiveIdx = activeIdx;
         buttons.forEach((btn, idx) => {
           btn.classList.toggle('is-active', idx === activeIdx);
           btn.setAttribute('aria-current', idx === activeIdx ? 'location' : 'false');
         });
+        if (changed && buttons[activeIdx]) {
+          keepActiveInView(buttons[activeIdx]);
+        }
       },
     });
   };
 
   const render = () => {
     headings = extractHeadingsFromDoc(view.state.doc);
+    lastActiveIdx = -1;
     const showHeadings = headings.length >= 2;
     const hasUnlinked = unlinkedList.length > 0;
     const hasReviews = Boolean(reviewsCtrl && reviewsCtrl.enabled);
@@ -269,6 +307,8 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
     },
     destroy: () => {
       window.removeEventListener('scroll', onScroll);
+      rail.removeEventListener('mouseenter', onRailEnter);
+      rail.removeEventListener('mouseleave', onRailLeave);
       if (mobileGraphEl) mobileGraphEl.remove();
       if (updateTimer) clearTimeout(updateTimer);
       if (scrollRaf) cancelAnimationFrame(scrollRaf);

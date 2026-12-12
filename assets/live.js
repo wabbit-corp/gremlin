@@ -988,7 +988,22 @@
     connect();
     scheduleUpdate();
   });
+  function scrollActiveSidebarItemIntoView() {
+    const sidebar = document.querySelector('.sidebar');
+    if (!sidebar || sidebar.scrollHeight <= sidebar.clientHeight + 2) return;
+    const active = sidebar.querySelector('.sidebar-doc-tree [aria-current="page"]') || sidebar.querySelector('[aria-current="page"]');
+    if (!active) return;
+    const sbRect = sidebar.getBoundingClientRect();
+    const elRect = active.getBoundingClientRect();
+    const relTop = elRect.top - sbRect.top + sidebar.scrollTop;
+    const relBottom = relTop + elRect.height;
+    const margin = Math.min(48, sidebar.clientHeight * 0.2);
+    if (relTop < sidebar.scrollTop + margin || relBottom > sidebar.scrollTop + sidebar.clientHeight - margin) {
+      sidebar.scrollTop = Math.max(0, Math.min(sidebar.scrollHeight - sidebar.clientHeight, relTop - sidebar.clientHeight * 0.35 + elRect.height / 2));
+    }
+  }
   pinLocation(metadata.dataset.repository);
   syncTheme();
+  scrollActiveSidebarItemIntoView();
   connect();
 })();
