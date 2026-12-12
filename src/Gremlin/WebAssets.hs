@@ -1,7 +1,8 @@
 {-# LANGUAGE TemplateHaskell #-}
 
 module Gremlin.WebAssets
-  ( editorJavascript
+  ( appStylesheet
+  , editorJavascript
   , editorStylesheet
   , gremlinIcon
   , katexFonts
@@ -15,6 +16,9 @@ module Gremlin.WebAssets
 
 import qualified Data.ByteString as BS
 import Data.FileEmbed (embedDir, embedFile)
+
+appStylesheet :: BS.ByteString
+appStylesheet = $(embedFile "assets/app.css")
 
 gremlinIcon :: BS.ByteString
 gremlinIcon = $(embedFile "assets/gremlin-icon.png")

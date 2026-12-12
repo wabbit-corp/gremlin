@@ -1,5 +1,3 @@
-{-# LANGUAGE CPP #-}
-
 module Gremlin.Web
   ( serveGremlin
   , removeGremlinRepository
@@ -8,12 +6,18 @@ module Gremlin.Web
   , repairGremlinDaemonState
   , renderMarkdown
   , renderMarkdownWith
+  , markdownPlainText
   , MarkdownLinkResolver (..)
   , RefTarget (..)
   , CommitSummary (..)
   , LinkedWorktree (..)
   , GitFileHistory (..)
+  , GitRefKind (..)
+  , ResolvedGitFileRef (..)
   , BacklinkItem (..)
+  , IssueBacklinkOrigin (..)
+  , issueBacklinkOriginText
+  , issueBacklinkHref
   , defaultMarkdownLink
   , resolveCommitSummaries
   , listLinkedWorktrees
@@ -27,19 +31,18 @@ module Gremlin.Web
 import Control.Applicative ((<|>))
 import Control.Concurrent (MVar, forkIO, modifyMVar, modifyMVar_, newMVar, readMVar,
   threadDelay, tryPutMVar, tryTakeMVar)
-import Control.Exception (Handler (..), IOException, bracket_, catches, finally, throwIO, try)
+import Control.Exception (Handler (..), IOException, bracket_, catches, finally, try)
 import Control.Monad (filterM, forever, mfilter, unless, void, when)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object,
+import Data.Aeson (FromJSON (..), Value, encode, object,
   withObject, (.:), (.:?), (.=))
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.Types as AesonTypes
-import Data.Bits ((.|.), xor)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as Base64
 import qualified Data.ByteString.Builder as BSBuilder
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as LBS
-import Data.Char (isAlphaNum, isDigit, isHexDigit, isSpace)
+import Data.Char (isAlphaNum, isHexDigit, isSpace)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, groupBy, nub, sort, sortOn)
 import qualified Data.Map.Strict as Map
@@ -87,14 +90,12 @@ import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), 
   ConversationLink (..), ConversationMention (..), ConversationTurn (..), clearRepoConversationIndex,
   conversationConfigPath, isRepoConversationsEnabled, loadConversationConfig, loadConversationDetailFocused,
   loadConversationStats, queryConversationMentions, refreshRepoConversationsWithMatcher, saveConversationConfig)
-import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
+import Gremlin.Crypto (randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
   ( dataEventActor
   , dataEventId
   , dataEventPayload
-  , decodeJsonStrict
-  , rejectUnknownFields
   )
 import Gremlin.FileIndex (FileIndexTier (..), FileMention (..), clearRepoFileIndex, loadFileIndexStats,
   loadRepoRefMatcher, queryFileMentions, refreshRepoFileIndexWithMatcher)
@@ -104,8 +105,6 @@ import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), H
 import Gremlin.Identity
   ( Identity
   , encodeBase64Url
-  , gremlinHomeDirectory
-  , identityPath
   , identityPublic
   , loadIdentity
   , publicIdentityFingerprint
@@ -136,6 +135,7 @@ import Gremlin.Query
 import Gremlin.Repository
   ( Repository (..)
   , discoverRepository
+  , gitBytes
   , gitText
   , gitTextInput
   , isInternalEventCommit
@@ -173,31 +173,92 @@ import Gremlin.Types
   , parseReviewTargetKind
   )
 import Gremlin.Watch
-import Gremlin.WebAssets (editorJavascript, editorStylesheet, gremlinIcon, katexFonts,
+import Gremlin.Web.Daemon
+  ( AddRequest (..)
+  , DaemonFile (..)
+  , Presence (..)
+  , RemoveRequest (..)
+  , RevisionTracker (..)
+  , Revisions (..)
+  , authenticated
+  , browserUrl
+  , cleanupDaemonFile
+  , constantTimeEquals
+  , cookie
+  , daemonChallengeProof
+  , ensureDaemon
+  , idleMonitor
+  , openBrowserWithFallback
+  , openLoopbackPort
+  , pageRevision
+  , registerRepository
+  , removeGremlinRepository
+  , repairGremlinDaemonState
+  , stopGremlinDaemon
+  , touchIdle
+  , unregisterGremlinRepositoryIfRunning
+  , validHost
+  , writeDaemonFile
+  )
+import Gremlin.Web.Markdown
+  ( CommitSummary (..)
+  , MarkdownLinkResolver (..)
+  , RefTarget (..)
+  , defaultMarkdownLink
+  , escape
+  , extractHexCandidates
+  , extractMarkdownCandidates
+  , extractMarkdownHeadings
+  , fragmentHref
+  , isExternalLink
+  , isLowerHexChar
+  , isWordBoundaryChar
+  , lookupRefTarget
+  , markdownPlainText
+  , normalizePortablePath
+  , orElse
+  , renderCodeSpan
+  , renderMarkdown
+  , renderMarkdownWith
+  , renderMarkdownWithOffset
+  , renderPlainWithAutolinks
+  , resolveCommitSummaries
+  , resolveMarkdownPath
+  , splitLinkFragment
+  , stripDuplicateLeadingHeading
+  , textBuilder
+  , tshow
+  , urlComponent
+  )
+import Gremlin.Web.Routes
+  ( ControlRoute (..)
+  , RepoRoute (..)
+  , StaticAsset (..)
+  , TopRoute (..)
+  , decodeBoundedFormLimit
+  , decodeBoundedJsonLimit
+  , formField
+  , parseRepoRoute
+  , parseTopRoute
+  , queryText
+  , validOrigin
+  , verifyCsrf
+  )
+import Gremlin.WebAssets (appStylesheet, editorJavascript, editorStylesheet, gremlinIcon, katexFonts,
   liveJavascript, mermaidJavascriptGzip, pagellaBold, pagellaItalic, pagellaRegular, themeJavascript)
 import Network.HTTP.Types
 import Network.Wai
 import Network.Wai.Handler.Warp
-import qualified Network.Socket as Socket
-import qualified Network.Socket.ByteString as SocketBS
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist,
+import System.Directory (canonicalizePath, doesDirectoryExist,
   doesFileExist, getModificationTime, pathIsSymbolicLink, removeFile, renameFile)
-import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
-import System.Exit (ExitCode (..))
+import System.Environment (lookupEnv)
 import System.FileLock (SharedExclusive (Exclusive, Shared), withFileLock)
 import qualified System.FSNotify as FS
 import System.FilePath ((</>), isAbsolute, makeRelative, takeDirectory, takeExtension,
   takeFileName)
-import System.Info (os)
 import System.IO (IOMode (ReadMode), hFileSize, hPutStrLn, stderr, withBinaryFile)
 import System.IO.Error (ioeGetErrorString, isUserError, tryIOError)
-import System.Process (CreateProcess (..), StdStream (CreatePipe, NoStream), callProcess,
-  createProcess, proc, readProcessWithExitCode, waitForProcess)
-import System.Timeout (timeout)
 import Text.Read (readMaybe)
-#ifndef mingw32_HOST_OS
-import System.Posix.Files (setFileMode)
-#endif
 
 -- Default writer lock timeout (seconds) for browser mutations.
 webLockTimeoutSeconds :: Int
@@ -407,64 +468,6 @@ data WatchedRepo = WatchedRepo
   , watchedIndexRevision :: !(IORef Integer)
   }
 
-data DaemonFile = DaemonFile
-  { daemonPort :: !Int
-  , daemonControlToken :: !Text
-  , daemonBrowserToken :: !Text
-  }
-  deriving stock (Eq)
-
-instance ToJSON DaemonFile where
-  toJSON DaemonFile {..} = object
-    ["version" .= (1 :: Int), "port" .= daemonPort,
-     "control_token" .= daemonControlToken, "browser_token" .= daemonBrowserToken]
-
-instance FromJSON DaemonFile where
-  parseJSON = withObject "Gremlin web daemon state" $ \value -> do
-    rejectUnknownFields "web daemon state"
-      ["version", "port", "control_token", "browser_token"] value
-    version <- value .: "version"
-    unless (version == (1 :: Int)) (fail "unsupported daemon state version")
-    port <- value .: "port"
-    unless (port >= (0 :: Int) && port <= 65535) (fail "daemon port is outside 0..65535")
-    DaemonFile port <$> value .: "control_token" <*> value .: "browser_token"
-
-data ChallengeResponse = ChallengeResponse !Text !Text
-
-instance FromJSON ChallengeResponse where
-  parseJSON = withObject "Gremlin daemon challenge" $ \value -> do
-    rejectUnknownFields "daemon challenge" ["nonce", "proof"] value
-    ChallengeResponse <$> value .: "nonce" <*> value .: "proof"
-
-data AddRequest = AddRequest !FilePath !FilePath
-
-instance ToJSON AddRequest where
-  toJSON (AddRequest root identity) = object ["root" .= root, "identity" .= identity]
-
-instance FromJSON AddRequest where
-  parseJSON = withObject "repository registration" $ \value -> do
-    rejectUnknownFields "repository registration" ["root", "identity"] value
-    AddRequest <$> value .: "root" <*> value .: "identity"
-
-newtype RemoveRequest = RemoveRequest FilePath
-
-instance FromJSON RemoveRequest where
-  parseJSON = withObject "repository removal" $ \value -> do
-    rejectUnknownFields "repository removal" ["root"] value
-    RemoveRequest <$> value .: "root"
-
-data Presence = Presence !Int !UTCTime
-
-data Revisions = Revisions !Text !(Map.Map Text Text)
-
-data RevisionTracker = RevisionTracker
-  { trackerFiles :: !RepositoryWatch
-  , trackerStop :: IO ()
-  , trackerNative :: !Bool
-  , trackerToken :: !Text
-  , trackerDigest :: !Text
-  }
-
 serveGremlin :: Repository -> Identity -> Text -> Int -> Bool -> IO ()
 serveGremlin repo identity repoId requestedPort noOpen = do
   unless (requestedPort >= 0 && requestedPort <= 65535) $
@@ -478,183 +481,6 @@ serveGremlin repo identity repoId requestedPort noOpen = do
       let url = browserUrl state (Just repoId)
       putStrLn ("Gremlin is watching " <> repositoryRoot repo <> " at " <> url)
       unless noOpen (openBrowserWithFallback url)
-
-removeGremlinRepository :: Repository -> IO ()
-removeGremlinRepository repo = do
-  state <- requireDaemon
-  controlRequest state methodPost "/control/remove"
-    (LBS.toStrict (encode (object ["root" .= repositoryRoot repo])))
-  putStrLn ("Gremlin stopped watching " <> repositoryRoot repo)
-
--- Deinitialization must not leave a live daemon retaining decrypted state or
--- watching paths that are about to disappear. Absence and an older daemon's
--- 404 response are both harmless and make this operation idempotent.
-unregisterGremlinRepositoryIfRunning :: Repository -> IO Bool
-unregisterGremlinRepositoryIfRunning repo = do
-  stateResult <- try readDaemonFile
-  case stateResult of
-    Left (_ :: IOException) -> pure False
-    Right Nothing -> pure False
-    Right (Just state) -> do
-      alive <- daemonAlive state
-      if not alive then pure False else do
-        result <- try (controlRequest state methodPost "/control/remove"
-          (LBS.toStrict (encode (object ["root" .= repositoryRoot repo]))))
-        case result of
-          Right () -> pure True
-          Left (failure :: IOException)
-            | "404" `Text.isInfixOf` Text.pack (show failure) -> pure False
-            | otherwise -> throwIO failure
-
-stopGremlinDaemon :: IO ()
-stopGremlinDaemon = do
-  state <- requireDaemon
-  controlRequest state methodPost "/control/stop" ""
-  waitForStop state 60
-  putStrLn "Gremlin web daemon stopped."
-
-repairGremlinDaemonState :: IO Bool
-repairGremlinDaemonState = do
-  path <- daemonStatePath
-  createPrivateDirectory (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    exists <- doesFileExist path
-    if not exists then pure False else do
-      result <- try readDaemonFile
-      case result of
-        Right _ -> pure False
-        Left (_ :: IOException) -> do
-          suffix <- Text.unpack . encodeBase64Url <$> randomBytes 8
-          renameFile path (path <> ".corrupt-" <> suffix)
-          pure True
-
-waitForStop :: DaemonFile -> Int -> IO ()
-waitForStop _ 0 = ioError (userError "Gremlin web daemon did not stop")
-waitForStop state attempts = do
-  alive <- daemonAlive state
-  if not alive then pure () else threadDelay 50000 >> waitForStop state (attempts - 1)
-
-ensureDaemon :: Repository -> Identity -> Int -> IO DaemonFile
-ensureDaemon repo identity requestedPort = do
-  path <- daemonStatePath
-  createPrivateDirectory (takeDirectory path)
-  withFileLock (path <> ".lock") Exclusive $ \_ -> do
-    current <- readDaemonFile
-    alive <- maybe (pure False) daemonAlive current
-    case (current, alive) of
-      (Just state, True) -> do
-        when (requestedPort /= 0 && requestedPort /= daemonPort state) $
-          ioError (userError ("Gremlin web daemon already uses port " <> show (daemonPort state) <>
-            "; stop it before selecting a different port"))
-        pure state
-      _ -> do
-        removeIfPresent path
-        spawnDaemon repo identity requestedPort
-        waitForDaemon 60
-
-spawnDaemon :: Repository -> Identity -> Int -> IO ()
-spawnDaemon repo identity port = do
-  executable <- getExecutablePath
-  environment <- getEnvironment
-  let childEnvironment = ("GREMLIN_SERVE_DAEMON", "1") :
-        filter ((/= "GREMLIN_SERVE_DAEMON") . fst) environment
-      arguments =
-        [ "--repo", repositoryRoot repo
-        , "--identity", identityPath identity
-        , "serve", "--port", show port, "--no-open"
-        ]
-      config = (proc executable arguments)
-        { env = Just childEnvironment
-        , std_in = NoStream
-        , std_out = NoStream
-        , std_err = NoStream
-        , create_group = True
-        , new_session = True
-        }
-  void (createProcess config)
-
-waitForDaemon :: Int -> IO DaemonFile
-waitForDaemon 0 = ioError (userError "Gremlin web daemon did not start")
-waitForDaemon attempts = do
-  threadDelay 100000
-  current <- readDaemonFile
-  alive <- maybe (pure False) daemonAlive current
-  case (current, alive) of
-    (Just state, True) -> pure state
-    _ -> waitForDaemon (attempts - 1)
-
-requireDaemon :: IO DaemonFile
-requireDaemon = do
-  current <- readDaemonFile
-  alive <- maybe (pure False) daemonAlive current
-  case (current, alive) of
-    (Just state, True) -> pure state
-    _ -> ioError (userError "Gremlin web daemon is not running")
-
-daemonAlive :: DaemonFile -> IO Bool
-daemonAlive state = do
-  result <- try (controlRequest state methodGet "/control/status" "")
-  pure $ case result of Right () -> True; Left (_ :: IOException) -> False
-
-registerRepository :: DaemonFile -> Repository -> Identity -> IO ()
-registerRepository state repo identity = controlRequest state methodPost "/control/add"
-  (LBS.toStrict (encode (AddRequest (repositoryRoot repo) (identityPath identity))))
-
-controlRequest :: DaemonFile -> Method -> BS.ByteString -> BS.ByteString -> IO ()
-controlRequest state method path body = do
-  verifyDaemon state
-  response <- httpExchange (daemonPort state) (method <> " " <> path <>
-    " HTTP/1.1\r\nHost: 127.0.0.1:" <> BS8.pack (show (daemonPort state)) <>
-    "\r\nAuthorization: Bearer " <> Text.encodeUtf8 (daemonControlToken state) <>
-    "\r\nContent-Type: application/json\r\nContent-Length: " <>
-    BS8.pack (show (BS.length body)) <> "\r\nConnection: close\r\n\r\n" <> body)
-  unless (successfulResponse response) $
-    ioError (userError ("Gremlin web daemon rejected the request: " <>
-      BS8.unpack (BS.takeWhile (/= 13) response)))
-
-verifyDaemon :: DaemonFile -> IO ()
-verifyDaemon state = do
-  nonce <- encodeBase64Url <$> randomBytes 32
-  response <- httpExchange (daemonPort state)
-    ("GET /control/challenge?nonce=" <> Text.encodeUtf8 nonce <>
-      " HTTP/1.1\r\nHost: 127.0.0.1:" <> BS8.pack (show (daemonPort state)) <>
-      "\r\nConnection: close\r\n\r\n")
-  unless (successfulResponse response) $
-    ioError (userError "process on the recorded Gremlin port did not answer the authenticated challenge")
-  let (_, separated) = BS.breakSubstring "\r\n\r\n" response
-      body = BS.drop 4 separated
-  ChallengeResponse echoed proof <- either (ioError . userError) pure (decodeJsonStrict body)
-  expected <- daemonChallengeProof (daemonControlToken state) nonce
-  unless (echoed == nonce && constantTimeEquals (Text.encodeUtf8 expected) (Text.encodeUtf8 proof)) $
-    ioError (userError "process on the recorded Gremlin port is not the Gremlin daemon")
-
-daemonChallengeProof :: Text -> Text -> IO Text
-daemonChallengeProof token nonce = encodeBase64Url <$> hmacSha256 (Text.encodeUtf8 token)
-  ("gremlin/web-daemon/challenge/v1\NUL" <> Text.encodeUtf8 nonce)
-
-successfulResponse :: BS.ByteString -> Bool
-successfulResponse response = "HTTP/1.1 2" `BS.isPrefixOf` response
-
-httpExchange :: Int -> BS.ByteString -> IO BS.ByteString
-httpExchange port request = do
-  result <- timeout 2000000 (Socket.withSocketsDo $ do
-    socket <- Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol
-    let close = Socket.close socket
-    (do
-      Socket.connect socket (Socket.SockAddrInet (fromIntegral port)
-        (Socket.tupleToHostAddress (127, 0, 0, 1)))
-      SocketBS.sendAll socket request
-      receiveAll socket) `finally` close)
-  maybe (ioError (userError "timed out communicating with the Gremlin web daemon")) pure result
-
-receiveAll :: Socket.Socket -> IO BS.ByteString
-receiveAll socket = go 0 []
- where
-  go total chunks = do
-    chunk <- SocketBS.recv socket 4096
-    let next = total + BS.length chunk
-    when (next > 131072) (ioError (userError "Gremlin web daemon response exceeds 128 KiB"))
-    if BS.null chunk then pure (BS.concat (reverse chunks)) else go next (chunk : chunks)
 
 runDaemon :: Repository -> Identity -> Int -> IO ()
 runDaemon initialRepo initialIdentity requestedPort = do
@@ -727,7 +553,7 @@ triggerConversationRefresh watched context = do
     Just lastRun -> case lastRun of
       Just t | diffUTCTime now t < 60 -> void (tryPutMVar (watchedConvRefresh watched) lastRun)
       _ -> void $ forkIO $
-        (void $ tryIOError $ do
+        (void $ tryGitOrIO $ do
           let repo = watchedRepository watched
           -- Release the projection locks before scanning transcripts.
           matcher <- withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Shared $ \_ ->
@@ -747,7 +573,7 @@ triggerFileIndexRefresh watched context = do
       Just (lastGen, lastAt) | lastGen == gen && diffUTCTime now lastAt < 30 ->
         void (tryPutMVar (watchedFileIndex watched) lastState)
       _ -> void $ forkIO $
-        (void $ tryIOError $ do
+        (void $ tryGitOrIO $ do
           let repo = watchedRepository watched
           matcher <- withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Shared $ \_ ->
             withLiveStateDatabase repo context $ \_ db -> loadRepoRefMatcher repo db
@@ -780,99 +606,107 @@ application :: MVar (Map.Map Text WatchedRepo) -> Text -> Text -> Text -> IORef 
   MVar Presence -> MVar (IO ()) -> Application
 application registry token controlToken csrfToken revisionRef presence shutdown request respond
   | not (validHost request) = respond (plain status400 "Invalid Host header.")
-  | rawPathInfo request == "/control/challenge" && requestMethod request == methodGet =
-      case queryText "nonce" request of
-        Nothing -> respond (plain status400 "Challenge nonce is required.")
-        Just nonce -> do
-          proof <- daemonChallengeProof controlToken nonce
-          respond (jsonResponse status200 (object ["nonce" .= nonce, "proof" .= proof]))
-  | "/control/" `BS.isPrefixOf` rawPathInfo request =
-      controlApplication registry controlToken presence shutdown request respond
-  | rawPathInfo request == "/auth" = case lookup "token" (queryString request) of
-      Just (Just candidate) | constantTimeEquals (Text.encodeUtf8 token) candidate -> do
+  | otherwise = case parseTopRoute (requestMethod request) (pathInfo request) of
+      TopControl ControlChallenge ->
+        case queryText "nonce" request of
+          Nothing -> respond (plain status400 "Challenge nonce is required.")
+          Just nonce -> do
+            proof <- daemonChallengeProof controlToken nonce
+            respond (jsonResponse status200 (object ["nonce" .= nonce, "proof" .= proof]))
+      TopControl ctrlRoute ->
+        controlApplication ctrlRoute registry controlToken presence shutdown request respond
+      TopAuth -> case lookup "token" (queryString request) of
+        Just (Just candidate) | constantTimeEquals (Text.encodeUtf8 token) candidate -> do
+          repos <- readMVar registry
+          let selected = queryText "repo" request >>= (`Map.lookup` repos)
+              selectedId = (watchedId <$> selected) `orElse`
+                (watchedId <$> listToMaybe (Map.elems repos))
+              destination = maybe "/" (\identifier -> "/?repo=" <> Text.encodeUtf8 (urlComponent identifier)) selectedId
+              headers = [(hLocation, destination), (hSetCookie, cookie token)] <>
+                maybe [] (\identifier -> [(hSetCookie, selectionCookie identifier)]) selectedId
+          respond $ responseLBS status303 headers ""
+        _ -> respond (plain status403 "Invalid or expired browser token.")
+      TopSelect -> withBrowserAuth $ do
         repos <- readMVar registry
-        let selected = queryText "repo" request >>= (`Map.lookup` repos)
-            selectedId = (watchedId <$> selected) `orElse`
-              (watchedId <$> listToMaybe (Map.elems repos))
-            destination = maybe "/" (\identifier -> "/?repo=" <> Text.encodeUtf8 (urlComponent identifier)) selectedId
-            headers = [(hLocation, destination), (hSetCookie, cookie token)] <>
-              maybe [] (\identifier -> [(hSetCookie, selectionCookie identifier)]) selectedId
-        respond $ responseLBS status303 headers ""
-      _ -> respond (plain status403 "Invalid or expired browser token.")
-  | not (authenticated token request) = respond (plain status401
-      "Authenticate using the URL printed by gremlin serve.")
-  | rawPathInfo request == "/select" && requestMethod request == methodGet = do
-      repos <- readMVar registry
-      case queryText "repo" request >>= (`Map.lookup` repos) of
-        Just selected -> respond $ responseLBS status303
-          [(hLocation, "/?repo=" <> Text.encodeUtf8 (urlComponent (watchedId selected))),
-           (hSetCookie, selectionCookie (watchedId selected))] ""
-        Nothing -> respond (plain status404 "Unknown repository.")
-  | rawPathInfo request == "/events" && requestMethod request == methodGet =
-      liveEvents revisionRef presence request >>= respond
-  | rawPathInfo request == "/live.js" = respond liveScript
-  | rawPathInfo request == "/theme.js" = respond themeScript
-  | rawPathInfo request == "/assets/editor.js" = respond editorScript
-  | rawPathInfo request == "/assets/editor.css" = respond editorStyle
-  | rawPathInfo request == "/assets/mermaid.js" = respond mermaidScript
-  | "/assets/fonts/katex/" `BS.isPrefixOf` rawPathInfo request =
-      case Text.decodeUtf8' (BS.drop 20 (rawPathInfo request)) of
-        Right name | Just bytes <- Map.lookup name katexFontMap -> respond (font bytes)
-        _ -> respond (plain status404 "Font not found.")
-  | rawPathInfo request == "/assets/gremlin-icon.png" = respond (png gremlinIcon)
-  | rawPathInfo request == "/assets/pagella-regular.woff2" = respond (font pagellaRegular)
-  | rawPathInfo request == "/assets/pagella-bold.woff2" = respond (font pagellaBold)
-  | rawPathInfo request == "/assets/pagella-italic.woff2" = respond (font pagellaItalic)
-  | otherwise = do
-      repos <- readMVar registry
-      case selectedRepository request repos of
-        Nothing -> noRepositoriesPage revisionRef (Map.elems repos) >>= respond
-        Just selected -> repositoryApplication selected (Map.elems repos) csrfToken revisionRef request respond
+        case queryText "repo" request >>= (`Map.lookup` repos) of
+          Just selected -> respond $ responseLBS status303
+            [(hLocation, "/?repo=" <> Text.encodeUtf8 (urlComponent (watchedId selected))),
+             (hSetCookie, selectionCookie (watchedId selected))] ""
+          Nothing -> respond (plain status404 "Unknown repository.")
+      TopEvents -> withBrowserAuth $
+        liveEvents revisionRef presence request >>= respond
+      TopStatic asset -> withBrowserAuth $
+        serveStaticAsset asset respond
+      TopRepo -> withBrowserAuth $ do
+        repos <- readMVar registry
+        case selectedRepository request repos of
+          Nothing -> noRepositoriesPage revisionRef (Map.elems repos) >>= respond
+          Just selected -> repositoryApplication selected (Map.elems repos) csrfToken revisionRef request respond
+ where
+  withBrowserAuth action
+    | not (authenticated token request) = respond (plain status401
+        "Authenticate using the URL printed by gremlin serve.")
+    | otherwise = action
+  serveStaticAsset asset send = case asset of
+    AssetLiveJs -> send liveScript
+    AssetThemeJs -> send themeScript
+    AssetEditorJs -> send editorScript
+    AssetEditorCss -> send editorStyle
+    AssetMermaidJs -> send mermaidScript
+    AssetKatexFont name -> case Map.lookup name katexFontMap of
+      Just bytes -> send (font bytes)
+      Nothing -> send (plain status404 "Font not found.")
+    AssetGremlinIcon -> send (png gremlinIcon)
+    AssetPagellaRegular -> send (font pagellaRegular)
+    AssetPagellaBold -> send (font pagellaBold)
+    AssetPagellaItalic -> send (font pagellaItalic)
 
-controlApplication :: MVar (Map.Map Text WatchedRepo) -> Text -> MVar Presence ->
+controlApplication :: ControlRoute -> MVar (Map.Map Text WatchedRepo) -> Text -> MVar Presence ->
   MVar (IO ()) -> Application
-controlApplication registry token presence shutdown request respond
+controlApplication ctrlRoute registry token presence shutdown request respond
   | not (authorizedControl token request) = respond (plain status403 "Invalid daemon control token.")
-  | requestMethod request == methodGet && rawPathInfo request == "/control/status" = do
-      repos <- Map.elems <$> readMVar registry
-      Presence browserCount _ <- readMVar presence
-      respond (jsonResponse status200 (object
-        [ "browser_count" .= browserCount
-        , "repositories" .= map (repositoryRoot . watchedRepository) repos
-        ]))
-  | requestMethod request == methodPost && rawPathInfo request == "/control/add" = do
-      decoded <- decodeRequestBody request
-      case decoded of
-        Left message -> respond (plain status400 (Text.encodeUtf8 message))
-        Right (AddRequest root identityPathValue) -> do
-          repo <- discoverRepository (Just root)
-          identity <- loadIdentity identityPathValue
-          candidate <- watchedRepo repo identity
-          watched <- modifyMVar registry $ \repos -> do
-            let keep current = watchedRepository current == repo && watchedIdentity current == identity
-            case Map.lookup (watchedId candidate) repos of
-              Just current | keep current -> pure (repos, current)
-              _ -> pure (Map.insert (watchedId candidate) candidate repos, candidate)
-          warmIndexes watched
-          touchIdle presence
-          respond (plain status204 "")
-  | requestMethod request == methodPost && rawPathInfo request == "/control/remove" = do
-      decoded <- decodeRequestBody request
-      case decoded of
-        Left message -> respond (plain status400 (Text.encodeUtf8 message))
-        Right (RemoveRequest root) -> do
-          canonicalRoot <- canonicalizePath root
-          removed <- modifyMVar registry $ \repos -> do
-            let kept = Map.filter ((/= canonicalRoot) . repositoryRoot . watchedRepository) repos
-            pure (kept, Map.size kept /= Map.size repos)
-          when removed (touchIdle presence)
-          respond (plain status204 "")
-  | requestMethod request == methodPost && rawPathInfo request == "/control/stop" = do
-      received <- respond (plain status202 "stopping")
-      close <- readMVar shutdown
-      void (forkIO (threadDelay 50000 >> close))
-      pure received
-  | otherwise = respond (plain status404 "Unknown daemon control operation.")
+  | otherwise = case ctrlRoute of
+      ControlStatus -> do
+        repos <- Map.elems <$> readMVar registry
+        Presence browserCount _ <- readMVar presence
+        respond (jsonResponse status200 (object
+          [ "browser_count" .= browserCount
+          , "repositories" .= map (repositoryRoot . watchedRepository) repos
+          ]))
+      ControlAdd -> do
+        decoded <- decodeBoundedJsonLimit 65536 request
+        case decoded of
+          Left (st, message) -> respond (plain st (Text.encodeUtf8 message))
+          Right (AddRequest root identityPathValue) -> do
+            repo <- discoverRepository (Just root)
+            identity <- loadIdentity identityPathValue
+            candidate <- watchedRepo repo identity
+            watched <- modifyMVar registry $ \repos -> do
+              let keep current = watchedRepository current == repo && watchedIdentity current == identity
+              case Map.lookup (watchedId candidate) repos of
+                Just current | keep current -> pure (repos, current)
+                _ -> pure (Map.insert (watchedId candidate) candidate repos, candidate)
+            warmIndexes watched
+            touchIdle presence
+            respond (plain status204 "")
+      ControlRemove -> do
+        decoded <- decodeBoundedJsonLimit 65536 request
+        case decoded of
+          Left (st, message) -> respond (plain st (Text.encodeUtf8 message))
+          Right (RemoveRequest root) -> do
+            canonicalRoot <- canonicalizePath root
+            removed <- modifyMVar registry $ \repos -> do
+              let kept = Map.filter ((/= canonicalRoot) . repositoryRoot . watchedRepository) repos
+              pure (kept, Map.size kept /= Map.size repos)
+            when removed (touchIdle presence)
+            respond (plain status204 "")
+      ControlStop -> do
+        received <- respond (plain status202 "stopping")
+        close <- readMVar shutdown
+        void (forkIO (threadDelay 50000 >> close))
+        pure received
+      ControlChallenge -> respond (plain status404 "Unknown daemon control operation.")
+      ControlUnknown -> respond (plain status404 "Unknown daemon control operation.")
 
 authorizedControl :: Text -> Request -> Bool
 authorizedControl expected request = case lookup hAuthorization (requestHeaders request) of
@@ -880,13 +714,6 @@ authorizedControl expected request = case lookup hAuthorization (requestHeaders 
     Just supplied -> constantTimeEquals (Text.encodeUtf8 expected) supplied
     Nothing -> False
   Nothing -> False
-
-decodeRequestBody :: FromJSON a => Request -> IO (Either Text a)
-decodeRequestBody request = do
-  body <- strictRequestBody request
-  if LBS.length body > 65536
-    then pure (Left "Request body exceeds 64 KiB.")
-    else pure (either (Left . Text.pack) Right (eitherDecodeStrict' (LBS.toStrict body)))
 
 selectedRepository :: Request -> Map.Map Text WatchedRepo -> Maybe WatchedRepo
 selectedRepository request repos = case queryText "repo" request of
@@ -904,257 +731,192 @@ selectionCookie identifier = "gremlin_repo=" <> Text.encodeUtf8 identifier <>
   "; HttpOnly; SameSite=Strict; Path=/"
 
 repositoryApplication :: WatchedRepo -> [WatchedRepo] -> Text -> IORef Revisions -> Application
-repositoryApplication selected repos csrfToken revisionRef request respond
-  | requestMethod request == methodPost && rawPathInfo request == "/issues" = do
-      if not (validOrigin request)
-        then respond (plain status403 "Invalid form origin.")
-        else do
-          result <- createIssueWebMutation selected csrfToken request
-          case result of
-            Left failure -> withLiveState selected (\_ refs database leases markdown ->
-              newIssuePage repos csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
-            Right identifier -> respond $ responseLBS status303
-              [(hLocation, Text.encodeUtf8 ("/issue/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
-  | requestMethod request == methodPost && "/issue/" `BS.isPrefixOf` rawPathInfo request = do
-      if not (validOrigin request)
-        then respond (plain status403 "Invalid form origin.")
-        else do
-          result <- issueWebMutation selected csrfToken request
-          case result of
-            Left failure -> withLiveState selected (\_ refs database leases markdown ->
-              issuePage repos csrfToken localFingerprint repo database leases refs markdown revisionRef selectedId
-                (decodeRoutePath 7 request) (Just failure)) >>= respond
-            Right (identifier, returnTo) ->
-              let dest = case returnTo of
-                    Just "/decisions" -> "/decisions?repo=" <> urlComponent selectedId
-                    _ -> "/issue/" <> identifier <> "?repo=" <> urlComponent selectedId
-              in respond $ responseLBS status303 [(hLocation, Text.encodeUtf8 dest)] ""
-  | requestMethod request == methodPost && rawPathInfo request == "/repo/indexing" = do
-      if not (validOrigin request)
-        then respond (plain status403 "Invalid form origin.")
-        else do
-          body <- strictRequestBody request
-          let fields = parseQuery (LBS.toStrict body)
-              suppliedCsrf = formField "csrf" fields
-          if LBS.length body > 16384
-            then respond (plain status413 "Form payload too large.")
-            else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
-              then respond (plain status403 "Out-of-date form token; reload and try again.")
-              else do
-                currentCfg <- loadConversationConfig
-                let checked name = formField name fields == Just "1"
-                    nextGlobal = checked "global_enabled"
-                    nextRepoOn = checked "repo_enabled"
-                    otherDisabled = filter (/= selectedId) (convDisabledRepos currentCfg)
-                    nextDisabled = if nextRepoOn then otherDisabled else selectedId : otherDisabled
-                    nextCfg = currentCfg
-                      { convEnabled = nextGlobal
-                      , convAntigravity = checked "src_antigravity"
-                      , convCodex = checked "src_codex"
-                      , convClaude = checked "src_claude"
-                      , convT3 = checked "src_t3"
-                      , convDisabledRepos = nextDisabled
-                      }
-                saveConversationConfig nextCfg
-                when (isRepoConversationsEnabled nextCfg selectedId) $
-                  withLiveState selected (\context _ _ _ _ -> forceTriggerConversationRefresh selected context)
-                respond $ responseLBS status303
-                  [(hLocation, Text.encodeUtf8 ("/repo?repo=" <> urlComponent selectedId <> "&notice=saved"))] ""
-  | requestMethod request == methodPost && rawPathInfo request == "/repo/reindex" = do
-      if not (validOrigin request)
-        then respond (plain status403 "Invalid form origin.")
-        else do
-          body <- strictRequestBody request
-          let fields = parseQuery (LBS.toStrict body)
-              suppliedCsrf = formField "csrf" fields
-          if LBS.length body > 16384
-            then respond (plain status413 "Form payload too large.")
-            else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
-              then respond (plain status403 "Out-of-date form token; reload and try again.")
-              else do
-                clearRepoFileIndex repo
-                clearRepoConversationIndex Nothing selectedId
-                withLiveState selected (\context _ _ _ _ -> do
-                  forceTriggerFileIndexRefresh selected context
-                  forceTriggerConversationRefresh selected context)
-                respond $ responseLBS status303
-                  [(hLocation, Text.encodeUtf8 ("/repo?repo=" <> urlComponent selectedId <> "&notice=reindexing"))] ""
-  | requestMethod request == methodPost && rawPathInfo request == "/docs" = do
-      if not (validOrigin request)
-        then respond (plain status403 "Invalid form origin.")
-        else do
-          result <- createDocumentWebMutation selected csrfToken request
-          case result of
-            Left failure -> withLiveState selected (\_ refs database leases markdown ->
-              newDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
-            Right identifier -> respond $ responseLBS status303
-              [(hLocation, Text.encodeUtf8 ("/doc/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
-  | requestMethod request == methodPost && "/api/doc/" `BS.isPrefixOf` rawPathInfo request = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else saveDocumentApi selected csrfToken (decodeRoutePath 9 request) request >>= respond
-  | requestMethod request == methodPost && rawPathInfo request == "/api/file" = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else saveFileApi selected csrfToken request >>= respond
-  | requestMethod request == methodPost && rawPathInfo request == "/api/file/upload-image" = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else uploadFileImageApi selected csrfToken selectedId request >>= respond
-  | requestMethod request == methodPost && rawPathInfo request == "/api/issues" = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else createIssueApi selected csrfToken selectedId request >>= respond
-  | requestMethod request == methodPost && rawPathInfo request == "/api/unlinked/link" = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else linkUnlinkedMentionApi selected csrfToken request >>= respond
-  | requestMethod request == methodPost && rawPathInfo request == "/api/reviews" = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else openMarginReviewApi selected csrfToken request >>= respond
-  | requestMethod request == methodPost &&
-    "/api/reviews/" `BS.isPrefixOf` rawPathInfo request &&
-    "/reply" `BS.isSuffixOf` rawPathInfo request = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else
-          let raw = rawPathInfo request
-              ridBytes = BS.take (BS.length raw - 13 - 6) (BS.drop 13 raw)
-          in replyMarginReviewApi selected csrfToken (Text.decodeUtf8 ridBytes) request >>= respond
-  | requestMethod request == methodPost &&
-    "/api/reviews/" `BS.isPrefixOf` rawPathInfo request &&
-    "/resolve" `BS.isSuffixOf` rawPathInfo request = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else
-          let raw = rawPathInfo request
-              ridBytes = BS.take (BS.length raw - 13 - 8) (BS.drop 13 raw)
-          in resolveMarginReviewApi selected csrfToken (Text.decodeUtf8 ridBytes) request >>= respond
-  | requestMethod request == methodPost &&
-    "/api/reviews/" `BS.isPrefixOf` rawPathInfo request &&
-    "/reopen" `BS.isSuffixOf` rawPathInfo request = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else
-          let raw = rawPathInfo request
-              ridBytes = BS.take (BS.length raw - 13 - 7) (BS.drop 13 raw)
-          in reopenMarginReviewApi selected csrfToken (Text.decodeUtf8 ridBytes) request >>= respond
-  | requestMethod request == methodPost &&
-    "/api/issue/" `BS.isPrefixOf` rawPathInfo request &&
-    "/body" `BS.isSuffixOf` rawPathInfo request = do
-      if not (validOrigin request)
-        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
-        else
-          let raw = rawPathInfo request
-              issueIdBytes = BS.take (BS.length raw - 11 - 5) (BS.drop 11 raw)
-          in saveIssueBodyApi selected csrfToken (Text.decodeUtf8 issueIdBytes) request >>= respond
-  | requestMethod request /= methodGet = respond (plain status405 "Method not allowed.")
-  | rawPathInfo request == "/new" =
+repositoryApplication selected repos csrfToken revisionRef request respond =
+  case parseRepoRoute (requestMethod request) (pathInfo request) of
+    PostCreateIssue -> withFormOrigin $ do
+      result <- createIssueWebMutation selected csrfToken request
+      case result of
+        Left failure -> withLiveState selected (\_ refs database leases markdown ->
+          newIssuePage repos csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
+        Right identifier -> respond $ responseLBS status303
+          [(hLocation, Text.encodeUtf8 ("/issue/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
+    PostIssueAction iid -> withFormOrigin $ do
+      result <- issueWebMutation selected csrfToken iid request
+      case result of
+        Left failure -> withLiveState selected (\_ refs database leases markdown ->
+          issuePage repos csrfToken localFingerprint repo database leases refs markdown revisionRef selectedId
+            iid (Just failure)) >>= respond
+        Right (identifier, returnTo) ->
+          let dest = case returnTo of
+                Just "/decisions" -> "/decisions?repo=" <> urlComponent selectedId
+                _ -> "/issue/" <> identifier <> "?repo=" <> urlComponent selectedId
+          in respond $ responseLBS status303 [(hLocation, Text.encodeUtf8 dest)] ""
+    PostRepoIndexing -> withFormOrigin $ do
+      formRes <- decodeBoundedFormLimit 16384 request
+      case formRes of
+        Left st -> respond (plain st "Form payload too large.")
+        Right fields
+          | not (verifyCsrf csrfToken (formField "csrf" fields)) ->
+              respond (plain status403 "Out-of-date form token; reload and try again.")
+          | otherwise -> do
+              currentCfg <- loadConversationConfig
+              let checked name = formField name fields == Just "1"
+                  nextGlobal = checked "global_enabled"
+                  nextRepoOn = checked "repo_enabled"
+                  otherDisabled = filter (/= selectedId) (convDisabledRepos currentCfg)
+                  nextDisabled = if nextRepoOn then otherDisabled else selectedId : otherDisabled
+                  nextCfg = currentCfg
+                    { convEnabled = nextGlobal
+                    , convAntigravity = checked "src_antigravity"
+                    , convCodex = checked "src_codex"
+                    , convClaude = checked "src_claude"
+                    , convT3 = checked "src_t3"
+                    , convDisabledRepos = nextDisabled
+                    }
+              saveConversationConfig nextCfg
+              when (isRepoConversationsEnabled nextCfg selectedId) $
+                withLiveState selected (\context _ _ _ _ -> forceTriggerConversationRefresh selected context)
+              respond $ responseLBS status303
+                [(hLocation, Text.encodeUtf8 ("/repo?repo=" <> urlComponent selectedId <> "&notice=saved"))] ""
+    PostRepoReindex -> withFormOrigin $ do
+      formRes <- decodeBoundedFormLimit 16384 request
+      case formRes of
+        Left st -> respond (plain st "Form payload too large.")
+        Right fields
+          | not (verifyCsrf csrfToken (formField "csrf" fields)) ->
+              respond (plain status403 "Out-of-date form token; reload and try again.")
+          | otherwise -> do
+              clearRepoFileIndex repo
+              clearRepoConversationIndex Nothing selectedId
+              withLiveState selected (\context _ _ _ _ -> do
+                forceTriggerFileIndexRefresh selected context
+                forceTriggerConversationRefresh selected context)
+              respond $ responseLBS status303
+                [(hLocation, Text.encodeUtf8 ("/repo?repo=" <> urlComponent selectedId <> "&notice=reindexing"))] ""
+    PostCreateDoc -> withFormOrigin $ do
+      result <- createDocumentWebMutation selected csrfToken request
+      case result of
+        Left failure -> withLiveState selected (\_ refs database leases markdown ->
+          newDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
+        Right identifier -> respond $ responseLBS status303
+          [(hLocation, Text.encodeUtf8 ("/doc/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
+    PostApiDocSave did -> withJsonOrigin $
+      saveDocumentApi selected csrfToken did request >>= respond
+    PostApiFileSave -> withJsonOrigin $
+      saveFileApi selected csrfToken request >>= respond
+    PostApiFileUploadImage -> withJsonOrigin $
+      uploadFileImageApi selected csrfToken selectedId request >>= respond
+    PostApiCreateIssue -> withJsonOrigin $
+      createIssueApi selected csrfToken selectedId request >>= respond
+    PostApiLinkUnlinked -> withJsonOrigin $
+      linkUnlinkedMentionApi selected csrfToken request >>= respond
+    PostApiReviewOpen -> withJsonOrigin $
+      openMarginReviewApi selected csrfToken request >>= respond
+    PostApiReviewReply rid -> withJsonOrigin $
+      replyMarginReviewApi selected csrfToken rid request >>= respond
+    PostApiReviewResolve rid -> withJsonOrigin $
+      resolveMarginReviewApi selected csrfToken rid request >>= respond
+    PostApiReviewReopen rid -> withJsonOrigin $
+      reopenMarginReviewApi selected csrfToken rid request >>= respond
+    PostApiIssueBodySave iid -> withJsonOrigin $
+      saveIssueBodyApi selected csrfToken iid request >>= respond
+    MethodNotAllowed ->
+      respond (plain status405 "Method not allowed.")
+    GetNewIssue ->
       withLiveState selected (\_ refs database leases markdown ->
         newIssuePage repos csrfToken repo database leases refs markdown revisionRef selectedId Nothing) >>= respond
-  | rawPathInfo request == "/docs/new" =
+    GetNewDoc ->
       withLiveState selected (\_ refs database leases markdown ->
         newDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId Nothing) >>= respond
-  | rawPathInfo request == "/decisions" =
+    GetDecisions ->
       withLiveState selected (\_ refs database leases markdown ->
         decisionsPage repos csrfToken repo database leases refs markdown revisionRef selectedId) >>= respond
-  | rawPathInfo request == "/health" =
+    GetHealth ->
       withLiveState selected (\_ refs database leases markdown ->
         healthPage repos repo database leases refs markdown revisionRef selectedId request) >>= respond
-  | rawPathInfo request == "/repo" =
+    GetRepo ->
       withLiveState selected (\context refs database leases markdown ->
         repoPage repos csrfToken repo context refs database leases markdown revisionRef selectedId
           (queryText "notice" request)) >>= respond
-  | rawPathInfo request == "/docs" =
+    GetDocs ->
       withLiveState selected (\_ refs database leases markdown ->
         documentsPage repos repo database leases refs markdown revisionRef selectedId request) >>= respond
-  | rawPathInfo request == "/file" =
+    GetFile ->
       withLiveState selected (\_ refs database leases markdown ->
         repositoryDocumentPage repos csrfToken repo database leases refs markdown revisionRef selectedId
           (queryText "path" request) (queryText "ref" request) (queryText "worktree" request)) >>= respond
-  | rawPathInfo request == "/api/preview" =
+    GetApiPreview ->
       withLiveState selected (\_ _ database leases markdown ->
         previewEndpoint repo database leases markdown
           (queryText "kind" request) (queryText "id" request)) >>= respond
-  | rawPathInfo request == "/api/search" =
+    GetApiSearch ->
       withLiveState selected (\_ _ database _ markdown ->
         searchEndpoint repo database markdown (queryText "q" request)) >>= respond
-  | rawPathInfo request == "/api/reviews" =
+    GetApiReviewsList ->
       withLiveState selected (\_ _ database _ _ ->
         listMarginReviewsApi database (queryText "target_kind" request) (queryText "target_id" request)) >>= respond
-  | "/api/doc/" `BS.isPrefixOf` rawPathInfo request &&
-    "/history" `BS.isSuffixOf` rawPathInfo request =
-      let raw = rawPathInfo request
-          docIdBytes = BS.take (BS.length raw - 9 - 8) (BS.drop 9 raw)
-      in withLiveState selected (\context _ _ _ _ ->
-        getDocHistoryApi repo context (Text.decodeUtf8 docIdBytes)) >>= respond
-  | "/api/doc/" `BS.isPrefixOf` rawPathInfo request =
+    GetApiDocHistory did ->
+      withLiveState selected (\context _ _ _ _ ->
+        getDocHistoryApi repo context did) >>= respond
+    GetApiDoc did ->
       withLiveState selected (\_ _ database _ _ ->
-        getDocumentApi database (decodeRoutePath 9 request)) >>= respond
-  | rawPathInfo request == "/api/file/history" =
+        getDocumentApi database did) >>= respond
+    GetApiFileHistory ->
       getFileHistoryApi repo (queryText "path" request) >>= respond
-  | rawPathInfo request == "/api/file/revision" =
+    GetApiFileRevision ->
       getFileRevisionApi repo (queryText "path" request) (queryText "sha" request) >>= respond
-  | rawPathInfo request == "/api/file/asset" =
+    GetApiFileAsset ->
       getFileAssetApi repo (queryText "path" request) >>= respond
-  | rawPathInfo request == "/api/file" =
+    GetApiFile ->
       getFileApi repo (queryText "path" request) >>= respond
-  | "/api/issue/" `BS.isPrefixOf` rawPathInfo request &&
-    "/history" `BS.isSuffixOf` rawPathInfo request =
-      let raw = rawPathInfo request
-          issueIdBytes = BS.take (BS.length raw - 11 - 8) (BS.drop 11 raw)
-      in withLiveState selected (\context _ _ _ _ ->
-        getIssueHistoryApi repo context (Text.decodeUtf8 issueIdBytes)) >>= respond
-  | "/api/issue/" `BS.isPrefixOf` rawPathInfo request =
+    GetApiIssueHistory iid ->
+      withLiveState selected (\context _ _ _ _ ->
+        getIssueHistoryApi repo context iid) >>= respond
+    GetApiIssue iid ->
       withLiveState selected (\_ _ database _ _ ->
-        getIssueApi database (decodeRoutePath 11 request)) >>= respond
-  | "/conversation/" `BS.isPrefixOf` rawPathInfo request =
+        getIssueApi database iid) >>= respond
+    GetConversation convPath ->
       withLiveState selected (\_ refs database leases markdown ->
         conversationPage repos repo database leases refs markdown revisionRef selectedId
-          (decodeRoutePath 14 request)
+          convPath
           (queryText "target_type" request)
           (queryText "target_id" request)
           (queryText "launched" request)
           (queryText "all" request == Just "1")) >>= respond
-  | rawPathInfo request == "/" = withLiveState selected (\_ refs database leases markdown ->
-      dashboard repos repo database leases refs markdown revisionRef selectedId request) >>= respond
-  | "/issue/" `BS.isPrefixOf` rawPathInfo request =
+    GetDashboard ->
+      withLiveState selected (\_ refs database leases markdown ->
+        dashboard repos repo database leases refs markdown revisionRef selectedId request) >>= respond
+    GetIssue iid ->
       withLiveState selected (\context refs database leases markdown -> do
         triggerFileIndexRefresh selected context
         triggerConversationRefresh selected context
         issuePage repos csrfToken localFingerprint repo database leases refs markdown revisionRef selectedId
-          (decodeRoutePath 7 request) Nothing) >>= respond
-  | "/doc/" `BS.isPrefixOf` rawPathInfo request =
+          iid Nothing) >>= respond
+    GetDoc did ->
       withLiveState selected (\context refs database leases markdown -> do
         triggerFileIndexRefresh selected context
         triggerConversationRefresh selected context
-        documentPage repos csrfToken repo database leases refs markdown revisionRef selectedId (decodeRoutePath 5 request)) >>= respond
-  | "/commit/" `BS.isPrefixOf` rawPathInfo request =
+        documentPage repos csrfToken repo database leases refs markdown revisionRef selectedId did) >>= respond
+    GetCommit sha ->
       withLiveState selected (\context refs database leases markdown -> do
         triggerFileIndexRefresh selected context
         triggerConversationRefresh selected context
-        commitPage repos repo database leases refs markdown revisionRef selectedId (decodeRoutePath 8 request)) >>= respond
-  | otherwise = withLiveState selected (\_ refs database leases markdown ->
-      notFoundPage repos repo database leases refs markdown revisionRef selectedId) >>= respond
+        commitPage repos repo database leases refs markdown revisionRef selectedId sha) >>= respond
+    NotFound ->
+      withLiveState selected (\_ refs database leases markdown ->
+        notFoundPage repos repo database leases refs markdown revisionRef selectedId) >>= respond
  where
   repo = watchedRepository selected
   selectedId = watchedId selected
   localFingerprint = publicIdentityFingerprint (identityPublic (watchedIdentity selected))
-  decodeRoutePath prefix = Text.decodeUtf8 . BS.drop prefix . rawPathInfo
-
-validOrigin :: Request -> Bool
-validOrigin request = case (lookup hOrigin (requestHeaders request), requestHeaderHost request) of
-  (Just origin, Just host) -> origin == "http://" <> host
-  _ -> False
-
-formField :: BS.ByteString -> Query -> Maybe Text
-formField name values = do
-  bytes <- joinMaybe (lookup name values)
-  either (const Nothing) Just (Text.decodeUtf8' bytes)
- where
-  joinMaybe (Just (Just value)) = Just value
-  joinMaybe _ = Nothing
+  withFormOrigin action =
+    if not (validOrigin request)
+      then respond (plain status403 "Invalid form origin.")
+      else action
+  withJsonOrigin action =
+    if not (validOrigin request)
+      then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+      else action
 
 parseWebTags :: Text -> [Text]
 parseWebTags raw =
@@ -1163,73 +925,79 @@ parseWebTags raw =
 createIssueWebMutation :: WatchedRepo -> Text -> Request ->
   IO (Either (Status, FormFailure) Text)
 createIssueWebMutation selected csrfToken request = do
-  body <- strictRequestBody request
-  let fields = parseQuery (LBS.toStrict body)
-      issueTitle = Text.strip (fromMaybe "" (formField "title" fields))
-      issueBody = Text.strip (fromMaybe "" (formField "body" fields))
-      rawStatus = Text.strip (fromMaybe "ready" (formField "status" fields))
-      rawTags = Text.strip (fromMaybe "" (formField "tags" fields))
-      rawDependsOn = Text.strip (fromMaybe "" (formField "depends_on" fields))
-      suppliedCsrf = formField "csrf" fields
-      failure status message = pure (Left (status, FormFailure
-        { failureAction = "create"
-        , failureActionId = ""
-        , failureBody = issueBody
-        , failureTitle = Just issueTitle
-        , failureStatus = Just rawStatus
-        , failureTags = Just rawTags
-        , failureDependsOn = Just rawDependsOn
-        , failureMessage = message
-        }))
-  if LBS.length body > 65536
-    then failure status413 "Issue submissions are limited to 64 KiB."
-    else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
-      then failure status403 "This form was out of date. Your text is kept below; submit it again."
-      else do
-        let mDep = if Text.null rawDependsOn then Nothing else Just rawDependsOn
-        applied <- tryDomain (cmdCreateIssue webLockTimeoutSeconds (watchedRepository selected)
-          (watchedIdentity selected) Nothing issueTitle issueBody rawStatus (parseWebTags rawTags) mDep False)
-        case applied of
-          Left (st, errMsg) -> failure st errMsg
-          Right (identifier, _) -> pure (Right identifier)
-
-decodeJsonBodyLimit :: FromJSON a => Int -> Request -> IO (Either (Status, Text) a)
-decodeJsonBodyLimit maxBytes request = do
-  body <- strictRequestBody request
-  if LBS.length body > fromIntegral maxBytes
-    then pure (Left (status413, "Request payload exceeds the size limit."))
-    else pure $ case eitherDecodeStrict' (LBS.toStrict body) of
-      Left err -> Left (status400, "Invalid JSON payload: " <> Text.pack err)
-      Right val -> Right val
+  formRes <- decodeBoundedFormLimit 65536 request
+  case formRes of
+    Left st -> pure (Left (st, FormFailure
+      { failureAction = "create"
+      , failureActionId = ""
+      , failureBody = ""
+      , failureTitle = Nothing
+      , failureStatus = Nothing
+      , failureTags = Nothing
+      , failureDependsOn = Nothing
+      , failureMessage = "Issue submissions are limited to 64 KiB."
+      }))
+    Right fields -> do
+      let issueTitle = Text.strip (fromMaybe "" (formField "title" fields))
+          issueBody = Text.strip (fromMaybe "" (formField "body" fields))
+          rawStatus = Text.strip (fromMaybe "ready" (formField "status" fields))
+          rawTags = Text.strip (fromMaybe "" (formField "tags" fields))
+          rawDependsOn = Text.strip (fromMaybe "" (formField "depends_on" fields))
+          suppliedCsrf = formField "csrf" fields
+          failure status message = pure (Left (status, FormFailure
+            { failureAction = "create"
+            , failureActionId = ""
+            , failureBody = issueBody
+            , failureTitle = Just issueTitle
+            , failureStatus = Just rawStatus
+            , failureTags = Just rawTags
+            , failureDependsOn = Just rawDependsOn
+            , failureMessage = message
+            }))
+      if not (verifyCsrf csrfToken suppliedCsrf)
+        then failure status403 "This form was out of date. Your text is kept below; submit it again."
+        else do
+          let mDep = if Text.null rawDependsOn then Nothing else Just rawDependsOn
+          applied <- tryDomain (cmdCreateIssue webLockTimeoutSeconds (watchedRepository selected)
+            (watchedIdentity selected) Nothing issueTitle issueBody rawStatus (parseWebTags rawTags) mDep False)
+          case applied of
+            Left (st, errMsg) -> failure st errMsg
+            Right (identifier, _) -> pure (Right identifier)
 
 createDocumentWebMutation :: WatchedRepo -> Text -> Request ->
   IO (Either (Status, DocFormFailure) Text)
 createDocumentWebMutation selected csrfToken request = do
-  body <- strictRequestBody request
-  let fields = parseQuery (LBS.toStrict body)
-      rawPath = Text.strip (fromMaybe "" (formField "path" fields))
-      rawTitle = Text.strip (fromMaybe "" (formField "title" fields))
-      rawTags = Text.strip (fromMaybe "" (formField "tags" fields))
-      rawContent = fromMaybe "" (formField "content" fields)
-      suppliedCsrf = formField "csrf" fields
-      failure status message = pure (Left (status, DocFormFailure
-        { docFailurePath = rawPath
-        , docFailureTitle = rawTitle
-        , docFailureTags = rawTags
-        , docFailureContent = rawContent
-        , docFailureMessage = message
-        }))
-  if LBS.length body > 2 * 1024 * 1024
-    then failure status413 "Document submissions are limited to 2 MiB."
-    else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
-      then failure status403 "This form was out of date. Your text is kept below; submit it again."
-      else do
-        let titleVal = if Text.null rawTitle then Nothing else Just rawTitle
-        applied <- tryDomain (cmdCreateDoc webLockTimeoutSeconds (watchedRepository selected)
-          (watchedIdentity selected) Nothing rawPath titleVal rawContent (parseWebTags rawTags))
-        case applied of
-          Left (st, errMsg) -> failure st errMsg
-          Right identifier -> pure (Right identifier)
+  formRes <- decodeBoundedFormLimit (2 * 1024 * 1024) request
+  case formRes of
+    Left st -> pure (Left (st, DocFormFailure
+      { docFailurePath = ""
+      , docFailureTitle = ""
+      , docFailureTags = ""
+      , docFailureContent = ""
+      , docFailureMessage = "Document submissions are limited to 2 MiB."
+      }))
+    Right fields -> do
+      let rawPath = Text.strip (fromMaybe "" (formField "path" fields))
+          rawTitle = Text.strip (fromMaybe "" (formField "title" fields))
+          rawTags = Text.strip (fromMaybe "" (formField "tags" fields))
+          rawContent = fromMaybe "" (formField "content" fields)
+          suppliedCsrf = formField "csrf" fields
+          failure status message = pure (Left (status, DocFormFailure
+            { docFailurePath = rawPath
+            , docFailureTitle = rawTitle
+            , docFailureTags = rawTags
+            , docFailureContent = rawContent
+            , docFailureMessage = message
+            }))
+      if not (verifyCsrf csrfToken suppliedCsrf)
+        then failure status403 "This form was out of date. Your text is kept below; submit it again."
+        else do
+          let titleVal = if Text.null rawTitle then Nothing else Just rawTitle
+          applied <- tryDomain (cmdCreateDoc webLockTimeoutSeconds (watchedRepository selected)
+            (watchedIdentity selected) Nothing rawPath titleVal rawContent (parseWebTags rawTags))
+          case applied of
+            Left (st, errMsg) -> failure st errMsg
+            Right identifier -> pure (Right identifier)
 
 getDocumentApi :: Database -> Text -> IO Response
 getDocumentApi database identifier = do
@@ -1250,7 +1018,7 @@ getDocumentApi database identifier = do
 
 saveDocumentApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 saveDocumentApi selected csrfToken identifier request = do
-  decoded <- decodeJsonBodyLimit (2 * 1024 * 1024) request
+  decoded <- decodeBoundedJsonLimit (2 * 1024 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right DocSaveRequest {..}
@@ -1298,7 +1066,7 @@ getFileApi repo requestedPath = case requestedPath >>= normalizePortablePath of
 
 saveFileApi :: WatchedRepo -> Text -> Request -> IO Response
 saveFileApi selected csrfToken request = do
-  decoded <- decodeJsonBodyLimit (2 * 1024 * 1024) request
+  decoded <- decodeBoundedJsonLimit (2 * 1024 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right FileSaveRequest {..}
@@ -1370,7 +1138,7 @@ getIssueApi database identifier = do
 
 saveIssueBodyApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 saveIssueBodyApi selected csrfToken identifier request = do
-  decoded <- decodeJsonBodyLimit (256 * 1024) request
+  decoded <- decodeBoundedJsonLimit (256 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right IssueBodySaveRequest {..}
@@ -1400,7 +1168,7 @@ saveIssueBodyApi selected csrfToken identifier request = do
 
 linkUnlinkedMentionApi :: WatchedRepo -> Text -> Request -> IO Response
 linkUnlinkedMentionApi selected csrfToken request = do
-  decoded <- decodeJsonBodyLimit (64 * 1024) request
+  decoded <- decodeBoundedJsonLimit (64 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right UnlinkedLinkRequest {..}
@@ -1449,7 +1217,7 @@ listMarginReviewsApi database maybeKind maybeId = do
 
 openMarginReviewApi :: WatchedRepo -> Text -> Request -> IO Response
 openMarginReviewApi selected csrfToken request = do
-  decoded <- decodeJsonBodyLimit (128 * 1024) request
+  decoded <- decodeBoundedJsonLimit (128 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right ReviewOpenRequest {..}
@@ -1480,7 +1248,7 @@ openMarginReviewApi selected csrfToken request = do
 
 replyMarginReviewApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 replyMarginReviewApi selected csrfToken reviewId request = do
-  decoded <- decodeJsonBodyLimit (64 * 1024) request
+  decoded <- decodeBoundedJsonLimit (64 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right ReviewReplyRequest {..}
@@ -1499,7 +1267,7 @@ replyMarginReviewApi selected csrfToken reviewId request = do
 
 resolveMarginReviewApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 resolveMarginReviewApi selected csrfToken reviewId request = do
-  decoded <- decodeJsonBodyLimit (32 * 1024) request
+  decoded <- decodeBoundedJsonLimit (32 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right ReviewResolveRequest {..}
@@ -1518,7 +1286,7 @@ resolveMarginReviewApi selected csrfToken reviewId request = do
 
 reopenMarginReviewApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 reopenMarginReviewApi selected csrfToken reviewId request = do
-  decoded <- decodeJsonBodyLimit (16 * 1024) request
+  decoded <- decodeBoundedJsonLimit (16 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right ReviewReopenRequest {..}
@@ -1537,7 +1305,7 @@ reopenMarginReviewApi selected csrfToken reviewId request = do
 
 createIssueApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 createIssueApi selected csrfToken repositoryId request = do
-  decoded <- decodeJsonBodyLimit (128 * 1024) request
+  decoded <- decodeBoundedJsonLimit (128 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right IssueCreateApiRequest {..}
@@ -1653,7 +1421,7 @@ getFileHistoryApi repo requestedPath = case requestedPath >>= normalizePortableP
     | not (isRepoMarkdownPath path) ->
         pure (jsonResponse status400 (object ["error" .= ("Only repository Markdown files support revision history." :: Text)]))
     | otherwise -> do
-        logRes <- tryIOError (gitText repo ["log", "-n", "30", "--format=%H\x1f%aI\x1f%an\x1f%s", "--", Text.unpack path])
+        logRes <- tryGitOrIO (gitText repo ["log", "-n", "30", "--format=%H\x1f%aI\x1f%an\x1f%s", "--", Text.unpack path])
         let revisions = case logRes of
               Left _ -> []
               Right out -> concatMap parseLogLine (Text.lines out)
@@ -1772,7 +1540,7 @@ computeRelativePortablePath fromDocPath toRepoPath =
 
 uploadFileImageApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 uploadFileImageApi selected csrfToken repositoryId request = do
-  decoded <- decodeJsonBodyLimit (7 * 1024 * 1024) request
+  decoded <- decodeBoundedJsonLimit (7 * 1024 * 1024) request
   case decoded of
     Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
     Right ImageUploadRequest {..}
@@ -2185,87 +1953,102 @@ queryUnlinkedMentions database repositoryId (targetKind, targetId, targetTitle, 
             ]
       pure (take 8 (docHits <> issueHits))
 
-issueWebMutation :: WatchedRepo -> Text -> Request ->
+issueWebMutation :: WatchedRepo -> Text -> Text -> Request ->
   IO (Either (Status, FormFailure) (Text, Maybe Text))
-issueWebMutation selected csrfToken request = do
-  body <- strictRequestBody request
-  let fields = parseQuery (LBS.toStrict body)
-      identifier = Text.decodeUtf8 (BS.drop 7 (rawPathInfo request))
-      commentBody = Text.strip (fromMaybe "" (formField "body" fields))
-      rawAction = formField "action" fields
-      markReady = formField "mark_ready" fields == Just "1"
-      action = case rawAction of
-        Just "comment" | markReady -> Just "answer"
-        other -> other
-      actionId = Text.strip (fromMaybe "" (formField "action_id" fields))
-      suppliedCsrf = formField "csrf" fields
-      returnTo = mfilter (`elem` ["/decisions"]) (Text.strip <$> formField "return_to" fields)
-      failure status message = pure (Left (status, FormFailure
-        { failureAction = fromMaybe "comment" action
-        , failureActionId = actionId
-        , failureBody = commentBody
-        , failureTitle = formField "title" fields
-        , failureStatus = formField "status" fields
-        , failureTags = formField "tags" fields
-        , failureDependsOn = Nothing
-        , failureMessage = message
-        }))
-      outdated = "This page was out of date. Your text is kept below; submit it again."
-      runAction cmdAct = do
-        applied <- tryDomain (cmdIssueAction webLockTimeoutSeconds
-          (watchedRepository selected) (watchedIdentity selected) identifier cmdAct)
-        case applied of
-          Right () -> do
-            case cmdAct of
-              ActReleaseClaim _ -> invalidateRepositoryWatch (watchedFiles selected) False
-              _ -> pure ()
-            pure (Right (identifier, returnTo))
-          Left (st, errMsg) -> failure st errMsg
-  if LBS.length body > 65536
-    then failure status413 "Responses are limited to 64 KiB."
-    else if maybe True (not . constantTimeEquals (Text.encodeUtf8 csrfToken) . Text.encodeUtf8) suppliedCsrf
-      then failure status403 outdated
-      else case action of
-        Just "release_claim" ->
-          runAction (ActReleaseClaim (fromMaybe "" (formField "agent_id" fields)))
-        Just "unarchive" ->
-          runAction ActUnarchive
-        Just "comment" ->
-          if not (validActionId actionId)
-            then failure status400 outdated
-            else runAction (ActComment actionId commentBody)
-        Just "reject" ->
-          if not (validActionId actionId)
-            then failure status400 outdated
-            else runAction (ActReject actionId commentBody)
-        Just "answer" ->
-          if not (validActionId actionId)
-            then failure status400 outdated
-            else runAction (ActAnswer actionId commentBody)
-        Just "status" ->
-          runAction (ActSetStatus (Text.strip (fromMaybe "" (formField "status" fields))))
-        Just "edit" ->
-          runAction (ActEdit (fromMaybe "" (formField "title" fields)) (fromMaybe "" (formField "body" fields)))
-        Just "resolve" ->
-          let forceResolve = formField "force" fields == Just "1"
-              reason = mfilter (not . Text.null) (Text.strip <$> formField "reason" fields)
-          in runAction (ActResolve forceResolve reason)
-        Just "reopen" ->
-          runAction ActReopen
-        Just "archive" ->
-          runAction ActArchive
-        Just "tag_add" ->
-          runAction (ActTagAdd (parseWebTags (fromMaybe "" (formField "tags" fields))))
-        Just "tag_remove" ->
-          runAction (ActTagRemove (parseWebTags (fromMaybe "" (formField "tag" fields))))
-        Just "link_add" ->
-          runAction (ActLinkAdd (fromMaybe "depends-on" (formField "kind" fields))
-            (fromMaybe "" (formField "target" fields)))
-        Just "link_remove" ->
-          runAction (ActLinkRemove (fromMaybe "" (formField "kind" fields))
-            (fromMaybe "" (formField "target" fields))
-            (Text.strip (fromMaybe "out" (formField "direction" fields))))
-        _ -> failure status400 "This form was not recognized. Your text is kept below."
+issueWebMutation selected csrfToken identifier request = do
+  formRes <- decodeBoundedFormLimit 65536 request
+  case formRes of
+    Left st -> pure (Left (st, FormFailure
+      { failureAction = "comment"
+      , failureActionId = ""
+      , failureBody = ""
+      , failureTitle = Nothing
+      , failureStatus = Nothing
+      , failureTags = Nothing
+      , failureDependsOn = Nothing
+      , failureMessage = "Responses are limited to 64 KiB."
+      }))
+    Right fields -> do
+      let commentBody = Text.strip (fromMaybe "" (formField "body" fields))
+          rawAction = formField "action" fields
+          markReady = formField "mark_ready" fields == Just "1"
+          action = case rawAction of
+            Just "comment" | markReady -> Just "answer"
+            other -> other
+          actionId = Text.strip (fromMaybe "" (formField "action_id" fields))
+          suppliedCsrf = formField "csrf" fields
+          returnTo = mfilter (`elem` ["/decisions"]) (Text.strip <$> formField "return_to" fields)
+          failure status message = pure (Left (status, FormFailure
+            { failureAction = fromMaybe "comment" action
+            , failureActionId = actionId
+            , failureBody = commentBody
+            , failureTitle = formField "title" fields
+            , failureStatus = formField "status" fields
+            , failureTags = formField "tags" fields
+            , failureDependsOn = Nothing
+            , failureMessage = message
+            }))
+          outdated = "This page was out of date. Your text is kept below; submit it again."
+          runAction cmdAct = do
+            applied <- tryDomain (cmdIssueAction webLockTimeoutSeconds
+              (watchedRepository selected) (watchedIdentity selected) identifier cmdAct)
+            case applied of
+              Right () -> do
+                case cmdAct of
+                  ActReleaseClaim _ -> invalidateRepositoryWatch (watchedFiles selected) False
+                  _ -> pure ()
+                pure (Right (identifier, returnTo))
+              Left (st, errMsg) -> failure st errMsg
+      if not (verifyCsrf csrfToken suppliedCsrf)
+        then failure status403 outdated
+        else case action of
+          Just "release_claim" ->
+            runAction (ActReleaseClaim (fromMaybe "" (formField "agent_id" fields)))
+          Just "unarchive" ->
+            runAction ActUnarchive
+          Just "comment" ->
+            if not (validActionId actionId)
+              then failure status400 outdated
+              else runAction (ActComment actionId commentBody)
+          Just "reject" ->
+            if not (validActionId actionId)
+              then failure status400 outdated
+              else runAction (ActReject actionId commentBody)
+          Just "answer" ->
+            if not (validActionId actionId)
+              then failure status400 outdated
+              else runAction (ActAnswer actionId commentBody)
+          Just "status" ->
+            runAction (ActSetStatus (Text.strip (fromMaybe "" (formField "status" fields))))
+          Just "edit" ->
+            runAction (ActEdit (fromMaybe "" (formField "title" fields)) (fromMaybe "" (formField "body" fields)))
+          Just "resolve" ->
+            let forceResolve = formField "force" fields == Just "1"
+                reason = mfilter (not . Text.null) (Text.strip <$> formField "reason" fields)
+            in runAction (ActResolve forceResolve reason)
+          Just "reopen" ->
+            runAction ActReopen
+          Just "archive" ->
+            runAction ActArchive
+          Just "tag_add" ->
+            runAction (ActTagAdd (parseWebTags (fromMaybe "" (formField "tags" fields))))
+          Just "tag_remove" ->
+            runAction (ActTagRemove (parseWebTags (fromMaybe "" (formField "tag" fields))))
+          Just "link_add" ->
+            runAction (ActLinkAdd (fromMaybe "depends-on" (formField "kind" fields))
+              (fromMaybe "" (formField "target" fields)))
+          Just "link_remove" ->
+            runAction (ActLinkRemove (fromMaybe "" (formField "kind" fields))
+              (fromMaybe "" (formField "target" fields))
+              (Text.strip (fromMaybe "out" (formField "direction" fields))))
+          _ -> failure status400 "This form was not recognized. Your text is kept below."
+
+tryGitOrIO :: IO a -> IO (Either Text a)
+tryGitOrIO action =
+  (Right <$> action) `catches`
+    [ Handler (\(err :: GremlinError) -> pure (Left (gremlinErrorMessage err)))
+    , Handler (\(problem :: IOException) -> pure (Left (Text.pack (show problem))))
+    ]
 
 tryDomain :: IO a -> IO (Either (Status, Text) a)
 tryDomain action =
@@ -2302,20 +2085,6 @@ noRepositoriesPage revisionRef repos = do
       foldMap (\watched -> "<p><a href='/select?repo=" <> urlComponent (watchedId watched) <> "'>" <>
         escape (Text.pack (repositoryRoot (watchedRepository watched))) <> "</a></p>") repos <> "</nav>") <>
     "<p>The daemon will stop after 15 minutes without an attached browser.</p></main></body></html>"
-
-touchIdle :: MVar Presence -> IO ()
-touchIdle presence = do
-  now <- getCurrentTime
-  modifyMVar_ presence $ \(Presence count _) -> pure (Presence count now)
-
-idleMonitor :: MVar Presence -> IO () -> IO ()
-idleMonitor presence close = loop
- where
-  loop = do
-    threadDelay 30000000
-    now <- getCurrentTime
-    Presence count lastDetached <- readMVar presence
-    if count == 0 && diffUTCTime now lastDetached >= 900 then close else loop
 
 revisionWatcher :: MVar (Map.Map Text WatchedRepo) -> IORef Revisions -> IO ()
 revisionWatcher registry revisionRef = do
@@ -2380,7 +2149,7 @@ revisionWatcher registry revisionRef = do
     writeIORef active (Map.insert identifier tracker current)
   reconcileDigest watched = do
     clearMarkdownInventory (watchedFiles watched)
-    result <- tryIOError (browserRevision watched)
+    result <- tryGitOrIO (browserRevision watched)
     pure (either (const "unavailable") id result)
   publish repos revisions = do
     let registryDescription = Text.intercalate "\NUL"
@@ -2393,70 +2162,6 @@ revisionWatcher registry revisionRef = do
     let revisionsWithIndexes = Map.intersectionWith
           (\revision indexRevision -> revision <> ":" <> tshow indexRevision) revisions indexRevisions
     writeIORef revisionRef (Revisions registryRevision revisionsWithIndexes)
-
-pageRevision :: IORef Revisions -> Maybe Text -> IO Text
-pageRevision revisionRef selected = do
-  Revisions registry repositories <- readIORef revisionRef
-  pure (registry <> maybe "" (\identifier -> ":" <> Map.findWithDefault "unavailable" identifier repositories) selected)
-
-daemonStatePath :: IO FilePath
-daemonStatePath = do
-  home <- gremlinHomeDirectory
-  pure (home </> ".gremlin" </> "serve" </> "daemon.json")
-
-readDaemonFile :: IO (Maybe DaemonFile)
-readDaemonFile = do
-  path <- daemonStatePath
-  exists <- doesFileExist path
-  if not exists then pure Nothing else do
-    bytes <- BS.readFile path
-    Just <$> either (ioError . userError) pure (decodeJsonStrict bytes)
-
-writeDaemonFile :: DaemonFile -> IO ()
-writeDaemonFile state = do
-  path <- daemonStatePath
-  createPrivateDirectory (takeDirectory path)
-  suffix <- Text.unpack . encodeBase64Url <$> randomBytes 8
-  let temporary = path <> ".tmp-" <> suffix
-  BS.writeFile temporary (LBS.toStrict (encode state))
-  setPrivateFile temporary
-  renameFile temporary path
-
-cleanupDaemonFile :: DaemonFile -> IO ()
-cleanupDaemonFile state = do
-  current <- readDaemonFile
-  when (current == Just state) (daemonStatePath >>= removeIfPresent)
-
-removeIfPresent :: FilePath -> IO ()
-removeIfPresent path = doesFileExist path >>= \exists -> when exists (removeFile path)
-
-createPrivateDirectory :: FilePath -> IO ()
-createPrivateDirectory path = do
-  createDirectoryIfMissing True path
-#ifndef mingw32_HOST_OS
-  setFileMode path 0o700
-#endif
-
-setPrivateFile :: FilePath -> IO ()
-#ifdef mingw32_HOST_OS
-setPrivateFile _ = pure ()
-#else
-setPrivateFile path = setFileMode path 0o600
-#endif
-
-browserUrl :: DaemonFile -> Maybe Text -> String
-browserUrl state selected = "http://127.0.0.1:" <> show (daemonPort state) <>
-  "/auth?token=" <> Text.unpack (daemonBrowserToken state) <>
-  maybe "" (\identifier -> "&repo=" <> Text.unpack (urlComponent identifier)) selected
-
-openBrowserWithFallback :: String -> IO ()
-openBrowserWithFallback url = do
-  opened <- tryIOError (openBrowser url)
-  case opened of
-    Right () -> pure ()
-    Left failure -> hPutStrLn stderr
-      ("gremlin: unable to open the browser automatically: " <> show failure <>
-       "\nOpen this URL manually: " <> url)
 
 dashboard :: [WatchedRepo] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 dashboard repos repo database leases refs markdown revisionRef repositoryId request = do
@@ -3479,40 +3184,6 @@ anchorStatusList rows = "<div class='anchor-list'>" <> foldMap anchor rows <> "<
     in "<article><header><code>" <> escape path <> "</code>" <> pill <> "</header><pre>" <>
        escape snippet <> "</pre></article>"
 
-stripDuplicateLeadingHeading :: Text -> Text -> Text
-stripDuplicateLeadingHeading pageTitle content =
-  let strippedTitle = Text.toCaseFold (Text.strip pageTitle)
-      dropLeadingBlank = dropWhile (Text.null . Text.strip)
-  in case dropLeadingBlank (Text.lines content) of
-       (first : rest)
-         | Just (_, heading) <- markdownHeading first
-         , Text.toCaseFold (Text.strip heading) == strippedTitle ->
-             Text.unlines (dropLeadingBlank rest)
-       (first : second : rest)
-         | not (startsBlock first)
-         , Just _ <- markdownSetext second
-         , Text.toCaseFold (Text.strip first) == strippedTitle ->
-             Text.unlines (dropLeadingBlank rest)
-       _ -> content
-
-extractMarkdownHeadings :: Int -> Text -> [(Int, Text, Text)]
-extractMarkdownHeadings offset input = go False (Text.lines input)
- where
-  go _ [] = []
-  go inFence (line : rest)
-    | isJust (markdownFence line) = go (not inFence) rest
-    | inFence = go True rest
-    | Just (lvl, heading) <- markdownHeading line =
-        let finalLvl = min 6 (lvl + offset)
-        in (finalLvl, heading, headingIdentifier heading) : go False rest
-    | next : more <- rest
-    , not (startsBlock line)
-    , Just lvl <- markdownSetext next =
-        let heading = Text.strip line
-            finalLvl = min 6 (lvl + offset)
-        in (finalLvl, heading, headingIdentifier heading) : go False more
-    | otherwise = go False rest
-
 documentToc :: [(Int, Text, Text)] -> Text
 documentToc headings
   | length headings < 3 = ""
@@ -3688,15 +3359,18 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
         case resolvedRef of
           Nothing -> pure (missing status404 "Revision not found"
             ("No local branch or source commit matching <code>" <> escape refParam <> "</code> was found."))
-          Just (refSpec, refLabel, refSha) -> do
-            result <- readGitMarkdownBlob repo refSpec path
+          Just ResolvedGitFileRef {..} -> do
+            result <- readGitMarkdownBlob repo rgfSpec path
             case result of
               Right content -> do
                 let inCheckout = path `elem` workspaceRepositoryMarkdown workspace0
                     checkoutLink = if inCheckout
                       then " · <a href='/file?path=" <> escape (urlComponent path) <> "'>View current checkout</a>"
                       else ""
-                    commitLink = "<a class='commit-ref-link' href='/commit/" <> escape refSha <> "'><code>" <> escape (Text.take 8 refSha) <> "</code></a>"
+                    commitLink = "<a class='commit-ref-link' href='/commit/" <> escape rgfSha <> "'><code>" <> escape (Text.take 8 rgfSha) <> "</code></a>"
+                    refLabel = case rgfKind of
+                      GitRefLocalBranch branch -> "local branch <code>" <> escape branch <> "</code>"
+                      GitRefCommit -> "commit"
                     banner = fileNotice "info"
                       ("Viewing <code>" <> escape path <> "</code> from " <> refLabel <> " (" <> commitLink <> ")" <> checkoutLink <> ".")
                 renderMarkdownDoc False "Repository file (Git revision)" path banner content
@@ -3893,10 +3567,10 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
   if not validSha
     then pure notFound
     else do
-      typeResult <- tryIOError (Text.strip <$> gitText repo ["cat-file", "-t", Text.unpack sha])
+      typeResult <- tryGitOrIO (Text.strip <$> gitText repo ["cat-file", "-t", Text.unpack sha])
       case typeResult of
         Right "commit" -> do
-          metaResult <- tryIOError $ gitText repo
+          metaResult <- tryGitOrIO $ gitText repo
             ["show", "-s", "--format=%H%n%P%n%an%n%ae%n%aI%n%s%n%b", Text.unpack sha]
           case metaResult of
             Right metaText -> case Text.lines metaText of
@@ -3908,11 +3582,11 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                     commitBacklinks <- findBacklinks database "commit" fullSha Nothing
                     commitFileMentions <- queryFileMentions repo "commit" fullSha
                     commitConvMentions <- queryConversationMentions Nothing repositoryId "commit" fullSha
-                    statResult <- tryIOError $ gitText repo
+                    statResult <- tryGitOrIO $ gitText repo
                       ["show", "--stat", "--format=", Text.unpack fullSha]
-                    patchResult <- tryIOError $ gitText repo
+                    patchResult <- tryGitOrIO $ gitText repo
                       ["show", "--format=", "--patch", Text.unpack fullSha]
-                    remoteUrl <- tryIOError (Text.strip <$> gitText repo ["remote", "get-url", "origin"])
+                    remoteUrl <- tryGitOrIO (Text.strip <$> gitText repo ["remote", "get-url", "origin"])
                     let statText = either (const "") Text.stripEnd statResult
                         rawPatch = either (const "") id patchResult
                         maxPatchChars = 256 * 1024
@@ -4176,12 +3850,12 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
 
 repositoryMarkdownFiles :: Repository -> IO [Text]
 repositoryMarkdownFiles repo = do
-  (exitCode, output, _) <- readProcessWithExitCode "git"
-    ["-C", repositoryRoot repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z"] ""
-  case exitCode of
-    ExitFailure _ -> pure []
-    ExitSuccess -> filterM available
-      (filter isRepoMarkdownPath (Text.splitOn "\0" (Text.pack output)))
+  res <- tryGitOrIO (gitBytes repo ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+  case res of
+    Left _ -> pure []
+    Right output ->
+      let paths = [p | raw <- BS.split 0 output, not (BS.null raw), Right p <- [Text.decodeUtf8' raw]]
+      in filterM available (filter isRepoMarkdownPath paths)
  where
   available path = safeRepositoryMarkdownPath repo path
 
@@ -4226,7 +3900,7 @@ safeRepositoryMarkdownPathInRoot = safeRepoMarkdownInRoot
 
 listLinkedWorktrees :: Repository -> IO [LinkedWorktree]
 listLinkedWorktrees repo = do
-  res <- tryIOError (gitText repo ["worktree", "list", "--porcelain"])
+  res <- tryGitOrIO (gitText repo ["worktree", "list", "--porcelain"])
   case res of
     Left _ -> pure []
     Right output -> do
@@ -4271,7 +3945,7 @@ listLinkedWorktrees repo = do
 
 listLocalBranches :: Repository -> IO [(Text, Text)]
 listLocalBranches repo = do
-  res <- tryIOError (gitText repo ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(objectname)", "refs/heads/"])
+  res <- tryGitOrIO (gitText repo ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(objectname)", "refs/heads/"])
   pure $ case res of
     Left _ -> []
     Right out ->
@@ -4284,14 +3958,14 @@ listLocalBranches repo = do
 findPathInLocalBranches :: Repository -> Text -> IO [(Text, Text)]
 findPathInLocalBranches repo normPath = do
   branches <- listLocalBranches repo
-  curBranchRes <- tryIOError (Text.strip <$> gitText repo ["symbolic-ref", "--short", "HEAD"])
+  curBranchRes <- tryGitOrIO (Text.strip <$> gitText repo ["symbolic-ref", "--short", "HEAD"])
   let curBranch = either (const Nothing) (\b -> if Text.null b then Nothing else Just b) curBranchRes
       otherBranches = filter (\(b, _) -> Just b /= curBranch) branches
   if null otherBranches
     then pure []
     else do
       let specs = ["refs/heads/" <> b <> ":" <> normPath | (b, _) <- otherBranches]
-      checkRes <- tryIOError (gitTextInput repo ["cat-file", "--batch-check"] (Text.encodeUtf8 (Text.unlines specs)))
+      checkRes <- tryGitOrIO (gitTextInput repo ["cat-file", "--batch-check"] (Text.encodeUtf8 (Text.unlines specs)))
       pure $ case checkRes of
         Left _ -> []
         Right out ->
@@ -4302,13 +3976,13 @@ findPathInLocalBranches repo normPath = do
 
 findPathInGitHistory :: Repository -> Text -> IO (Maybe GitFileHistory)
 findPathInGitHistory repo normPath = do
-  logRes <- tryIOError (gitText repo ["log", "-n", "1", "--format=%H%x09%P%x09%aI%x09%s", "--", Text.unpack normPath])
+  logRes <- tryGitOrIO (gitText repo ["log", "-n", "1", "--format=%H%x09%P%x09%aI%x09%s", "--", Text.unpack normPath])
   case logRes of
     Left _ -> pure Nothing
     Right out -> case Text.lines out of
       (line : _) -> case Text.splitOn "\t" line of
         [sha, parentsText, date, subject] | Text.length sha == 40 -> do
-          statusRes <- tryIOError (gitText repo ["show", "--name-status", "--find-renames", "--format=", Text.unpack sha])
+          statusRes <- tryGitOrIO (gitText repo ["show", "--name-status", "--find-renames", "--format=", Text.unpack sha])
           let statusLines = either (const []) Text.lines statusRes
               renameTarget = listToMaybe
                 [ newP
@@ -4336,10 +4010,22 @@ findPathInGitHistory repo normPath = do
 
 gitObjectIsBlob :: Repository -> Text -> IO Bool
 gitObjectIsBlob repo spec = do
-  res <- tryIOError (Text.strip <$> gitText repo ["cat-file", "-t", Text.unpack spec])
+  res <- tryGitOrIO (Text.strip <$> gitText repo ["cat-file", "-t", Text.unpack spec])
   pure (res == Right "blob")
 
-validateGitFileRef :: Repository -> Text -> IO (Maybe (Text, Text, Text))
+data GitRefKind
+  = GitRefLocalBranch !Text
+  | GitRefCommit
+  deriving stock (Eq, Show)
+
+data ResolvedGitFileRef = ResolvedGitFileRef
+  { rgfSpec :: !Text
+  , rgfKind :: !GitRefKind
+  , rgfSha :: !Text
+  }
+  deriving stock (Eq, Show)
+
+validateGitFileRef :: Repository -> Text -> IO (Maybe ResolvedGitFileRef)
 validateGitFileRef repo rawRef
   | Text.null rawRef || "-" `Text.isPrefixOf` rawRef || Text.any isSpace rawRef ||
     "refs/gremlin/" `Text.isPrefixOf` rawRef || ".." `Text.isInfixOf` rawRef || "@{" `Text.isInfixOf` rawRef =
@@ -4347,7 +4033,7 @@ validateGitFileRef repo rawRef
   | otherwise = do
       branches <- listLocalBranches repo
       case lookup rawRef branches of
-        Just sha -> pure (Just ("refs/heads/" <> rawRef, "local branch <code>" <> escape rawRef <> "</code>", sha))
+        Just sha -> pure (Just (ResolvedGitFileRef ("refs/heads/" <> rawRef) (GitRefLocalBranch rawRef) sha))
         Nothing ->
           let lower = Text.toLower rawRef
           in if Text.length lower >= 7 && Text.length lower <= 40 && Text.all isLowerHexChar lower
@@ -4355,14 +4041,14 @@ validateGitFileRef repo rawRef
                  summaries <- resolveCommitSummaries repo [lower]
                  case Map.lookup lower summaries of
                    Just CommitSummary {..} ->
-                     pure (Just (commitFullSha, "commit", commitFullSha))
+                     pure (Just (ResolvedGitFileRef commitFullSha GitRefCommit commitFullSha))
                    Nothing -> pure Nothing
                else pure Nothing
 
 readGitMarkdownBlob :: Repository -> Text -> Text -> IO (Either Text Text)
 readGitMarkdownBlob repo refSpec normPath = do
   let spec = Text.unpack (refSpec <> ":" <> normPath)
-  sizeRes <- tryIOError (Text.strip <$> gitText repo ["cat-file", "-s", spec])
+  sizeRes <- tryGitOrIO (Text.strip <$> gitText repo ["cat-file", "-s", spec])
   case sizeRes of
     Left _ -> pure (Left "File does not exist at this Git revision.")
     Right sizeText -> case readMaybe (Text.unpack sizeText) :: Maybe Integer of
@@ -4370,30 +4056,12 @@ readGitMarkdownBlob repo refSpec normPath = do
       Just size | size > maxMarkdownBytes ->
         pure (Left "Repository Markdown files larger than 2 MiB are not rendered.")
       Just _ -> do
-        bytesRes <- readGitBytes repo ["cat-file", "blob", spec]
+        bytesRes <- tryGitOrIO (gitBytes repo ["cat-file", "blob", spec])
         pure $ case bytesRes of
-          Left err -> Left err
+          Left _ -> Left "Could not read file from Git."
           Right bytes -> either (const (Left "Repository Markdown must be UTF-8.")) Right (Text.decodeUtf8' bytes)
  where
   maxMarkdownBytes = 2 * 1024 * 1024
-
-readGitBytes :: Repository -> [String] -> IO (Either Text BS.ByteString)
-readGitBytes repo args = do
-  res <- tryIOError $ do
-    let config = (proc "git" args)
-          { cwd = Just (repositoryRoot repo)
-          , std_out = CreatePipe
-          , std_err = CreatePipe
-          }
-    (_, Just outHandle, Just errHandle, processHandle) <- createProcess config
-    outBytes <- BS.hGetContents outHandle
-    _ <- BS.hGetContents errHandle
-    code <- waitForProcess processHandle
-    pure (code, outBytes)
-  pure $ case res of
-    Left err -> Left (Text.pack (show err))
-    Right (ExitSuccess, bytes) -> Right bytes
-    Right (ExitFailure _, _) -> Left "Could not read file from Git."
 
 previewEndpoint :: Repository -> Database -> [Lease] -> [Text] -> Maybe Text -> Maybe Text -> IO Response
 previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKind, mfilter (not . Text.null) (Text.strip <$> maybeId)) of
@@ -4462,7 +4130,7 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
     if Text.length sha < 7 || Text.length sha > 40 || not (Text.all isHexDigit sha)
       then pure (jsonResponse status404 (object ["error" .= ("not_found" :: Text)]))
       else do
-        metaRes <- tryIOError $ gitText repo
+        metaRes <- tryGitOrIO $ gitText repo
           ["show", "-s", "--format=%H%n%an%n%ae%n%aI%n%s%n%b", Text.unpack sha]
         case metaRes of
           Right out -> case Text.lines out of
@@ -4576,8 +4244,33 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
 
   _ -> pure (jsonResponse status400 (object ["error" .= ("invalid_preview_request" :: Text)]))
 
+data IssueBacklinkOrigin = IssueBacklinkOrigin
+  { originInDescription :: !Bool
+  , originCommentCount :: !Int
+  , originCreationCommit :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+issueBacklinkOriginText :: IssueBacklinkOrigin -> Text
+issueBacklinkOriginText IssueBacklinkOrigin {..} =
+  Text.intercalate " & " $
+    [ "description" | originInDescription ] <>
+    [ if originCommentCount == 1 then "comment" else tshow originCommentCount <> " comments" | originCommentCount > 0 ] <>
+    [ "creation commit" | originCreationCommit ]
+
+issueBacklinkHref :: Text -> IssueBacklinkOrigin -> Text
+issueBacklinkHref blIssueId IssueBacklinkOrigin {..} =
+  if originCommentCount > 0 && not originInDescription
+    then "/issue/" <> urlComponent blIssueId <> "#comments"
+    else "/issue/" <> urlComponent blIssueId
+
+issueBacklinkWherePhrase :: IssueBacklinkOrigin -> Text
+issueBacklinkWherePhrase origin@IssueBacklinkOrigin {..}
+  | originCreationCommit && not originInDescription && originCommentCount == 0 = "created at commit"
+  | otherwise = "in " <> issueBacklinkOriginText origin
+
 data BacklinkItem
-  = IssueBacklink !Text !Text !Text !Bool !Text !Text !Text
+  = IssueBacklink !Text !Text !Text !Bool !IssueBacklinkOrigin !Text !Text
   | DocBacklink !Text !Text !Text !Text !Text !Text
   deriving stock (Eq, Show)
 
@@ -4654,14 +4347,8 @@ findBacklinks database targetKind targetId maybeDocPath = do
             in Map.insertWith (\_ old -> combine old) iid initial acc
           mergeCreation acc _ = acc
           mergedIssues = foldl' mergeCreation (foldl' mergeComment bodyHits commentRows) creationCommitRows
-          whereLabel hasB cCnt hasCreation =
-            let parts =
-                  [ "description" | hasB ] <>
-                  [ if cCnt == 1 then "comment" else tshow cCnt <> " comments" | cCnt > 0 ] <>
-                  [ "creation commit" | hasCreation ]
-            in Text.intercalate " & " parts
           issueBacklinks =
-            [ IssueBacklink iid title st archived (whereLabel hasB cCnt hasC) snip upd
+            [ IssueBacklink iid title st archived (IssueBacklinkOrigin hasB cCnt hasC) snip upd
             | (iid, (title, st, archived, hasB, cCnt, hasC, snip, upd)) <- Map.toList mergedIssues
             ]
 
@@ -4792,12 +4479,10 @@ backlinksSection targetType targetId items fileMentions convMentions =
      "<h2>Mentioned in <b>" <> tshow total <> "</b></h2>" <>
      gremlinList <> fileList <> convList <> "</section>"
  where
-  renderBacklink (IssueBacklink blIssueId blIssueTitle blIssueStatus blIssueArchived blWhere blSnippet blUpdatedAt) =
-    let href = if "comment" `Text.isInfixOf` blWhere && not ("description" `Text.isPrefixOf` blWhere)
-          then "/issue/" <> urlComponent blIssueId <> "#comments"
-          else "/issue/" <> urlComponent blIssueId
+  renderBacklink (IssueBacklink blIssueId blIssueTitle blIssueStatus blIssueArchived blOrigin blSnippet blUpdatedAt) =
+    let href = issueBacklinkHref blIssueId blOrigin
         archBadge = if blIssueArchived then "<span class='status status-archived'>Archived</span>" else ""
-        whereTxt = if blWhere == "creation commit" then "created at commit" else "in " <> blWhere
+        whereTxt = issueBacklinkWherePhrase blOrigin
     in "<li class='backlink-item'><div class='backlink-top'><a class='backlink-link' href='" <> escape href <> "'>" <>
        statusBadge blIssueStatus <> archBadge <> "<strong>" <> escape blIssueTitle <> "</strong></a>" <>
        "<span class='backlink-meta'><code>" <> escape (Text.take 8 blIssueId) <> "</code> · " <>
@@ -5469,22 +5154,6 @@ summarize compact =
       clipped = if Text.null wholeWords then prefix else wholeWords
   in if Text.length compact > 220 then clipped <> "…" else compact
 
--- Card summaries show the words, not the Markdown syntax: render, then drop
--- the tags. The renderer escapes every literal '<', so each one starts a tag.
-markdownPlainText :: Text -> Text
-markdownPlainText = Text.unwords . Text.words . unescapeHtml . stripTags . renderMarkdown
- where
-  stripTags value = case Text.breakOn "<" value of
-    (before, rest)
-      | Text.null rest -> before
-      | otherwise ->
-          let (tag, after) = Text.breakOn ">" rest
-              name = Text.takeWhile isAlphaNum (Text.dropWhile (== '/') (Text.drop 1 tag))
-              separator = if name `elem` ["a", "code", "del", "em", "span", "strong"] then "" else " "
-          in before <> separator <> stripTags (Text.drop 1 after)
-  unescapeHtml = Text.replace "&amp;" "&" . Text.replace "&#39;" "'" . Text.replace "&quot;" "\"" .
-    Text.replace "&gt;" ">" . Text.replace "&lt;" "<"
-
 tagCloud :: IssueView -> IssueFilters -> [[SqlValue]] -> Text
 tagCloud _ _ [] = "<p class='empty compact'>No tags on open work.</p>"
 tagCloud issueView filters rows =
@@ -5805,817 +5474,9 @@ lastPathPart path = case reverse (pathParts path) of
   value : _ -> value
   [] -> path
 
-renderMarkdown :: Text -> Text
-renderMarkdown = renderMarkdownWith defaultMarkdownLink
-
-data RefTarget
-  = IssueRef !Text !Text
-  | DocRef !Text !Text !Text
-  deriving stock (Eq, Show)
-
-data CommitSummary = CommitSummary
-  { commitFullSha :: !Text
-  , commitSubject :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data MarkdownLinkResolver = MarkdownLinkResolver
-  { mdLink :: !(Text -> Maybe Text)
-  , mdMissingFileLink :: !(Text -> Maybe (Text, Text))
-  , mdImageSrc :: !(Text -> Maybe Text)
-  , mdRefPrefixes :: !(Map.Map Text RefTarget)
-  , mdDocPaths :: !(Map.Map Text (Text, Text))
-  , mdRepoMarkdown :: !(Set.Set Text)
-  , mdCommits :: !(Map.Map Text CommitSummary)
-  , mdAutolinks :: !Bool
-  }
-
-data MarkdownFence = MarkdownFence !Char !Int !Text
-
-data MarkdownListKind = UnorderedList | OrderedList
-  deriving stock (Eq)
-
-data MarkdownListMarker = MarkdownListMarker
-  { listKind :: !MarkdownListKind
-  , listIndent :: !Int
-  , listContentIndent :: !Int
-  , listStart :: !Int
-  , listBody :: !Text
-  }
-
-data TableAlignment = AlignDefault | AlignLeft | AlignCenter | AlignRight
-
 renderWorkspaceMarkdownAt :: Int -> Workspace -> Maybe Text -> Text -> Text
 renderWorkspaceMarkdownAt headingOffset workspace basePath =
   renderMarkdownWithOffset headingOffset (workspaceMarkdownLink workspace basePath)
-
-renderMarkdownWith :: MarkdownLinkResolver -> Text -> Text
-renderMarkdownWith = renderMarkdownWithOffset 0
-
-renderMarkdownWithOffset :: Int -> MarkdownLinkResolver -> Text -> Text
-renderMarkdownWithOffset headingOffset resolve input = LazyText.toStrict . Builder.toLazyText $
-  renderBlocks headingOffset resolve (Text.lines input)
-
-renderBlocks :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderBlocks _ _ [] = mempty
-renderBlocks offset resolve (line : rest)
-  | Text.null (Text.strip line) = renderBlocks offset resolve rest
-  | Just fence <- markdownFence line =
-      let (codeLines, remaining) = break (closesFence fence) rest
-          afterFence = case remaining of [] -> []; _ : more -> more
-          MarkdownFence _ _ info = fence
-          language = Text.takeWhile (not . isSpace) (Text.strip info)
-          languageAttr = if Text.null language then mempty else
-            textBuilder " data-language='" <> escapedBuilder language <> textBuilder "'"
-      in textBuilder "<pre><code" <> languageAttr <> textBuilder ">" <>
-         escapedBuilder (Text.intercalate "\n" codeLines) <>
-         textBuilder "</code></pre>" <> renderBlocks offset resolve afterFence
-  | Just (level, heading) <- markdownHeading line =
-      headingBuilder resolve (min 6 (level + offset)) heading <> renderBlocks offset resolve rest
-  | next : more <- rest
-  , not (startsBlock line)
-  , Just level <- markdownSetext next =
-      headingBuilder resolve (min 6 (level + offset)) (Text.strip line) <> renderBlocks offset resolve more
-  | delimiter : more <- rest
-  , Just headings <- markdownTableRow line
-  , Just alignments <- markdownTableDelimiter delimiter
-  , length headings == length alignments =
-      let (bodyLines, remaining) = span (maybe False (const True) . markdownTableRow) more
-          bodyRows = [cells | Just cells <- map markdownTableRow bodyLines]
-      in renderTable resolve headings alignments bodyRows <> renderBlocks offset resolve remaining
-  | isRule line = textBuilder "<hr>" <> renderBlocks offset resolve rest
-  | isBlockquote line =
-      let (quoted, remaining) = span isBlockquote (line : rest)
-      in renderBlockquoteOrCallout offset resolve (map unquoteLine quoted) <>
-         renderBlocks offset resolve remaining
-  | Just marker <- markdownListMarker line
-  , listIndent marker <= 3 =
-      let (items, remaining) = collectListItems marker rest
-      in renderList offset resolve marker items <> renderBlocks offset resolve remaining
-  | isIndentedCode line =
-      let (codeLines, remaining) = span
-            (\candidate -> Text.null (Text.strip candidate) || isIndentedCode candidate)
-            (line : rest)
-      in textBuilder "<pre><code>" <>
-         escapedBuilder (Text.intercalate "\n" (map dropCodeIndent codeLines)) <>
-         textBuilder "</code></pre>" <> renderBlocks offset resolve remaining
-  | otherwise =
-      let (paragraph, remaining) = span (not . startsBlock) (line : rest)
-      in textBuilder "<p>" <> renderInlineBuilder resolve True (paragraphText paragraph) <>
-         textBuilder "</p>" <> renderBlocks offset resolve remaining
-
-headingBuilder :: MarkdownLinkResolver -> Int -> Text -> Builder.Builder
-headingBuilder resolve level heading =
-  let tag = tshow level
-      identifier = headingIdentifier heading
-  in textBuilder "<h" <> textBuilder tag <> textBuilder " id='" <>
-     escapedBuilder identifier <> textBuilder "'>" <>
-     renderInlineBuilder resolve True heading <> textBuilder "</h" <> textBuilder tag <>
-     textBuilder ">"
-
-parseCalloutHeader :: Text -> Maybe (Text, Text, Text, Maybe Bool, Text)
-parseCalloutHeader raw =
-  let trimmed = Text.strip raw
-  in case Text.stripPrefix "[!" trimmed of
-    Nothing -> Nothing
-    Just afterOpen -> case Text.breakOn "]" afterOpen of
-      (rawKind, rest)
-        | not (Text.null rest) ->
-            let kindKey = Text.toLower (Text.strip rawKind)
-                afterClose = Text.drop 1 rest
-                (foldState, afterFold) = case Text.uncons afterClose of
-                  Just ('+', r) -> (Just True, r)
-                  Just ('-', r) -> (Just False, r)
-                  _ -> (Nothing, afterClose)
-                customTitle = Text.strip afterFold
-            in case kindKey of
-              "note" -> Just ("note", "Note", "ⓘ", foldState, if Text.null customTitle then "Note" else customTitle)
-              "tip" -> Just ("tip", "Tip", "✦", foldState, if Text.null customTitle then "Tip" else customTitle)
-              "warning" -> Just ("warning", "Warning", "▲", foldState, if Text.null customTitle then "Warning" else customTitle)
-              "important" -> Just ("important", "Important", "◆", foldState, if Text.null customTitle then "Important" else customTitle)
-              "caution" -> Just ("caution", "Caution", "⊘", foldState, if Text.null customTitle then "Caution" else customTitle)
-              _ -> Nothing
-      _ -> Nothing
-
-renderBlockquoteOrCallout :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderBlockquoteOrCallout offset resolve innerLines = case innerLines of
-  (firstLine : bodyLines)
-    | Just (kindClass, _, icon, foldState, titleText) <- parseCalloutHeader firstLine ->
-        let bodyHtml = if null bodyLines then mempty else renderBlocks offset resolve bodyLines
-            titleHtml = "<span class='callout-icon' aria-hidden='true'>" <> icon <> "</span><span>" <>
-              escape titleText <> "</span>"
-        in case foldState of
-          Just isOpen ->
-            textBuilder ("<details class='callout callout-" <> kindClass <> "'" <> (if isOpen then " open" else "") <>
-              "><summary class='callout-title'>" <> titleHtml <> "</summary><div class='callout-body'>") <>
-            bodyHtml <> textBuilder "</div></details>"
-          Nothing ->
-            textBuilder ("<aside class='callout callout-" <> kindClass <> "'><p class='callout-title'>" <>
-              titleHtml <> "</p><div class='callout-body'>") <>
-            bodyHtml <> textBuilder "</div></aside>"
-  _ ->
-    textBuilder "<blockquote>" <> renderBlocks offset resolve innerLines <> textBuilder "</blockquote>"
-
--- CommonMark line endings: a plain newline is a soft break, rendered as
--- whitespace. Two trailing spaces become the equivalent backslash hard break,
--- which the inline renderer emits as <br>. A paragraph's last line has none.
-paragraphText :: [Text] -> Text
-paragraphText lines' = Text.intercalate "\n" (zipWith paragraphLine [1 :: Int ..] lines')
- where
-  count = length lines'
-  paragraphLine index line
-    | index < count && "  " `Text.isSuffixOf` line = Text.strip line <> "\\"
-    | otherwise = Text.strip line
-
-markdownTableDelimiter :: Text -> Maybe [TableAlignment]
-markdownTableDelimiter line = do
-  cells <- markdownTableRow line
-  traverse tableAlignment cells
-
-tableAlignment :: Text -> Maybe TableAlignment
-tableAlignment cell =
-  let stripped = Text.strip cell
-      left = ":" `Text.isPrefixOf` stripped
-      right = ":" `Text.isSuffixOf` stripped
-      withoutLeft = if left then Text.drop 1 stripped else stripped
-      hyphens = if right then Text.dropEnd 1 withoutLeft else withoutLeft
-  in if Text.length hyphens >= 3 && Text.all (== '-') hyphens
-      then Just $ case (left, right) of
-        (True, True) -> AlignCenter
-        (True, False) -> AlignLeft
-        (False, True) -> AlignRight
-        (False, False) -> AlignDefault
-      else Nothing
-
-markdownTableRow :: Text -> Maybe [Text]
-markdownTableRow raw =
-  let (foundPipe, rawCells) = splitCells False [] [] 0 (Text.unpack (Text.strip raw))
-      cells = trimOuterCells (map (Text.strip . Text.pack . reverse) (reverse rawCells))
-  in if foundPipe && not (null cells) then Just cells else Nothing
- where
-  splitCells found completed current _ [] = (found, current : completed)
-  splitCells found completed current codeTicks ('\\' : character : remaining) =
-    splitCells found completed (character : '\\' : current) codeTicks remaining
-  splitCells found completed current codeTicks ('`' : remaining) =
-    let (moreTicks, afterTicks) = span (== '`') remaining
-        count = 1 + length moreTicks
-        nextCodeTicks
-          | codeTicks == 0 = count
-          | codeTicks == count = 0
-          | otherwise = codeTicks
-    in splitCells found completed (replicate count '`' <> current) nextCodeTicks afterTicks
-  splitCells _ completed current 0 ('|' : remaining) =
-    splitCells True (current : completed) [] 0 remaining
-  splitCells found completed current codeTicks (character : remaining) =
-    splitCells found completed (character : current) codeTicks remaining
-  trimOuterCells cells =
-    let withoutLeading = case cells of
-          first : remaining | Text.null first -> remaining
-          _ -> cells
-    in case reverse withoutLeading of
-        lastCell : remaining | Text.null lastCell -> reverse remaining
-        _ -> withoutLeading
-
-renderTable :: MarkdownLinkResolver -> [Text] -> [TableAlignment] -> [[Text]] -> Builder.Builder
-renderTable resolve headings alignments rows =
-  textBuilder "<div class='table-scroll'><table><thead><tr>" <>
-  foldMap (uncurry (renderTableCell resolve "th")) (zip alignments headings) <>
-  textBuilder "</tr></thead>" <>
-  (if null rows then mempty else textBuilder "<tbody>" <>
-    foldMap renderRow rows <> textBuilder "</tbody>") <>
-  textBuilder "</table></div>"
- where
-  columnCount = length headings
-  renderRow cells = textBuilder "<tr>" <>
-    foldMap (uncurry (renderTableCell resolve "td"))
-      (zip alignments (take columnCount (cells <> repeat ""))) <>
-    textBuilder "</tr>"
-
-renderTableCell :: MarkdownLinkResolver -> Text -> TableAlignment -> Text -> Builder.Builder
-renderTableCell resolve element alignment content =
-  textBuilder "<" <> textBuilder element <> alignmentClass alignment <> textBuilder ">" <>
-  renderInlineBuilder resolve (Text.isInfixOf "](" content) content <>
-  textBuilder "</" <> textBuilder element <> textBuilder ">"
-
-alignmentClass :: TableAlignment -> Builder.Builder
-alignmentClass alignment = case alignment of
-  AlignDefault -> mempty
-  AlignLeft -> textBuilder " class='align-left'"
-  AlignCenter -> textBuilder " class='align-center'"
-  AlignRight -> textBuilder " class='align-right'"
-
-markdownFence :: Text -> Maybe MarkdownFence
-markdownFence line = case Text.uncons stripped of
-  Just (marker, _) | indent <= 3 && marker `elem` ['`', '~'] ->
-    let marks = Text.takeWhile (== marker) stripped
-        count = Text.length marks
-        info = Text.drop count stripped
-    in if count >= 3 && (marker /= '`' || not (Text.any (== '`') info))
-        then Just (MarkdownFence marker count info) else Nothing
-  _ -> Nothing
- where
-  indent = leadingSpaces line
-  stripped = Text.drop indent line
-
-closesFence :: MarkdownFence -> Text -> Bool
-closesFence (MarkdownFence marker count _) line =
-  let indent = leadingSpaces line
-      stripped = Text.drop indent line
-      marks = Text.takeWhile (== marker) stripped
-  in indent <= 3 && Text.length marks >= count &&
-    Text.all isSpace (Text.drop (Text.length marks) stripped)
-
-markdownHeading :: Text -> Maybe (Int, Text)
-markdownHeading line =
-  let indent = leadingSpaces line
-      stripped = Text.drop indent line
-      marks = Text.takeWhile (== '#') stripped
-      remainder = Text.drop (Text.length marks) stripped
-      level = Text.length marks
-      heading = trimClosingHeadingMarks (Text.strip remainder)
-  in if indent <= 3 && level >= 1 && level <= 6 &&
-      (Text.null remainder || maybe False isSpace (fst <$> Text.uncons remainder))
-      then Just (level, heading) else Nothing
-
-trimClosingHeadingMarks :: Text -> Text
-trimClosingHeadingMarks value =
-  let stripped = Text.stripEnd value
-      withoutMarks = Text.dropWhileEnd (== '#') stripped
-  in if Text.length withoutMarks < Text.length stripped &&
-      maybe False isSpace (snd <$> Text.unsnoc withoutMarks)
-      then Text.stripEnd withoutMarks else stripped
-
-markdownSetext :: Text -> Maybe Int
-markdownSetext line =
-  let stripped = Text.strip line
-  in if not (Text.null stripped) && Text.all (== '=') stripped then Just 1
-     else if Text.length stripped >= 2 && Text.all (== '-') stripped then Just 2
-     else Nothing
-
-startsBlock :: Text -> Bool
-startsBlock line = Text.null (Text.strip line) ||
-  maybe False (const True) (markdownFence line) ||
-  maybe False (const True) (markdownHeading line) || isRule line || isBullet line ||
-  isOrdered line || isBlockquote line || isIndentedCode line
-
-isRule :: Text -> Bool
-isRule line = Text.strip line `elem` ["---", "***", "___"]
-
-isBullet :: Text -> Bool
-isBullet line = maybe False ((== UnorderedList) . listKind) (markdownListMarker line)
-
-isOrdered :: Text -> Bool
-isOrdered line = maybe False ((== OrderedList) . listKind) (markdownListMarker line)
-
-markdownListMarker :: Text -> Maybe MarkdownListMarker
-markdownListMarker line =
-  let indent = leadingSpaces line
-      stripped = Text.drop indent line
-      markerBody kind markerWidth start body = Just MarkdownListMarker
-        { listKind = kind
-        , listIndent = indent
-        , listContentIndent = indent + markerWidth
-        , listStart = start
-        , listBody = Text.dropWhile isSpace body
-        }
-  in case Text.uncons stripped of
-      Just (marker, afterMarker) | marker `elem` ['-', '*', '+'] &&
-        (Text.null afterMarker || maybe False isSpace (fst <$> Text.uncons afterMarker)) ->
-          markerBody UnorderedList 2 1 afterMarker
-      _ ->
-        let digits = Text.takeWhile isDigit stripped
-            suffix = Text.drop (Text.length digits) stripped
-        in case Text.uncons suffix of
-            Just (delimiter, afterDelimiter)
-              | not (Text.null digits)
-              , Text.length digits <= 9
-              , delimiter `elem` ['.', ')']
-              , Text.null afterDelimiter || maybe False isSpace (fst <$> Text.uncons afterDelimiter)
-              -> markerBody OrderedList (Text.length digits + 2)
-                   (read (Text.unpack digits)) afterDelimiter
-            _ -> Nothing
-
-collectListItems :: MarkdownListMarker -> [Text] -> ([[Text]], [Text])
-collectListItems first = go [listBody first] (listContentIndent first) []
- where
-  kind = listKind first
-  baseIndent = listIndent first
-  go current _ completed [] = (reverse (reverse current : completed), [])
-  go current contentIndent completed remaining@(line : rest) =
-    case markdownListMarker line of
-      Just marker | listIndent marker == baseIndent && listKind marker == kind ->
-        go [listBody marker] (listContentIndent marker) (reverse current : completed) rest
-      Just marker | listIndent marker <= baseIndent ->
-        (reverse (reverse current : completed), remaining)
-      _ | Text.null (Text.strip line) -> go ("" : current) contentIndent completed rest
-        | leadingSpaces line >= contentIndent ->
-            go (Text.drop contentIndent line : current) contentIndent completed rest
-        | otherwise -> (reverse (reverse current : completed), remaining)
-
-renderList :: Int -> MarkdownLinkResolver -> MarkdownListMarker -> [[Text]] -> Builder.Builder
-renderList offset resolve marker items =
-  let (opening, closing) = case listKind marker of
-        UnorderedList -> (textBuilder "<ul>", textBuilder "</ul>")
-        OrderedList ->
-          let startAttr = if listStart marker == 1 then mempty else
-                textBuilder " start='" <> textBuilder (tshow (listStart marker)) <> textBuilder "'"
-          in (textBuilder "<ol" <> startAttr <> textBuilder ">", textBuilder "</ol>")
-  in opening <> foldMap (renderListItem offset resolve) items <> closing
-
-renderListItem :: Int -> MarkdownLinkResolver -> [Text] -> Builder.Builder
-renderListItem offset resolve rawLines =
-  let lines' = dropTrailingBlank rawLines
-      contents = case lines' of
-        [one] -> renderTaskOrInline resolve one
-        _ -> renderBlocks offset resolve lines'
-  in textBuilder "<li>" <> contents <> textBuilder "</li>"
-
-renderTaskOrInline :: MarkdownLinkResolver -> Text -> Builder.Builder
-renderTaskOrInline resolve line = case Text.stripPrefix "[ ] " line of
-  Just body -> checkboxBuilder False <> renderInlineBuilder resolve True body
-  Nothing -> case Text.stripPrefix "[x] " (Text.toLower line) of
-    Just lowerBody ->
-      let originalBody = Text.drop (Text.length line - Text.length lowerBody) line
-      in checkboxBuilder True <> renderInlineBuilder resolve True originalBody
-    Nothing -> renderInlineBuilder resolve True line
- where
-  checkboxBuilder checked = textBuilder (if checked
-    then "<input type='checkbox' disabled checked> "
-    else "<input type='checkbox' disabled> ")
-
-dropTrailingBlank :: [Text] -> [Text]
-dropTrailingBlank = reverse . dropWhile (Text.null . Text.strip) . reverse
-
-isBlockquote :: Text -> Bool
-isBlockquote line = leadingSpaces line <= 3 &&
-  ">" `Text.isPrefixOf` Text.drop (leadingSpaces line) line
-
-unquoteLine :: Text -> Text
-unquoteLine line =
-  let afterMarker = Text.drop 1 (Text.drop (leadingSpaces line) line)
-  in fromMaybe afterMarker (Text.stripPrefix " " afterMarker)
-
-isIndentedCode :: Text -> Bool
-isIndentedCode line = Text.isPrefixOf "    " line || Text.isPrefixOf "\t" line
-
-dropCodeIndent :: Text -> Text
-dropCodeIndent line = fromMaybe (Text.drop 4 line) (Text.stripPrefix "\t" line)
-
-leadingSpaces :: Text -> Int
-leadingSpaces = Text.length . Text.takeWhile (== ' ')
-
-headingIdentifier :: Text -> Text
-headingIdentifier heading =
-  let step (pendingDash, reversed) character
-        | isAlphaNum character =
-            (False, character : if pendingDash && not (null reversed) then '-' : reversed else reversed)
-        | isSpace character || character == '-' = (not (null reversed), reversed)
-        | otherwise = (pendingDash, reversed)
-      (_, reversedIdentifier) = Text.foldl' step (False, []) (Text.toCaseFold heading)
-      identifier = Text.pack (reverse reversedIdentifier)
-  in if Text.null identifier then "section" else identifier
-
-renderInlineBuilder :: MarkdownLinkResolver -> Bool -> Text -> Builder.Builder
-renderInlineBuilder resolve linksPossible = renderInlineWith resolve linksPossible True
-
-renderInlineWith :: MarkdownLinkResolver -> Bool -> Bool -> Text -> Builder.Builder
-renderInlineWith _ _ _ value | Text.null value = mempty
-renderInlineWith resolve linksPossible autolinksPossible value
-  | Just rest <- Text.stripPrefix "\\" value = case Text.uncons rest of
-      Just ('\n', after) -> textBuilder "<br>\n" <> continue linksPossible autolinksPossible after
-      Just (character, after) | character `elem` markdownEscapes ->
-        escapedBuilder (Text.singleton character) <>
-        continue linksPossible autolinksPossible after
-      _ -> escapedBuilder "\\" <> continue linksPossible autolinksPossible rest
-  | Just (ticks, rest) <- takeDelimiterRun '`' value =
-      case findClosingRun '`' (Text.length ticks) rest of
-        Just (inside, after) ->
-          renderCodeSpan resolve (normalizeCodeSpan inside) <>
-          continue linksPossible autolinksPossible after
-        Nothing -> escapedBuilder ticks <> continue linksPossible autolinksPossible rest
-  | Just rest <- Text.stripPrefix "**" value =
-      renderDelimited resolve linksPossible autolinksPossible "**" "strong" rest
-  | Just rest <- Text.stripPrefix "~~" value =
-      renderDelimited resolve linksPossible autolinksPossible "~~" "del" rest
-  | Just rest <- Text.stripPrefix "*" value =
-      renderDelimited resolve linksPossible autolinksPossible "*" "em" rest
-  | linksPossible, Just rest <- Text.stripPrefix "![" value =
-      case parseMarkdownLink rest of
-        Just (label, target, after) -> renderImage resolve label target <>
-          continue (Text.isInfixOf "](" after) autolinksPossible after
-        Nothing -> escapedBuilder "![" <> continue False autolinksPossible rest
-  | linksPossible, Just rest <- Text.stripPrefix "[" value =
-      case parseMarkdownLink rest of
-        Just (label, target, after) -> renderLink resolve label target <>
-          continue (Text.isInfixOf "](" after) autolinksPossible after
-        Nothing -> escapedBuilder "[" <> continue False autolinksPossible rest
-  | autolinksPossible, Just rest <- Text.stripPrefix "<" value
-  , isExternalLink rest = case Text.breakOn ">" rest of
-      (target, after) | not (Text.null after) ->
-        externalLink target (escapedBuilder target) <>
-        continue linksPossible autolinksPossible (Text.drop 1 after)
-      -- There is no closing angle anywhere in this suffix. Do not rescan it
-      -- for every later candidate, including malformed <http:// fragments.
-      _ -> escapedBuilder "<" <> continue linksPossible False rest
-  | Just rest <- Text.stripPrefix "\n" value =
-      textBuilder "\n" <> continue linksPossible autolinksPossible rest
-  | otherwise =
-      let specials = if linksPossible then "\\`*~![<\n" else "\\`*~<\n"
-          (plainText, remainder) = Text.span (`notElem` (specials :: String)) value
-      in if Text.null plainText
-          then escapedBuilder (Text.take 1 value) <>
-            continue linksPossible autolinksPossible (Text.drop 1 value)
-          else renderPlainWithAutolinks resolve plainText <>
-            continue linksPossible autolinksPossible remainder
- where
-  continue = renderInlineWith resolve
-  markdownEscapes = "\\`*{}[]()#+-.!_>~|" :: String
-
-isWordBoundaryChar :: Char -> Bool
-isWordBoundaryChar c = isAlphaNum c || c == '_'
-
-isLowerHexChar :: Char -> Bool
-isLowerHexChar c = isDigit c || (c >= 'a' && c <= 'f')
-
-lookupRefTarget :: Map.Map Text RefTarget -> Text -> Maybe RefTarget
-lookupRefTarget prefixes hexRun
-  | len < 8 || len > 32 = Nothing
-  | otherwise = case Map.lookup (Text.take 8 hexRun) prefixes of
-      Just target@(IssueRef fullId _) | hexRun `Text.isPrefixOf` fullId -> Just target
-      Just target@(DocRef fullId _ _) | hexRun `Text.isPrefixOf` fullId -> Just target
-      _ -> Nothing
- where
-  len = Text.length hexRun
-
-renderRefAnchor :: RefTarget -> Text -> Builder.Builder
-renderRefAnchor (IssueRef fullId issueTitle) label =
-  textBuilder "<a class='issue-ref-link' href='/issue/" <> escapedBuilder fullId <>
-  textBuilder "' title='Issue: " <> escapedBuilder issueTitle <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
-renderRefAnchor (DocRef fullId docTitle docPath) label =
-  textBuilder "<a class='doc-ref-link' href='/doc/" <> escapedBuilder (urlComponent fullId) <>
-  textBuilder "' title='Document: " <> escapedBuilder docTitle <>
-  textBuilder " (" <> escapedBuilder docPath <> textBuilder ")'><code>" <>
-  escapedBuilder label <> textBuilder "</code></a>"
-
-renderDocPathAnchor :: Text -> Text -> Text -> Text -> Builder.Builder
-renderDocPathAnchor docId docTitle suffix label =
-  textBuilder "<a class='doc-ref-link' href='/doc/" <> escapedBuilder (urlComponent docId) <>
-  escapedBuilder suffix <> textBuilder "' title='Document: " <> escapedBuilder docTitle <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
-
-renderRepoFileAnchor :: Text -> Text -> Text -> Builder.Builder
-renderRepoFileAnchor normPath suffix label =
-  textBuilder "<a class='doc-ref-link' href='/file?path=" <> escapedBuilder (urlComponent normPath) <>
-  escapedBuilder suffix <> textBuilder "' title='Repository file: " <> escapedBuilder normPath <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
-
-renderCommitAnchor :: CommitSummary -> Text -> Builder.Builder
-renderCommitAnchor CommitSummary {..} label =
-  textBuilder "<a class='commit-ref-link' href='/commit/" <> escapedBuilder commitFullSha <>
-  textBuilder "' title='Commit: " <> escapedBuilder commitSubject <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
-
-renderCodeSpan :: MarkdownLinkResolver -> Text -> Builder.Builder
-renderCodeSpan resolve code
-  | not (mdAutolinks resolve) || Text.null trimmed || Text.any isSpace trimmed = plainCode
-  | "gremlin:/" `Text.isPrefixOf` trimmed =
-      let (rawPath, frag) = splitLinkFragment trimmed
-      in case resolveMarkdownPath Nothing rawPath >>= (`Map.lookup` mdDocPaths resolve) of
-        Just (docId, docTitle) -> renderDocPathAnchor docId docTitle (fragmentHref frag) code
-        Nothing -> plainCode
-  | Just hexPart <- Text.stripPrefix "gremlin:" trimmed
-  , Text.all isLowerHexChar hexPart
-  , Just target <- lookupRefTarget (mdRefPrefixes resolve) hexPart =
-      renderRefAnchor target code
-  | Text.all isLowerHexChar trimmed
-  , Just target <- lookupRefTarget (mdRefPrefixes resolve) trimmed =
-      renderRefAnchor target code
-  | Text.all isLowerHexChar trimmed
-  , Text.length trimmed >= 7 && Text.length trimmed <= 40
-  , Just commitInfo <- Map.lookup trimmed (mdCommits resolve) =
-      renderCommitAnchor commitInfo code
-  | let (rawPath, frag) = splitLinkFragment trimmed
-  , isMarkdownPath rawPath
-  , Just normPath <- normalizePortablePath rawPath =
-      if Set.member normPath (mdRepoMarkdown resolve)
-        then renderRepoFileAnchor normPath (fragmentHref frag) code
-        else case Map.lookup ("gremlin:/" <> normPath) (mdDocPaths resolve) of
-          Just (docId, docTitle) -> renderDocPathAnchor docId docTitle (fragmentHref frag) code
-          Nothing -> plainCode
-  | otherwise = plainCode
- where
-  trimmed = Text.strip code
-  plainCode = textBuilder "<code>" <> escapedBuilder code <> textBuilder "</code>"
-
-renderPlainWithAutolinks :: MarkdownLinkResolver -> Text -> Builder.Builder
-renderPlainWithAutolinks resolve input
-  | not (mdAutolinks resolve) = escapedBuilder input
-  | otherwise = go True input
- where
-  go _ text | Text.null text = mempty
-  go atBoundary text
-    | atBoundary, Just (anchor, rest) <- matchBareUrl text =
-        anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareGremlinDoc resolve text =
-        anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareGremlinHash resolve text =
-        anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareHexRef resolve text =
-        anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareRepoMarkdown resolve text =
-        anchor <> go False rest
-    | otherwise = case Text.uncons text of
-        Nothing -> mempty
-        Just (c, _)
-          | isWordBoundaryChar c ->
-              let (wordRun, rest) = Text.span isWordBoundaryChar text
-              in escapedBuilder wordRun <> go False rest
-          | otherwise ->
-              let (nonWordRun, rest) = Text.span (not . isWordBoundaryChar) text
-              in escapedBuilder nonWordRun <> go True rest
-
-matchBareUrl :: Text -> Maybe (Builder.Builder, Text)
-matchBareUrl text
-  | isExternalLink text =
-      let (raw, rest) = Text.span isUrlTokenChar text
-          (url, trailing) = trimUrlSuffix raw
-          afterScheme = case Text.breakOn "://" url of
-            (_, s) | Text.length s > 3 -> Text.drop 3 s
-            _ -> ""
-      in if not (Text.null afterScheme) && Text.any isAlphaNum (Text.takeWhile (/= '/') afterScheme)
-           then Just (externalLink url (escapedBuilder url), trailing <> rest)
-           else Nothing
-  | otherwise = Nothing
- where
-  isUrlTokenChar c = not (isSpace c) && c `notElem` ("<>\"'" :: String)
-
-matchBareGremlinDoc :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareGremlinDoc resolve text
-  | "gremlin:/" `Text.isPrefixOf` text =
-      let (raw, rest) = Text.span (\c -> not (isSpace c) && c `notElem` ("<>\"'" :: String)) text
-          (candidate, trailing) = trimUrlSuffix raw
-          (rawPath, frag) = splitLinkFragment candidate
-      in case resolveMarkdownPath Nothing rawPath >>= (`Map.lookup` mdDocPaths resolve) of
-           Just (docId, docTitle) ->
-             Just (renderDocPathAnchor docId docTitle (fragmentHref frag) candidate, trailing <> rest)
-           Nothing -> Nothing
-  | otherwise = Nothing
-
-matchBareGremlinHash :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareGremlinHash resolve text
-  | Just afterScheme <- Text.stripPrefix "gremlin:" text
-  , not ("/" `Text.isPrefixOf` afterScheme) =
-      let (hexRun, afterHex) = Text.span isLowerHexChar afterScheme
-          nextBoundary = maybe True (not . isWordBoundaryChar . fst) (Text.uncons afterHex)
-      in if nextBoundary
-           then case lookupRefTarget (mdRefPrefixes resolve) hexRun of
-             Just target -> Just (renderRefAnchor target ("gremlin:" <> hexRun), afterHex)
-             Nothing -> Nothing
-           else Nothing
-  | otherwise = Nothing
-
-matchBareHexRef :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareHexRef resolve text = case Text.uncons text of
-  Just (c, _) | isLowerHexChar c ->
-    let (hexRun, afterHex) = Text.span isLowerHexChar text
-        nextBoundary = maybe True (not . isWordBoundaryChar . fst) (Text.uncons afterHex)
-        len = Text.length hexRun
-    in if not nextBoundary || len < 7 || len > 40
-         then Nothing
-         else case lookupRefTarget (mdRefPrefixes resolve) hexRun of
-           Just target -> Just (renderRefAnchor target hexRun, afterHex)
-           Nothing -> case Map.lookup hexRun (mdCommits resolve) of
-             Just commitInfo -> Just (renderCommitAnchor commitInfo hexRun, afterHex)
-             Nothing -> Nothing
-  _ -> Nothing
-
-matchBareRepoMarkdown :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareRepoMarkdown resolve text
-  | Set.null (mdRepoMarkdown resolve) && Map.null (mdDocPaths resolve) = Nothing
-  | otherwise =
-      let (raw, rest) = Text.span (\c -> not (isSpace c) && c `notElem` ("<>\"'()[]{}" :: String)) text
-          (candidate, trailing) = trimUrlSuffix raw
-          (rawPath, frag) = splitLinkFragment candidate
-      in if isMarkdownPath rawPath
-           then case normalizePortablePath rawPath of
-             Just normPath | Set.member normPath (mdRepoMarkdown resolve) ->
-               Just (renderRepoFileAnchor normPath (fragmentHref frag) candidate, trailing <> rest)
-             Just normPath | Just (docId, docTitle) <- Map.lookup ("gremlin:/" <> normPath) (mdDocPaths resolve) ->
-               Just (renderDocPathAnchor docId docTitle (fragmentHref frag) candidate, trailing <> rest)
-             _ -> Nothing
-           else Nothing
-
-trimUrlSuffix :: Text -> (Text, Text)
-trimUrlSuffix raw = go raw ""
- where
-  go current trailing = case Text.unsnoc current of
-    Nothing -> (current, trailing)
-    Just (prefix, c)
-      | c `elem` (".,;:!?" :: String) -> go prefix (Text.cons c trailing)
-      | c == ')' && countChar ')' prefix >= countChar '(' prefix -> go prefix (Text.cons c trailing)
-      | c == ']' && countChar ']' prefix >= countChar '[' prefix -> go prefix (Text.cons c trailing)
-      | c == '}' && countChar '}' prefix >= countChar '{' prefix -> go prefix (Text.cons c trailing)
-      | otherwise -> (current, trailing)
-  countChar ch = Text.length . Text.filter (== ch)
-
-renderDelimited :: MarkdownLinkResolver -> Bool -> Bool -> Text -> Text -> Text -> Builder.Builder
-renderDelimited resolve linksPossible autolinksPossible delimiter element rest =
-  case breakOnUnescaped delimiter rest of
-    Just (inside, after) -> textBuilder "<" <> textBuilder element <> textBuilder ">" <>
-      renderInlineWith resolve (Text.isInfixOf "](" inside) autolinksPossible inside <>
-      textBuilder "</" <> textBuilder element <> textBuilder ">" <>
-      renderInlineWith resolve linksPossible autolinksPossible after
-    Nothing -> escapedBuilder delimiter <> renderInlineWith resolve linksPossible autolinksPossible rest
-
-takeDelimiterRun :: Char -> Text -> Maybe (Text, Text)
-takeDelimiterRun marker value =
-  let delimiter = Text.takeWhile (== marker) value
-  in if Text.null delimiter then Nothing else
-    Just (delimiter, Text.drop (Text.length delimiter) value)
-
-findClosingRun :: Char -> Int -> Text -> Maybe (Text, Text)
-findClosingRun marker expected = go []
- where
-  go chunks value =
-    let (plainChunk, atMarker) = Text.break (== marker) value
-    in if Text.null atMarker then Nothing else
-      let markerRun = Text.takeWhile (== marker) atMarker
-          after = Text.drop (Text.length markerRun) atMarker
-      in if Text.length markerRun == expected
-          then Just (Text.concat (reverse (plainChunk : chunks)), after)
-          else go (markerRun : plainChunk : chunks) after
-
-breakOnUnescaped :: Text -> Text -> Maybe (Text, Text)
-breakOnUnescaped delimiter = go []
- where
-  go chunks value =
-    let (before, match) = Text.breakOn delimiter value
-    in if Text.null match then Nothing
-       else if odd (Text.length (Text.takeWhileEnd (== '\\') before))
-        then go (delimiter : before : chunks) (Text.drop (Text.length delimiter) match)
-        else Just (Text.concat (reverse (before : chunks)),
-          Text.drop (Text.length delimiter) match)
-
-normalizeCodeSpan :: Text -> Text
-normalizeCodeSpan value =
-  let oneLine = Text.map (\character -> if character == '\n' then ' ' else character) value
-  in if Text.length oneLine >= 2 && Text.head oneLine == ' ' && Text.last oneLine == ' ' &&
-      Text.any (/= ' ') oneLine then Text.dropEnd 1 (Text.drop 1 oneLine) else oneLine
-
-parseMarkdownLink :: Text -> Maybe (Text, Text, Text)
-parseMarkdownLink value = do
-  (label, afterLabel) <- breakOnUnescaped "](" value
-  (rawTarget, after) <- takeBalancedTarget afterLabel
-  destination <- markdownDestination rawTarget
-  pure (label, destination, after)
-
-takeBalancedTarget :: Text -> Maybe (Text, Text)
-takeBalancedTarget = go (1 :: Int) []
- where
-  go _ _ value | Text.null value = Nothing
-  go depth chunks value =
-    let (ordinary, special) = Text.break (`elem` ("\\()" :: String)) value
-        nextChunks = if Text.null ordinary then chunks else ordinary : chunks
-    in case Text.uncons special of
-    Just ('\\', afterSlash) -> case Text.uncons afterSlash of
-      Just (escapedCharacter, after) ->
-        go depth (Text.singleton escapedCharacter : nextChunks) after
-      Nothing -> Nothing
-    Just ('(', after) -> go (depth + 1) ("(" : nextChunks) after
-    Just (')', after) | depth == 1 -> Just (Text.concat (reverse nextChunks), after)
-    Just (')', after) -> go (depth - 1) (")" : nextChunks) after
-    Just (character, after) -> go depth (Text.singleton character : nextChunks) after
-    Nothing -> Nothing
-
-markdownDestination :: Text -> Maybe Text
-markdownDestination raw =
-  let stripped = Text.strip raw
-  in case Text.stripPrefix "<" stripped of
-      Just angle -> case Text.breakOn ">" angle of
-        (destination, suffix) | not (Text.null suffix) &&
-          Text.all isSpace (Text.drop 1 suffix) -> Just destination
-        _ -> Nothing
-      Nothing ->
-        let destination = Text.takeWhile (not . isSpace) stripped
-        in if Text.null destination then Nothing else Just destination
-
-renderLink :: MarkdownLinkResolver -> Text -> Text -> Builder.Builder
-renderLink resolve label target
-  | isExternalLink target = externalLink target labelHtml
-  | Just href <- mdLink resolve target = textBuilder "<a href='" <> escapedBuilder href <>
-      textBuilder "'>" <> labelHtml <> textBuilder "</a>"
-  | Just (href, _) <- mdMissingFileLink resolve target =
-      textBuilder "<a class='missing-file-link' href='" <> escapedBuilder href <>
-      textBuilder "' title='Not in current checkout — click to search branches, history, or worktrees'>" <>
-      labelHtml <> textBuilder "</a>"
-  | otherwise = textBuilder "<span class='source-link'>" <> labelHtml <>
-      (if Text.strip label == target then mempty else
-        textBuilder " <code>" <> escapedBuilder target <> textBuilder "</code>") <>
-      textBuilder "</span>"
- where
-  labelResolve = resolve
-    { mdMissingFileLink = const Nothing
-    , mdRefPrefixes = Map.empty
-    , mdDocPaths = Map.empty
-    , mdRepoMarkdown = Set.empty
-    , mdCommits = Map.empty
-    , mdAutolinks = False
-    }
-  labelHtml = renderInlineBuilder labelResolve (Text.isInfixOf "](" label) label
-
-renderImage :: MarkdownLinkResolver -> Text -> Text -> Builder.Builder
-renderImage resolve label target
-  | supportedDataImage target = textBuilder "<img src='" <> escapedBuilder target <>
-      textBuilder "' alt='" <> escapedBuilder label <>
-      textBuilder "' loading='lazy' decoding='async'>"
-  | Just assetUrl <- mdImageSrc resolve target = textBuilder "<img src='" <> escapedBuilder assetUrl <>
-      textBuilder "' alt='" <> escapedBuilder label <>
-      textBuilder "' loading='lazy' decoding='async'>"
-  | isExternalLink target = textBuilder "<span class='image-reference'>Image: " <>
-      externalLink target (escapedBuilder displayLabel) <> textBuilder "</span>"
-  | Just href <- mdLink resolve target = textBuilder "<span class='image-reference'>Image: " <>
-      textBuilder "<a href='" <> escapedBuilder href <> textBuilder "'>" <>
-      escapedBuilder displayLabel <> textBuilder "</a></span>"
-  | otherwise = textBuilder "<span class='image-reference'>Image: " <>
-      escapedBuilder displayLabel <> textBuilder "</span>"
- where
-  displayLabel = if Text.null (Text.strip label) then "image" else Text.strip label
-
-supportedDataImage :: Text -> Bool
-supportedDataImage target = Text.length target <= 4 * 1024 * 1024 &&
-  any (`Text.isPrefixOf` foldedPrefix)
-    [ "data:image/png;base64,"
-    , "data:image/jpeg;base64,"
-    , "data:image/gif;base64,"
-    , "data:image/webp;base64,"
-    , "data:image/avif;base64,"
-    ]
- where
-  foldedPrefix = Text.toCaseFold (Text.take 32 target)
-
-externalLink :: Text -> Builder.Builder -> Builder.Builder
-externalLink target labelHtml = textBuilder "<a href='" <> escapedBuilder target <>
-  textBuilder "' rel='noreferrer' target='_blank'>" <> labelHtml <> textBuilder "</a>"
-
-isExternalLink :: Text -> Bool
-isExternalLink target = any (`Text.isPrefixOf` foldedPrefix)
-  ["https://", "http://"]
- where
-  foldedPrefix = Text.toCaseFold (Text.take 8 target)
-
-defaultMarkdownLink :: MarkdownLinkResolver
-defaultMarkdownLink = MarkdownLinkResolver defaultLink (const Nothing) (const Nothing) Map.empty Map.empty Set.empty Map.empty True
-
-defaultLink :: Text -> Maybe Text
-defaultLink target =
-  let (rawPath, fragment) = splitLinkFragment target
-  in if Text.null rawPath
-      then if Text.null fragment then Nothing else Just (fragmentHref fragment)
-      else case normalizePortablePath rawPath of
-        Just path | isMarkdownPath path -> Just
-          ("/file?path=" <> urlComponent path <> fragmentHref fragment)
-        _ -> Nothing
 
 workspaceMarkdownLink :: Workspace -> Maybe Text -> MarkdownLinkResolver
 workspaceMarkdownLink workspace basePath = MarkdownLinkResolver
@@ -6704,138 +5565,6 @@ withResolvedCommits repo workspace texts = do
     { workspaceCommits = commits
     , workspaceLocalMarkdown = Set.fromList localMd
     }
-
-extractMarkdownCandidates :: Text -> [Text]
-extractMarkdownCandidates text =
-  [ norm
-  | rawTok <- Text.words text
-  , piece <- splitDelims rawTok
-  , let (candidate, _) = trimUrlSuffix (stripWrappers piece)
-        (rawPath, _) = splitLinkFragment candidate
-  , not ("gremlin:/" `Text.isPrefixOf` rawPath)
-  , not (isExternalLink rawPath)
-  , isMarkdownPath rawPath
-  , Just norm <- [normalizePortablePath rawPath]
-  , isRepoMarkdownPath norm
-  ]
- where
-  splitDelims tok = Text.split (\c -> c `elem` ("()[]<>\"'`,;" :: String)) tok
-  stripWrappers = Text.dropWhile (`elem` ("`\"'(<[{" :: String)) .
-    Text.dropWhileEnd (`elem` ("`\"')>]}.,;:!?" :: String))
-
-extractHexCandidates :: Text -> [Text]
-extractHexCandidates = go True
- where
-  go _ text | Text.null text = []
-  go atBoundary text =
-    let (nonHex, rest) = Text.span (not . isLowerHexChar) text
-    in if Text.null rest
-         then []
-         else
-           let prevBoundary = if Text.null nonHex then atBoundary
-                 else maybe True (not . isWordBoundaryChar . snd) (Text.unsnoc nonHex)
-               (hexRun, afterHex) = Text.span isLowerHexChar rest
-               nextBoundary = maybe True (not . isWordBoundaryChar . fst) (Text.uncons afterHex)
-               len = Text.length hexRun
-           in if prevBoundary && nextBoundary && len >= 7 && len <= 40
-                then hexRun : go False afterHex
-                else go False afterHex
-
-resolveCommitSummaries :: Repository -> [Text] -> IO (Map.Map Text CommitSummary)
-resolveCommitSummaries _ [] = pure Map.empty
-resolveCommitSummaries repo candidates = do
-  let validCandidates = filter (\t -> Text.length t >= 7 && Text.length t <= 40 && Text.all isLowerHexChar t) candidates
-  if null validCandidates
-    then pure Map.empty
-    else do
-      checkResult <- tryIOError $
-        gitTextInput repo ["cat-file", "--batch-check"] (Text.encodeUtf8 (Text.unlines validCandidates))
-      case checkResult of
-        Left _ -> pure Map.empty
-        Right output -> do
-          let verified =
-                [ (cand, sha)
-                | (cand, line) <- zip validCandidates (Text.lines output)
-                , sha : "commit" : _ <- [Text.words line]
-                , Text.length sha == 40 && Text.all isHexDigit sha
-                ]
-              uniqueShas = nub (map snd verified)
-          if null uniqueShas
-            then pure Map.empty
-            else do
-              metaResult <- tryIOError $
-                gitText repo (["show", "-s", "--format=%H%x09%ae%x09%s"] <> map Text.unpack uniqueShas)
-              case metaResult of
-                Left _ -> pure Map.empty
-                Right metaOutput -> do
-                  let bySha = Map.fromList
-                        [ (sha, CommitSummary sha subject)
-                        | line <- Text.lines metaOutput
-                        , [sha, email, subject] <- [Text.splitOn "\t" line]
-                        , not (isInternalEventCommit email subject)
-                        ]
-                  pure $ Map.fromList
-                    [ (cand, summary)
-                    | (cand, sha) <- verified
-                    , Just summary <- [Map.lookup sha bySha]
-                    ]
-
-resolveMarkdownPath :: Maybe Text -> Text -> Maybe Text
-resolveMarkdownPath _ rawPath | "gremlin:/" `Text.isPrefixOf` rawPath = do
-  path <- normalizePortablePath (Text.drop 9 rawPath)
-  pure ("gremlin:/" <> path)
-resolveMarkdownPath basePath rawPath = do
-  let baseDirectory = case basePath of
-        Nothing -> ""
-        Just base -> Text.intercalate "/" (dropLast (Text.splitOn "/" base))
-      namespaced = maybe False ("gremlin:/" `Text.isPrefixOf`) basePath
-      baseWithoutScheme = fromMaybe baseDirectory (Text.stripPrefix "gremlin:/" baseDirectory)
-      combined = if Text.null baseWithoutScheme then rawPath else baseWithoutScheme <> "/" <> rawPath
-  path <- normalizePortablePath combined
-  pure (if namespaced then "gremlin:/" <> path else path)
- where
-  dropLast [] = []
-  dropLast values = init values
-
-normalizePortablePath :: Text -> Maybe Text
-normalizePortablePath path
-  | Text.null path = Nothing
-  | "/" `Text.isPrefixOf` path || "\\" `Text.isPrefixOf` path = Nothing
-  | Text.any (== '\\') path = Nothing
-  | isWindowsDrive path = Nothing
-  | otherwise = Text.intercalate "/" . reverse <$> foldParts [] (Text.splitOn "/" path)
- where
-  foldParts parts [] = Just parts
-  foldParts parts (part : remaining)
-    | Text.null part || part == "." = foldParts parts remaining
-    | part == ".." = case parts of
-        [] -> Nothing
-        _ : parent -> foldParts parent remaining
-    | otherwise = foldParts (part : parts) remaining
-  isWindowsDrive value = case Text.unpack (Text.take 2 value) of
-    [letter, ':'] -> isAlphaNum letter
-    _ -> False
-
-splitLinkFragment :: Text -> (Text, Text)
-splitLinkFragment target = case Text.breakOn "#" target of
-  (path, fragment) -> (path, Text.drop 1 fragment)
-
-fragmentHref :: Text -> Text
-fragmentHref fragment = if Text.null fragment then "" else "#" <> urlComponent fragment
-
-isMarkdownPath :: Text -> Bool
-isMarkdownPath path = Text.toLower (Text.pack (takeExtension (Text.unpack path)))
-  `elem` [".md", ".markdown", ".mdown", ".mkd"]
-
-textBuilder :: Text -> Builder.Builder
-textBuilder = Builder.fromText
-
-escapedBuilder :: Text -> Builder.Builder
-escapedBuilder = Builder.fromText . escape
-
-orElse :: Maybe a -> Maybe a -> Maybe a
-orElse left@(Just _) _ = left
-orElse Nothing right = right
 
 browserRevision :: WatchedRepo -> IO Text
 browserRevision watched = do
@@ -6930,12 +5659,6 @@ requestedRevision request =
  where
   decode bytes = either (const Nothing) Just (Text.decodeUtf8' bytes)
 
-queryText :: BS.ByteString -> Request -> Maybe Text
-queryText name request = do
-  encoded <- lookup name (queryString request)
-  bytes <- encoded
-  either (const Nothing) Just (Text.decodeUtf8' bytes)
-
 liveScript :: Response
 liveScript = javascript status200
   (Text.decodeUtf8 liveJavascript)
@@ -6967,52 +5690,7 @@ katexFontMap :: Map.Map Text BS.ByteString
 katexFontMap = Map.fromList [(Text.pack name, bytes) | (name, bytes) <- katexFonts]
 
 styles :: Text
-styles = Text.unlines
-  [ ".live-indicator .live-label{width:auto;height:auto;border-radius:0;background:none;box-shadow:none}.live-indicator[data-state='reconnecting']>span:first-child{background:var(--amber)}.retained-draft{color:var(--muted);font-size:.8rem}.issue-actions button:disabled{opacity:.5;cursor:not-allowed}.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.live-changed{outline:3px solid transparent;outline-offset:2px;animation:live-changed 2.4s ease-out}@keyframes live-changed{from{outline-color:color-mix(in srgb,var(--amber) 70%,transparent)}}@media(prefers-reduced-motion:reduce){.live-changed{animation:none}}"
-  , "@font-face{font-family:'Pagella';src:url('/assets/pagella-regular.woff2?v=3') format('woff2');font-style:normal;font-weight:400;font-display:swap}"
-  , "@font-face{font-family:'Pagella';src:url('/assets/pagella-bold.woff2?v=3') format('woff2');font-style:normal;font-weight:700;font-display:swap}"
-  , "@font-face{font-family:'Pagella';src:url('/assets/pagella-italic.woff2?v=3') format('woff2');font-style:italic;font-weight:400;font-display:swap}"
-  , ":root,:root[data-theme='light']{color-scheme:light;--paper:#f6f1e7;--paper-deep:#eee6d7;--surface:#fffdf8;--ink:#231f20;--muted:#6d655f;--faint:#736c65;--rule:#d7cdbc;--accent:#8f2d24;--accent-soft:#ead7d0;--focus:#126b83;--green:#2e6a4f;--amber:#8b5b12;--blue:#315d83;--topbar-fill:color-mix(in srgb,var(--paper) 92%,transparent);--mark-fill:var(--accent);--mark-ink:#fff;--mark-shadow:none;--live-halo:#45a06f22;--nav-hover:var(--surface);--tag-active-border:var(--accent);--tag-active-bg:var(--accent-soft);--tag-active-ink:var(--accent);--selected-shadow:0 1px 2px #30180d18;--card-shadow:0 2px 10px #49311a08;--card-hover-border:#b9aa93;--card-hover-shadow:0 7px 24px #49311a10;--tag-hover-bg:var(--accent-soft);--tag-hover-ink:var(--accent);--status-progress-bg:#dce8f2;--status-progress-ink:var(--blue);--status-ready-bg:#dfece3;--status-ready-ink:var(--green);--status-blocked-bg:#f3e4c9;--status-blocked-ink:var(--amber);--status-backlog-bg:#e8e3dc;--status-backlog-ink:var(--muted);--status-done-bg:#e1e7df;--status-done-ink:#4f6553;--status-cancelled-bg:#eee1df;--status-cancelled-ink:#80544d;--empty-bg:#dfece3;--empty-ink:var(--green);--quote-rule:var(--accent);--sans:Inter,'Helvetica Neue',Arial,sans-serif;--serif:'Pagella',Palatino,'Book Antiqua',Georgia,serif;--mono:'SFMono-Regular',Consolas,'Liberation Mono',monospace}"
-  , "*{box-sizing:border-box}html{background:var(--paper);scroll-behavior:smooth}body{margin:0;color:var(--ink);font:16px/1.5 var(--sans);text-rendering:optimizeLegibility}a{color:inherit}.skip-link{position:fixed;z-index:100;left:1rem;top:.5rem;transform:translateY(-160%);background:var(--ink);color:var(--paper);padding:.6rem 1rem}.skip-link:focus{transform:none}:focus-visible{outline:3px solid var(--focus);outline-offset:3px}"
-  , ".topbar{position:sticky;top:0;z-index:20;height:68px;display:grid;grid-template-columns:280px minmax(0,1fr) auto;align-items:center;gap:1.5rem;padding:0 1.5rem;border-bottom:1px solid var(--rule);background:var(--topbar-fill);backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:.7rem;text-decoration:none}.brand-mark{display:grid;place-items:center;width:44px;height:44px;background:transparent}.brand-mark img{display:block;width:44px;height:44px;object-fit:contain}.brand strong,.brand small{display:block}.brand strong{font:700 1rem var(--serif);letter-spacing:.01em}.brand small{max-width:190px;color:var(--muted);font-size:.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.repo-path{margin:0;color:var(--muted);font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.topbar-actions{display:flex;align-items:center;gap:.65rem}.theme-toggle,.kbd-help-btn{display:grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid var(--rule);border-radius:50%;background:var(--surface);color:var(--muted);font:700 .88rem/1 var(--sans);cursor:pointer}.theme-toggle{font-size:1rem;font-weight:400}.theme-toggle:hover,.kbd-help-btn:hover{border-color:var(--amber);color:var(--amber)}.live-indicator{display:flex;align-items:center;gap:.45rem;margin:0;color:var(--muted);font-size:.78rem}.live-indicator span{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px var(--live-halo)}.nav-toggle,.nav-toggle-btn{display:none}"
-  , ".app-layout{display:grid;grid-template-columns:280px minmax(0,1fr);min-height:calc(100vh - 68px)}.sidebar{position:sticky;top:68px;align-self:start;height:calc(100vh - 68px);overflow:auto;padding:1.35rem 1rem 3rem 1.5rem;border-right:1px solid var(--rule);background:var(--paper-deep)}.workspace{min-width:0;width:min(1100px,100%);margin:0 auto;padding:clamp(1.5rem,4vw,4rem)}"
-  , ".primary-nav{display:grid;gap:.2rem}.nav-link{display:flex;justify-content:space-between;align-items:center;padding:.55rem .7rem;border-radius:7px;text-decoration:none;font-weight:650;font-size:.94rem}.nav-link:hover{background:var(--nav-hover)}.nav-link[aria-current='page']{background:var(--surface);box-shadow:inset 3px 0 var(--accent),var(--card-shadow)}.nav-link b,.side-heading span{min-width:1.65rem;padding:.1rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.75rem}.nav-link b.nav-badge-warn{border-color:color-mix(in srgb,var(--status-blocked-ink) 45%,transparent);background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.nav-link b.nav-badge-error{border-color:color-mix(in srgb,var(--status-cancelled-ink) 45%,transparent);background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.nav-link b.nav-badge-ok{border-color:color-mix(in srgb,var(--status-ready-ink) 40%,transparent);background:var(--status-ready-bg);color:var(--status-ready-ink)}.side-section{margin-top:1.75rem}.side-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:.65rem}.side-heading h2{margin:0;color:var(--muted);font-size:.75rem;letter-spacing:.11em;text-transform:uppercase}.side-heading a{color:var(--accent);font-size:.75rem}.tag-cloud{display:flex;flex-wrap:wrap;gap:.38rem}.tag-filter{display:inline-flex;gap:.4rem;align-items:center;padding:.28rem .5rem;border:1px solid var(--rule);border-radius:5px;background:color-mix(in srgb,var(--surface) 55%,transparent);text-decoration:none;font-size:.8rem}.tag-filter b{color:var(--muted);font-size:.75rem}.tag-filter:hover,.tag-filter.selected{border-color:var(--tag-active-border);background:var(--tag-active-bg);color:var(--tag-active-ink)}.more-tags{margin-top:.6rem}.more-tags summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.8rem;font-weight:650}.more-tags summary:hover{color:var(--accent)}.more-tags summary b{font-weight:500}.more-tags .tag-cloud{margin-top:.55rem}"
-  , ".document-section{margin-top:2rem}.section-heading-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.65rem}.section-heading{display:flex;align-items:center;gap:.6rem}.section-heading h2{margin:0;font:700 1.35rem var(--serif)}.section-heading span{min-width:1.65rem;padding:.1rem .45rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);text-align:center;font-size:.75rem}.tree-controls{display:inline-flex;gap:.35rem}.tree-toggle-btn{padding:.26rem .58rem;border:1px solid var(--rule);border-radius:6px;background:var(--surface);color:var(--muted);font:650 .76rem var(--sans);cursor:pointer}.tree-toggle-btn:hover{border-color:var(--card-hover-border);color:var(--ink)}.section-note{margin:.25rem 0 .9rem;color:var(--muted);font-size:.85rem}.document-tree{padding:.75rem 1rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface)}.document-tree ul{list-style:none;margin:0;padding:0 0 0 1rem}.document-tree>ul{padding:0}.document-tree li{margin:.1rem 0}.document-tree summary{cursor:pointer;padding:.25rem 0;color:var(--muted);font-size:.85rem;font-weight:650}.document-tree summary::marker{color:var(--faint)}.document-tree summary b{margin-left:.25rem;padding:.02rem .38rem;border:1px solid var(--rule);border-radius:999px;background:var(--paper-deep);color:var(--faint);font-size:.7rem;font-weight:600}.document-tree a{display:flex;flex-wrap:wrap;align-items:baseline;gap:.1rem .55rem;padding:.3rem .45rem;border-radius:5px;color:var(--ink);text-decoration:none;font-size:.95rem;overflow-wrap:anywhere}.document-tree li.file>a::before{content:'▤';color:var(--faint);font-size:.82rem}.document-tree a code{color:var(--muted);font:.75rem var(--mono)}.document-tree a:hover{color:var(--accent);background:var(--nav-hover)}.doc-toc{margin-bottom:1rem;padding:.7rem 1rem;border:1px solid var(--rule);border-radius:9px;background:color-mix(in srgb,var(--surface) 75%,transparent)}.doc-toc summary{cursor:pointer;color:var(--muted);font-size:.82rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase}.doc-toc summary b{margin-left:.35rem;padding:.02rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);font-size:.72rem;letter-spacing:0;text-transform:none}.doc-toc ul{list-style:none;margin:.6rem 0 0;padding:0;display:grid;gap:.25rem}.doc-toc li a{display:block;padding:.18rem .35rem;border-radius:5px;color:var(--ink);text-decoration:none;font-size:.88rem}.doc-toc li a code{padding:.04em .24em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.82em var(--mono)}.doc-toc li a:hover{background:var(--nav-hover);color:var(--accent)}.doc-toc .toc-l3{padding-left:1rem}.doc-toc .toc-l4{padding-left:2rem}.claim-list{list-style:none;margin:0;padding:0}.claim-list li{display:flex;gap:.5rem;align-items:flex-start;margin:.65rem 0}.claim-list a{min-width:0;text-decoration:none}.claim-list strong,.claim-list small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.claim-list strong{font-size:.8rem}.claim-list a:hover strong{color:var(--accent)}.claim-list small{color:var(--muted);font-size:.75rem}.claim-dot{flex:0 0 auto;width:7px;height:7px;margin-top:.35rem;border-radius:50%;background:var(--green)}"
-  , ".workspace-heading{margin-bottom:1.25rem}.workspace-heading-row{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:1rem}.eyebrow{margin:0 0 .45rem;color:var(--accent);font-size:.75rem;font-weight:750;letter-spacing:.12em;text-transform:uppercase}.workspace-heading h1,.record-header h1{margin:0;font:700 clamp(2rem,4vw,3.25rem)/1.02 var(--serif);letter-spacing:-.035em;text-wrap:balance;overflow-wrap:anywhere}.filter-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem;margin-bottom:.65rem}.filter-toolbar .list-filter{flex:1 1 18rem;margin-bottom:0}.list-filter{display:flex;gap:.5rem;margin-bottom:1rem}.list-filter input{flex:1;min-width:0;padding:.6rem .8rem;border:1px solid var(--rule);border-radius:8px;background:var(--surface);color:var(--ink);font:1rem var(--sans)}.list-filter input:focus{border-color:var(--focus)}.list-filter button{padding:.55rem .9rem;border:1px solid var(--rule);border-radius:8px;background:var(--paper-deep);color:var(--ink);font:650 .85rem var(--sans);cursor:pointer}.list-filter button:hover{border-color:var(--card-hover-border)}.sort-toggle{display:inline-flex;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:var(--surface)}.sort-toggle a{padding:.52rem .75rem;color:var(--muted);text-decoration:none;font-size:.82rem;font-weight:650}.sort-toggle a+a{border-left:1px solid var(--rule)}.sort-toggle a:hover{color:var(--ink);background:var(--nav-hover)}.sort-toggle a[aria-current='true']{background:var(--paper-deep);color:var(--ink);box-shadow:inset 0 -2px var(--accent)}.quick-filters,.rule-filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin-bottom:.9rem}.quick-chip{display:inline-flex;align-items:center;gap:.35rem;padding:.24rem .6rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);text-decoration:none;font-size:.78rem;font-weight:600}.quick-chip:hover,.quick-chip.selected{border-color:var(--tag-active-border);background:var(--tag-active-bg);color:var(--tag-active-ink)}.quick-chip b{font-size:.72rem;opacity:.8}.quick-chip code{font:.74rem var(--mono)}.filter-error{margin-bottom:1rem}.result-summary-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;margin:-.15rem 0 .85rem}.result-summary-row .result-summary{margin:0}.top-pagination{display:inline-flex;align-items:center;gap:.55rem;color:var(--muted);font-size:.82rem}.top-pagination a{color:var(--accent);text-decoration:none;font-weight:650}.top-pagination a:hover{text-decoration:underline}.top-pagination .page-disabled{opacity:.4}.result-summary{margin:-.25rem 0 1rem;color:var(--muted);font-size:.85rem}.result-summary a,.empty-state a{color:var(--accent)}.status-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));margin-bottom:.5rem;border-block:1px solid var(--rule)}.status-summary a{display:flex;align-items:baseline;gap:.55rem;padding:.75rem 1rem;border-right:1px solid var(--rule);text-decoration:none}.status-summary a:last-child{border-right:0}.status-summary a:hover{background:var(--nav-hover)}.status-summary strong{font:700 1.55rem var(--serif)}.status-summary span{display:flex;align-items:center;gap:.4rem;color:var(--muted);font-size:.8rem}"
-  , ".btn-primary,.btn-secondary,.btn-resolve,.btn-resolve-warn{display:inline-flex;align-items:center;gap:.35rem;padding:.48rem .85rem;border-radius:7px;font:700 .84rem var(--sans);text-decoration:none;cursor:pointer;white-space:nowrap}.btn-primary{border:1px solid var(--accent);background:var(--accent);color:#fff}.btn-primary:hover{filter:brightness(1.08)}.btn-secondary{border:1px solid var(--rule);background:var(--surface);color:var(--ink)}.btn-secondary:hover{border-color:var(--card-hover-border);background:var(--nav-hover)}.btn-resolve{border:1px solid color-mix(in srgb,var(--status-ready-ink) 55%,transparent);background:var(--status-ready-bg);color:var(--status-ready-ink)}.btn-resolve:hover{filter:brightness(1.06)}.btn-resolve-warn{border:1px solid color-mix(in srgb,var(--status-blocked-ink) 50%,transparent);background:var(--status-blocked-bg);color:var(--status-blocked-ink);list-style:none}.btn-resolve-warn::-webkit-details-marker{display:none}.id-with-copy{display:inline-flex;align-items:center;gap:.3rem}.copy-btn{position:relative;z-index:2;display:inline-grid;place-items:center;min-width:1.4rem;height:1.4rem;padding:0 .22rem;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--faint);font:.76rem/1 var(--sans);cursor:pointer}.copy-btn:hover{border-color:var(--rule);background:var(--paper-deep);color:var(--ink)}.copy-btn.copied{border-color:var(--status-ready-ink);color:var(--status-ready-ink)}"
-  , ".status-group{margin-top:1.75rem;scroll-margin-top:84px}.status-group h2{display:flex;align-items:center;gap:.5rem;margin:0 0 .7rem;font:700 1rem var(--sans)}.status-group h2 b,.detail-section>h2 b,.relation-groups dt b,.decision-waiting h3 b,.why-deps h3 b{min-width:1.6rem;padding:.05rem .45rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);text-align:center;font-size:.75rem;font-weight:650;letter-spacing:0;text-transform:none}.status-dot{display:inline-block;flex:0 0 auto;width:9px;height:9px;border-radius:50%}.status-dot.status-in-progress{background:var(--status-progress-ink)}.status-dot.status-ready{background:var(--status-ready-ink)}.status-dot.status-blocked{background:var(--status-blocked-ink)}.status-dot.status-backlog{background:var(--status-backlog-ink)}.status-dot.status-done{background:var(--status-done-ink)}.status-dot.status-cancelled,.status-dot.status-unknown{background:var(--status-cancelled-ink)}.issue-list{display:grid;gap:.7rem}.issue-card{position:relative;display:grid;gap:.45rem;padding:1rem 1.2rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface);box-shadow:var(--card-shadow)}.issue-card:hover,.issue-card.kbd-focus{border-color:var(--card-hover-border);box-shadow:var(--card-hover-shadow)}.issue-card.kbd-focus{outline:2px solid var(--focus);outline-offset:2px}.issue-card-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem .8rem;color:var(--faint);font-size:.75rem}.issue-card-top-left{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}.issue-card-top code{font-family:var(--mono)}.issue-card h3{margin:0;font:700 1.24rem/1.22 var(--serif);overflow-wrap:anywhere}.issue-card h3 a{text-decoration:none}.issue-card h3 a::after{content:'';position:absolute;inset:0;border-radius:10px}.issue-card h3 a:focus-visible{outline:none}.issue-card:has(h3 a:focus-visible){outline:3px solid var(--focus);outline-offset:3px}.issue-card:hover h3 a{color:var(--accent)}.issue-card p{max-width:78ch;margin:0;color:var(--muted);font:.98rem/1.45 var(--serif);overflow-wrap:anywhere}.issue-card p:empty{display:none}.tag-row{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin-top:.2rem}.tag-pill{position:relative;z-index:1;padding:.17rem .5rem;border-radius:999px;background:var(--paper-deep);color:var(--muted);text-decoration:none;font-size:.75rem}.tag-pill:hover{background:var(--tag-hover-bg);color:var(--tag-hover-ink)}.card-chip{position:relative;z-index:1;display:inline-flex;align-items:center;gap:.32rem;padding:.15rem .5rem;border-radius:999px;font-size:.73rem;font-weight:650}.card-chip .claim-dot{margin:0;width:6px;height:6px}.chip-claim{background:var(--status-ready-bg);color:var(--status-ready-ink)}.chip-contested{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.chip-contested .claim-dot{background:var(--status-cancelled-ink)}.chip-blocked,.chip-warn{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.chip-impact{background:var(--status-progress-bg);color:var(--status-progress-ink)}.chip-comments{border:1px solid var(--rule);background:transparent;color:var(--muted);font-weight:500}.status{display:inline-flex;align-items:center;flex:0 0 auto;width:max-content;padding:.12rem .45rem;border-radius:4px;font-size:.75rem;font-weight:700;letter-spacing:.01em;white-space:nowrap}.status-in-progress{background:var(--status-progress-bg);color:var(--status-progress-ink)}.status-ready{background:var(--status-ready-bg);color:var(--status-ready-ink)}.status-blocked,.status-waiting{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.status-backlog{background:var(--status-backlog-bg);color:var(--status-backlog-ink)}.status-done{background:var(--status-done-bg);color:var(--status-done-ink)}.status-cancelled{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.status-archived{background:var(--paper-deep);color:var(--muted)}.status-impact{background:var(--status-progress-bg);color:var(--status-progress-ink)}"
-  , ".breadcrumb{margin-bottom:1.5rem}.breadcrumb a{color:var(--muted);text-decoration:none;font-size:.85rem}.breadcrumb a:hover{color:var(--accent)}.record-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:.65rem 1rem;margin-bottom:1.25rem}.record-title{min-width:0}.record-header h1{font-size:clamp(1.85rem,4vw,2.85rem)}.record-status{display:flex;flex-wrap:wrap;justify-content:end;gap:.35rem;margin-top:.3rem}.record-tags,.record-meta,.record-claims,.jump-bar{grid-column:1/-1}.record-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem 1rem;margin:0;color:var(--muted);font-size:.85rem}.record-meta code{font:.8rem var(--mono);overflow-wrap:anywhere}.record-claims{list-style:none;margin:0;padding:0;font-size:.85rem}.record-claims li{display:flex;flex-wrap:wrap;align-items:center;gap:.2rem .5rem;margin:.2rem 0}.record-claims .claim-dot{margin:0}.claim-release-disclosure{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.45rem}.claim-release-disclosure summary{cursor:pointer;list-style:none;color:var(--faint);font-size:.76rem;font-weight:600;text-decoration:underline;text-decoration-color:transparent;text-underline-offset:.16em}.claim-release-disclosure summary::-webkit-details-marker{display:none}.claim-release-disclosure summary:hover,.claim-release-disclosure[open] summary{color:var(--accent);text-decoration-color:currentColor}.claim-release-panel{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.4rem .6rem;padding:.28rem .55rem;border:1px solid color-mix(in srgb,var(--accent) 40%,var(--rule));border-radius:6px;background:color-mix(in srgb,var(--accent-soft) 55%,var(--surface));font-size:.78rem;color:var(--muted)}.claim-release-form{display:inline-flex;margin:0}.claim-release-btn{padding:.18rem .55rem;border:1px solid var(--accent);border-radius:5px;background:var(--surface);color:var(--accent);font:700 .74rem var(--sans);cursor:pointer}.claim-release-btn:hover{background:var(--accent);color:#fff}.claim-other-owner{color:var(--faint);font-size:.76rem;font-style:italic}.jump-bar{display:flex;flex-wrap:wrap;gap:.4rem;padding-top:.25rem}.jump-bar a{padding:.2rem .55rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);text-decoration:none;font-size:.76rem;font-weight:650}.jump-bar a:hover{border-color:var(--accent);color:var(--accent)}.tag-pill-group{display:inline-flex;align-items:center;border-radius:999px;background:var(--paper-deep)}.tag-pill-group .tag-pill{background:transparent;padding-right:.2rem}.tag-remove-form{display:inline-flex;margin:0}.tag-remove-btn{display:inline-grid;place-items:center;min-width:1.45rem;min-height:1.45rem;margin-right:.1rem;padding:0;border:0;border-radius:50%;background:transparent;color:var(--muted);font-size:.88rem;line-height:1;cursor:pointer}.tag-remove-btn:hover{background:var(--accent-soft);color:var(--accent)}.tag-add-disclosure{display:inline-flex;align-items:center;gap:.35rem}.tag-add-disclosure summary{padding:.18rem .52rem;border:1px dashed var(--rule);border-radius:999px;color:var(--muted);font-size:.75rem;font-weight:650;cursor:pointer;list-style:none}.tag-add-disclosure summary::-webkit-details-marker{display:none}.tag-add-disclosure summary:hover{border-color:var(--accent);color:var(--accent)}.tag-add-disclosure[open]{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.35rem}.inline-tag-add{display:inline-flex;align-items:center;gap:.25rem;margin:0}.inline-tag-add input{width:9rem;padding:.2rem .5rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--ink);font-size:.78rem}.inline-tag-add input:focus{border-color:var(--focus)}.inline-tag-add button{padding:.2rem .55rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--ink);font-size:.74rem;font-weight:650;cursor:pointer}.inline-tag-add button:hover{border-color:var(--accent);color:var(--accent)}.paper{min-width:0;padding:clamp(1.35rem,3.5vw,2.75rem);border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 12px 40px #49311a0b}.detail-section{min-width:0;margin-top:1rem;padding:1.1rem 1.2rem;border:1px solid var(--rule);border-radius:9px;background:color-mix(in srgb,var(--surface) 72%,transparent);scroll-margin-top:84px}.detail-section>h2{display:flex;align-items:center;gap:.5rem;margin:0 0 .85rem;color:var(--muted);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase}.relation-groups{margin:0}.relation-groups>div+div{margin-top:.9rem}.relation-groups dt{display:flex;align-items:center;gap:.45rem;margin-bottom:.35rem;font-size:.85rem;font-weight:700}.relation-groups dd{margin:0}.relation-groups ul{list-style:none;margin:0;padding:0}.relation-row{display:flex;align-items:center;gap:.35rem}.relation-row>a{flex:1;min-width:0;display:flex;align-items:baseline;gap:.6rem;padding:.35rem .45rem;border-radius:6px;text-decoration:none}.relation-row>a:hover{background:var(--nav-hover)}.relation-row>a span:not(.status){flex:1;min-width:0;font:1rem/1.35 var(--serif);overflow-wrap:anywhere}.relation-row>a:hover span:not(.status){color:var(--accent)}.relation-row code{color:var(--faint);font:.75rem var(--mono)}.relation-remove-form{margin:0}.relation-remove-btn{display:grid;place-items:center;width:1.65rem;height:1.65rem;padding:0;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--faint);font-size:.95rem;cursor:pointer}.relation-remove-btn:hover{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}.link-disclosure{margin-top:.85rem;padding-top:.75rem;border-top:1px solid var(--rule)}.link-disclosure summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.84rem;font-weight:650}.link-disclosure summary:hover{color:var(--accent)}.link-add-form{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-top:.65rem}.link-add-form select,.link-add-form input{padding:.45rem .65rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:.86rem var(--sans)}.link-add-form input{flex:1 1 13rem;min-width:0}"
-  , ".why-panel{margin-bottom:1rem;padding:.8rem 1.05rem;border:1px solid var(--rule);border-radius:9px}.why-panel code{padding:.05em .26em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.82em var(--mono)}.why-ready{display:flex;align-items:center;gap:.65rem;border-color:color-mix(in srgb,var(--status-ready-ink) 35%,transparent);background:color-mix(in srgb,var(--status-ready-bg) 55%,var(--surface))}.why-ready .why-icon{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--status-ready-bg);color:var(--status-ready-ink);font-weight:700}.why-ready strong{display:block;font-size:.88rem;color:var(--status-ready-ink)}.why-ready span{color:var(--muted);font-size:.82rem}.why-blocked{border-color:color-mix(in srgb,var(--status-blocked-ink) 40%,transparent);background:color-mix(in srgb,var(--status-blocked-bg) 35%,var(--surface))}.why-blocked h2{margin:0 0 .4rem;font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--status-blocked-ink)}.why-reasons{margin:0;padding-left:1.2rem;font-size:.88rem}.why-deps,.why-findings{margin-top:.65rem;padding-top:.6rem;border-top:1px solid color-mix(in srgb,var(--rule) 70%,transparent)}.why-deps h3,.why-findings h3{display:flex;align-items:center;gap:.45rem;margin:0 0 .35rem;font-size:.78rem;color:var(--muted)}.why-deps ul,.why-findings ul{list-style:none;margin:0;padding:0;display:grid;gap:.3rem}.why-deps li{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;font-size:.86rem}.why-deps a{display:inline-flex;align-items:center;gap:.4rem;text-decoration:none}.why-deps a:hover span:not(.status){color:var(--accent)}.why-findings li{font-size:.84rem}.why-findings code{font:.78rem var(--mono);color:var(--status-blocked-ink)}"
-  , ".triage-section{display:grid;gap:.85rem}.triage-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}.triage-bar form{margin:0}.triage-note{color:var(--muted);font-size:.82rem}.answer-toggle{display:inline-flex;align-items:center;gap:.45rem;padding:.45rem .7rem;border:1px solid color-mix(in srgb,var(--status-blocked-ink) 40%,transparent);border-radius:7px;background:color-mix(in srgb,var(--status-blocked-bg) 35%,var(--surface));font-size:.85rem;font-weight:500;cursor:pointer}.answer-toggle input{width:1rem;height:1rem;accent-color:var(--accent)}.edit-issue-form label,.create-issue-form label,.decision-answer-form label,.force-resolve-form label{font-weight:700;font-size:.85rem}.edit-issue-form textarea,.create-issue-form textarea,.decision-answer-form textarea{width:100%;min-height:6rem;resize:vertical;padding:.7rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:1rem/1.45 var(--serif)}.edit-issue-form textarea::placeholder,.create-issue-form textarea::placeholder,.decision-answer-form textarea::placeholder,.issue-actions textarea::placeholder{font-family:var(--sans);font-size:.92rem;color:var(--faint)}.edit-issue-form input[type=text],.create-issue-form input[type=text],.create-issue-form select,.force-resolve-form input[type=text]{width:100%;padding:.58rem .75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:.95rem var(--sans)}.edit-disclosure{padding-top:.75rem;border-top:1px solid var(--rule)}.edit-disclosure summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.85rem;font-weight:650}.edit-disclosure summary:hover{color:var(--accent)}.edit-issue-form,.force-resolve-form{display:grid;gap:.55rem;margin-top:.75rem}.force-resolve-disclosure{width:100%}.force-resolve-form button,.edit-issue-form button{justify-self:start}.create-issue-panel{max-width:48rem}.create-issue-form{display:grid;gap:1rem}.form-field{display:grid;gap:.35rem}.form-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:1rem}.form-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}"
-  , ".decision-list,.finding-list{display:grid;gap:.85rem}.decision-card{display:grid;gap:.55rem;padding:1.05rem 1.2rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface);box-shadow:var(--card-shadow)}.decision-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.4rem .8rem;color:var(--faint);font-size:.76rem}.decision-badges{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}.decision-badges code{font-family:var(--mono)}.decision-title{margin:0;font:700 1.28rem/1.22 var(--serif)}.decision-title a{text-decoration:none}.decision-title a:hover{color:var(--accent)}.decision-excerpt{margin:0;color:var(--muted);font:.96rem/1.45 var(--serif)}.decision-expand{padding-top:.55rem;border-top:1px solid var(--rule)}.decision-expand summary{width:max-content;cursor:pointer;color:var(--accent);font-size:.84rem;font-weight:650}.decision-expand[open] summary{margin-bottom:.75rem}.decision-body{padding:.75rem .95rem;border-radius:7px;background:var(--paper-deep);font-size:.95rem;margin-bottom:.8rem}.decision-waiting{margin-bottom:.8rem}.decision-waiting h3{display:flex;align-items:center;gap:.45rem;margin:0 0 .45rem;color:var(--muted);font-size:.78rem;letter-spacing:.08em;text-transform:uppercase}.decision-waiting ul{list-style:none;margin:0;padding:0;display:grid;gap:.3rem}.decision-waiting a{display:flex;align-items:center;gap:.55rem;padding:.3rem .45rem;border-radius:6px;text-decoration:none}.decision-waiting a:hover{background:var(--nav-hover)}.decision-waiting a span:not(.status){flex:1;font:.95rem var(--serif)}.decision-waiting code{color:var(--faint);font:.75rem var(--mono)}.decision-answer-form{display:grid;gap:.55rem;padding-top:.8rem;border-top:1px solid var(--rule)}"
-  , ".health-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.75rem;margin-bottom:1.25rem}.health-metric{display:grid;gap:.2rem;padding:.9rem 1rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);text-decoration:none}.health-metric strong{font:700 1.75rem/1.05 var(--serif)}.health-metric span{color:var(--muted);font-size:.8rem}.health-metric.metric-error{border-color:color-mix(in srgb,var(--status-cancelled-ink) 50%,transparent);background:color-mix(in srgb,var(--status-cancelled-bg) 35%,var(--surface))}.health-metric.metric-error strong{color:var(--status-cancelled-ink)}.health-metric.metric-warn{border-color:color-mix(in srgb,var(--status-blocked-ink) 50%,transparent);background:color-mix(in srgb,var(--status-blocked-bg) 35%,var(--surface))}.health-metric.metric-warn strong{color:var(--status-blocked-ink)}.finding-card{display:grid;gap:.45rem;padding:1rem 1.15rem;border:1px solid var(--rule);border-left:4px solid var(--rule);border-radius:9px;background:var(--surface)}.finding-card.sev-error{border-left-color:var(--status-cancelled-ink)}.finding-card.sev-warn{border-left-color:var(--status-blocked-ink)}.finding-card header{display:flex;align-items:center;gap:.55rem}.sev-badge{padding:.1rem .45rem;border-radius:4px;font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em}.sev-badge.sev-error{background:var(--status-cancelled-bg);color:var(--status-cancelled-ink)}.sev-badge.sev-warn{background:var(--status-blocked-bg);color:var(--status-blocked-ink)}.finding-code{color:var(--muted);font:.8rem var(--mono)}.finding-root-row{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.25rem .75rem}.finding-root{text-decoration:none;font:700 1.1rem var(--serif);min-width:0;overflow-wrap:anywhere}.finding-root:hover strong{color:var(--accent)}.finding-root-row code{color:var(--faint);font:.76rem var(--mono);white-space:nowrap}.finding-message{margin:0;color:var(--ink);font-size:.94rem}.finding-message code,.finding-hint code{padding:.06em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.82em var(--mono)}.finding-waiting{font-size:.84rem;color:var(--muted)}.finding-waiting a{color:var(--accent)}.finding-hint{margin:0;padding:.55rem .75rem;border-radius:6px;background:var(--paper-deep);color:var(--muted);font-size:.84rem}"
-  , ".kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:.75rem 1.25rem;margin:0}.kv-grid dt{color:var(--muted);font-size:.76rem;text-transform:uppercase;letter-spacing:.08em}.kv-grid dd{margin:.2rem 0 0;font-size:.92rem;overflow-wrap:anywhere}.kv-grid code{font:.82rem var(--mono)}.data-table{width:100%;border-collapse:collapse;background:var(--surface);font:.84rem/1.45 var(--sans)}.data-table th,.data-table td{padding:.55rem .7rem;border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.data-table th{background:var(--paper-deep);font-weight:700}.data-table tbody tr:last-child td{border-bottom:0}.data-table code{font:.78rem var(--mono);overflow-wrap:anywhere}.muted-cell{color:var(--faint);font-size:.8rem;font-style:italic}.config-overridden td:first-child code{color:var(--accent);font-weight:700}.issue-ref-link,.doc-ref-link,.commit-ref-link{text-decoration:none}.issue-ref-link code{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--rule))}.issue-ref-link:hover code{background:var(--accent-soft)}.doc-ref-link code{color:var(--blue);border-color:color-mix(in srgb,var(--blue) 42%,var(--rule))}.doc-ref-link:hover code{background:color-mix(in srgb,var(--blue) 14%,var(--surface))}.commit-ref-link code{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 42%,var(--rule))}.commit-ref-link:hover code{background:color-mix(in srgb,var(--amber) 14%,var(--surface))}.missing-file-link{color:var(--muted)!important;text-decoration:underline dashed;text-underline-offset:.18em}.missing-file-link:hover{color:var(--amber)!important}.file-notice{margin-bottom:1rem;padding:.72rem 1rem;border:1px solid var(--rule);border-left:4px solid var(--blue);border-radius:8px;background:color-mix(in srgb,var(--blue) 8%,var(--surface));font-size:.88rem;line-height:1.5}.file-notice-warn{border-left-color:var(--amber);background:color-mix(in srgb,var(--status-blocked-bg) 45%,var(--surface))}.file-notice code{padding:.05em .26em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.82em var(--mono)}.file-notice a{color:var(--accent);font-weight:600}.file-fallback-card{margin-top:1rem;padding:1.05rem 1.2rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface)}.file-fallback-card h2{margin:0 0 .5rem;font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}.file-fallback-list{list-style:none;margin:0;padding:0;display:grid;gap:.35rem}.file-fallback-list a{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.45rem;padding:.35rem .5rem;border-radius:6px;text-decoration:none;color:var(--ink)}.file-fallback-list a:hover{background:var(--nav-hover);color:var(--accent)}.file-fallback-list code{color:var(--muted);font:.8rem var(--mono)}.hover-preview{position:fixed;z-index:110;width:min(360px,calc(100vw - 24px));padding:.8rem .95rem;border:1px solid var(--card-hover-border);border-radius:10px;background:var(--surface);color:var(--ink);box-shadow:0 12px 36px #0805052e,0 2px 8px #08050514;font:.84rem/1.45 var(--sans);pointer-events:auto}.hover-preview[hidden]{display:none}.hover-preview-head{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin-bottom:.35rem;font-size:.74rem;color:var(--muted)}.hover-preview-head code{padding:.04em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep);font:.74rem var(--mono);color:var(--muted)}.hover-preview-eyebrow{font-weight:750;letter-spacing:.08em;text-transform:uppercase;font-size:.68rem;color:var(--accent)}.hover-preview-title{margin:0 0 .3rem;font:700 1.02rem/1.25 var(--serif);color:var(--ink);overflow-wrap:anywhere}.hover-preview-path{margin:0 0 .35rem;color:var(--muted);font:.74rem var(--mono);overflow-wrap:anywhere}.hover-preview-excerpt{margin:0;color:var(--muted);font:.86rem/1.45 var(--serif);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.hover-preview-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin-top:.45rem;font-size:.74rem;color:var(--faint)}.hover-preview-list{list-style:none;margin:.45rem 0 0;padding:.45rem 0 0;border-top:1px solid var(--rule);display:grid;gap:.3rem}.hover-preview-list li{display:flex;align-items:center;gap:.4rem;font-size:.8rem;min-width:0}.hover-preview-list li span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.commit-stat,.commit-diff{margin:0;padding:.85rem 1rem;border:1px solid var(--rule);border-radius:6px;background:var(--surface);overflow-x:auto;font:.8rem/1.5 var(--mono)}.commit-diff code{display:block}.diff-meta{color:var(--muted);font-weight:700}.diff-hunk{color:var(--blue)}.diff-add{color:var(--green)}.diff-del{color:var(--accent)}"
-  , ".anchor-state{font-weight:700;font-size:.75rem}.anchor-ok{color:var(--status-ready-ink)}.anchor-fail{color:var(--status-blocked-ink)}"
-  , ".kbd-modal{position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:1rem;background:color-mix(in srgb,#000 55%,transparent);backdrop-filter:blur(4px)}.kbd-modal[hidden]{display:none}.kbd-modal-card{width:min(420px,100%);padding:1.25rem;border:1px solid var(--rule);border-radius:11px;background:var(--surface);box-shadow:0 20px 60px #0006}.kbd-modal-card header{display:flex;align-items:center;justify-content:space-between;margin-bottom:.85rem}.kbd-modal-card h2{margin:0;font:700 1.25rem var(--serif)}.kbd-close{width:28px;height:28px;border:1px solid var(--rule);border-radius:50%;background:transparent;color:var(--muted);font-size:1.1rem;cursor:pointer}.kbd-close:hover{border-color:var(--accent);color:var(--accent)}.kbd-list{display:grid;gap:.5rem;margin:0}.kbd-list div{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.3rem 0;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}.kbd-list div:last-child{border-bottom:0}.kbd-list dd{margin:0;color:var(--muted);font-size:.88rem}.kbd-list kbd{display:inline-block;min-width:1.6rem;padding:.12rem .4rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);text-align:center;font:.78rem var(--mono)}.backlink-list{list-style:none;margin:0;padding:0;display:grid;gap:.65rem}.backlink-item{padding:.65rem .8rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface)}.backlink-top{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.25rem .75rem}.backlink-link{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.45rem;text-decoration:none;min-width:0}.backlink-link strong{font:700 1rem/1.3 var(--serif);overflow-wrap:anywhere}.backlink-link:hover strong{color:var(--accent)}.backlink-meta{color:var(--muted);font-size:.76rem;white-space:nowrap}.backlink-meta code{font:.74rem var(--mono)}.backlink-snippet{margin:.35rem 0 0;color:var(--muted);font:.88rem/1.45 var(--serif);overflow-wrap:anywhere}.backlink-snippet code{font:.8rem/1.45 var(--mono);color:var(--muted)}.backlink-group{margin-top:.85rem}.backlink-group:first-of-type{margin-top:0}.backlink-subhead{display:flex;align-items:center;gap:.45rem;margin:0 0 .45rem;font-size:.76rem;font-weight:700;color:var(--muted);letter-spacing:.04em;text-transform:uppercase;cursor:pointer;list-style:none;user-select:none}.backlink-subhead::-webkit-details-marker{display:none}.backlink-subhead:hover{color:var(--accent)}.backlink-group:not([open]) .backlink-subhead{margin-bottom:0}.backlink-chevron{display:inline-block;width:.42rem;height:.42rem;border-right:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(-45deg);transition:transform .12s ease;margin-right:.1rem}.backlink-group[open] .backlink-chevron{transform:rotate(45deg) translateY(-1px)}.backlink-subhead b{padding:.02rem .4rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);font-size:.72rem}.backlink-file-label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.45rem;min-width:0}.backlink-file-label code{font:.84rem var(--mono);color:var(--ink);overflow-wrap:anywhere}.backlink-archived{opacity:.72}.backlink-conv-title{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.4rem;min-width:0}.backlink-conv-title strong{font:700 .98rem/1.3 var(--serif);overflow-wrap:anywhere}.conv-badge{display:inline-flex;align-items:center;padding:.12rem .45rem;border-radius:4px;font-size:.72rem;font-weight:700;letter-spacing:.02em;background:var(--paper-deep);color:var(--muted)}.conv-src-codex{background:color-mix(in srgb,var(--green) 16%,var(--surface));color:var(--green)}.conv-src-claude{background:color-mix(in srgb,var(--amber) 18%,var(--surface));color:var(--amber)}.conv-src-antigravity{background:color-mix(in srgb,var(--blue) 16%,var(--surface));color:var(--blue)}.conv-src-t3{background:var(--accent-soft);color:var(--accent)}.backlink-more{margin-top:.55rem}.backlink-more[open]{display:flex;flex-direction:column;margin-top:.65rem}.backlink-more summary{width:max-content;cursor:pointer;padding:.24rem .62rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);font:.78rem var(--sans);font-weight:650;list-style:none}.backlink-more summary::-webkit-details-marker{display:none}.backlink-more summary:hover{border-color:var(--accent);color:var(--accent)}.backlink-more[open]>summary{order:2;margin-top:.55rem}.backlink-more[open] .more-closed{display:none}.backlink-more:not([open]) .more-open{display:none}.open-app-btn{display:inline-flex;align-items:center;gap:.2rem;padding:.12rem .48rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);color:var(--muted);font:.72rem var(--sans);font-weight:650;text-decoration:none;white-space:nowrap}.open-app-btn:hover{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}.notice-banner{margin:0 0 .85rem;padding:.55rem .8rem;border:1px solid color-mix(in srgb,var(--green) 45%,var(--rule));border-radius:7px;background:color-mix(in srgb,var(--green) 10%,var(--surface));color:var(--ink);font-size:.88rem}.section-note{margin:0 0 .85rem;color:var(--muted);font-size:.86rem}.idx-breakdown{margin:.7rem 0 .85rem;font-size:.86rem;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}.idx-form{display:grid;gap:.75rem;margin-top:.5rem}.idx-check-group{display:grid;gap:.45rem}.idx-sources{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem .9rem}.idx-sources-label{font-size:.82rem;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.idx-check{display:inline-flex;align-items:center;gap:.45rem;font-size:.9rem;cursor:pointer}.idx-actions{display:flex;flex-wrap:wrap;gap:.55rem;align-items:center}.idx-reindex-form{margin-top:.65rem}.conv-actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.5rem}.conv-copy-btn{width:auto;height:auto;padding:.38rem .75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:.8rem var(--sans)}.conv-copy-btn code{font:.78rem var(--mono)}.conv-thread{display:grid;gap:1rem}.backlink-parent{color:var(--muted);font:.92rem/1.3 var(--serif)}.backlink-parent:hover{color:var(--accent)}.backlink-path-sep,.conv-lineage-sep{color:var(--faint)}.conv-subagent-tag{padding:.04rem .38rem;border:1px solid var(--rule);border-radius:4px;color:var(--muted);font:.68rem var(--sans);font-weight:700;letter-spacing:.03em;text-transform:uppercase}.backlink-subagents{margin-top:.4rem;font-size:.82rem}.backlink-subagents summary{width:max-content;cursor:pointer;color:var(--muted);font-weight:650}.backlink-subagents summary:hover{color:var(--accent)}.backlink-subagents ul{list-style:none;margin:.35rem 0 0;padding:0 0 0 .9rem;display:grid;gap:.2rem;border-left:2px solid var(--rule)}.backlink-subagents a{font-family:var(--serif)}.conv-lineage{display:flex;flex-wrap:wrap;align-items:baseline;gap:.3rem .5rem;margin:-.75rem 0 1rem;font-size:.85rem}.conv-lineage-label{color:var(--faint);font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.conv-lineage a{color:var(--muted);font-family:var(--serif);text-decoration:none;overflow-wrap:anywhere}.conv-lineage a:hover{color:var(--accent);text-decoration:underline}.conv-lineage-current{color:var(--ink);font-family:var(--serif);overflow-wrap:anywhere}.conv-children{margin:0 0 1rem;padding:.6rem .9rem;border:1px solid var(--rule);border-radius:8px;background:color-mix(in srgb,var(--surface) 72%,transparent)}.conv-children summary{cursor:pointer;color:var(--muted);font-size:.8rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase}.conv-children summary:hover{color:var(--accent)}.conv-children ul{list-style:none;margin:.55rem 0 0;padding:0;display:grid;gap:.4rem}.conv-children li{display:flex;flex-wrap:wrap;align-items:baseline;gap:.3rem .6rem}.conv-child-link{min-width:0;font:650 .95rem/1.3 var(--serif);text-decoration:none;overflow-wrap:anywhere}.conv-child-link:hover{color:var(--accent)}.conv-child-meta{color:var(--muted);font-size:.76rem}.conv-launch-link{margin-left:auto;color:var(--muted);font-size:.76rem;text-decoration:none;white-space:nowrap}.conv-launch-link:hover{color:var(--accent);text-decoration:underline}.conv-launched{display:flex;flex-wrap:wrap;align-items:baseline;gap:.45rem;padding:.5rem .8rem;border:1px dashed color-mix(in srgb,var(--accent) 40%,var(--rule));border-radius:7px;font-size:.85rem}.conv-launched span{color:var(--muted);font-size:.72rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase}.conv-launched a{font-family:var(--serif);font-weight:650;text-decoration:none;overflow-wrap:anywhere}.conv-launched a:hover{color:var(--accent)}.conv-view-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem;padding:.6rem .9rem;border:1px solid var(--rule);border-radius:8px;background:var(--paper-deep);color:var(--muted);font-size:.84rem}.conv-ellipsis{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:.55rem;padding:.7rem 1rem;border:1px dashed var(--rule);border-radius:9px;background:color-mix(in srgb,var(--surface) 60%,transparent);color:var(--muted);text-decoration:none;font-size:.85rem}.conv-ellipsis:hover{border-color:var(--accent);color:var(--accent);background:var(--surface)}.conv-ellipsis span{font:700 1.1rem var(--mono);letter-spacing:.1em}.conv-ellipsis small{color:var(--faint)}.conv-turn{display:grid;gap:.75rem;padding:1.1rem 1.25rem;border:1px solid var(--rule);border-radius:10px;background:var(--surface);scroll-margin-top:88px}.conv-turn-match{border-color:color-mix(in srgb,var(--accent) 45%,var(--rule));box-shadow:inset 3px 0 var(--accent),var(--card-shadow)}.conv-turn-label{display:flex;align-items:center;gap:.45rem;color:var(--faint);font-size:.74rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase}.conv-match-pill{padding:.06rem .4rem;border-radius:999px;background:var(--accent-soft);color:var(--accent);letter-spacing:.02em;text-transform:none}.conv-msg{display:grid;gap:.35rem;padding:.85rem 1rem;border-radius:8px}.conv-msg header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.5rem;font-size:.78rem;color:var(--muted)}.conv-msg header strong{color:var(--ink);font-size:.8rem;letter-spacing:.04em;text-transform:uppercase}.conv-msg-user{border:1px solid var(--rule);background:var(--paper-deep)}.conv-msg-notify{border:1px dashed color-mix(in srgb,var(--blue) 45%,var(--rule));background:color-mix(in srgb,var(--blue) 6%,var(--surface));padding:.65rem .9rem}.conv-msg-notify header strong{color:var(--blue)}.conv-notify-meta{padding:.06rem .42rem;border:1px solid color-mix(in srgb,var(--blue) 35%,var(--rule));border-radius:999px;background:var(--surface);color:var(--muted);font:.72rem var(--mono)}.conv-msg-assistant{border:1px solid color-mix(in srgb,var(--rule) 75%,transparent);background:var(--surface)}.conv-msg .markdown{font-size:.98rem;line-height:1.62}.conv-trace{border:1px solid var(--rule);border-radius:7px;background:color-mix(in srgb,var(--paper-deep) 65%,var(--surface))}.conv-trace summary{padding:.5rem .8rem;cursor:pointer;color:var(--muted);font-size:.8rem;font-weight:650}.conv-trace summary:hover{color:var(--accent)}.conv-trace-body{display:grid;gap:.6rem;padding:0 .8rem .8rem}.conv-thought,.conv-tool{display:grid;gap:.25rem}.conv-trace-label{font:.72rem var(--mono);font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.conv-thought pre,.conv-tool pre{margin:0;padding:.6rem .75rem;border:1px solid var(--rule);border-radius:5px;background:var(--surface);color:var(--muted);font:.78rem/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;max-height:18rem;overflow:auto}.cmd-palette-btn{display:inline-flex;align-items:center;gap:.45rem;height:30px;padding:0 .6rem;border:1px solid var(--rule);border-radius:999px;background:var(--surface);color:var(--muted);font:.78rem var(--sans);cursor:pointer}.cmd-palette-btn:hover{border-color:var(--amber);color:var(--ink)}.cmd-palette-btn kbd{padding:.05rem .3rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font:.7rem var(--mono);color:var(--muted)}.cmd-palette{position:fixed;inset:0;z-index:130;display:grid;place-items:start center;padding:min(12vh,5rem) 1rem 1rem;background:color-mix(in srgb,#000 50%,transparent);backdrop-filter:blur(4px)}.cmd-palette[hidden]{display:none}.cmd-palette-card{width:min(620px,100%);border:1px solid var(--card-hover-border);border-radius:12px;background:var(--surface);box-shadow:0 24px 64px #08050555;overflow:hidden}.cmd-palette-input-row{display:flex;align-items:center;gap:.6rem;padding:.75rem 1rem;border-bottom:1px solid var(--rule)}.cmd-palette-icon{color:var(--muted);font-size:1.15rem;line-height:1}.cmd-palette-input-row input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--ink);font:1rem var(--sans)}.cmd-palette-input-row input:focus-visible{outline:none}.cmd-palette-input-row kbd,.cmd-palette-foot kbd{padding:.08rem .32rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font:.72rem var(--mono);color:var(--muted)}.cmd-palette-results{list-style:none;margin:0;padding:.35rem;max-height:min(55vh,420px);overflow:auto}.cmd-palette-results:empty{padding:0}.cmd-palette-empty{padding:1.25rem 1rem;text-align:center;color:var(--muted);font-size:.9rem}.cmd-palette-item a{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.65rem;padding:.55rem .7rem;border-radius:7px;text-decoration:none;color:var(--ink)}.cmd-palette-item a:hover,.cmd-palette-item.active a{background:var(--paper-deep)}.cmd-palette-item.active a{box-shadow:inset 3px 0 var(--accent)}.cmd-palette-kind{min-width:3.4rem;text-align:center;padding:.12rem .4rem;border-radius:4px;font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;background:var(--paper-deep);color:var(--muted)}.cmd-palette-kind.kind-doc{background:color-mix(in srgb,var(--blue) 15%,var(--surface));color:var(--blue)}.cmd-palette-kind.kind-file{background:color-mix(in srgb,var(--green) 15%,var(--surface));color:var(--green)}.cmd-palette-kind.kind-commit{background:color-mix(in srgb,var(--amber) 18%,var(--surface));color:var(--amber)}.cmd-palette-kind.kind-tag{background:var(--accent-soft);color:var(--accent)}.cmd-palette-kind.kind-action{background:color-mix(in srgb,var(--focus) 15%,var(--surface));color:var(--focus)}.cmd-palette-kind.kind-nav{background:var(--paper-deep);color:var(--muted)}.cmd-palette-kind.kind-shortcut{background:var(--paper-deep);color:var(--muted)}.cmd-palette-main{min-width:0}.cmd-palette-title{display:block;font:650 .95rem/1.25 var(--serif);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cmd-palette-sub{display:block;color:var(--muted);font:.76rem/1.3 var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cmd-palette-code{color:var(--faint);font:.74rem var(--mono);white-space:nowrap}kbd.cmd-palette-code{padding:.1rem .38rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);color:var(--muted)}.cmd-palette-foot{display:flex;flex-wrap:wrap;gap:.9rem;padding:.5rem 1rem;border-top:1px solid var(--rule);background:var(--paper-deep);color:var(--muted);font-size:.74rem}.cmd-palette-foot span{display:inline-flex;align-items:center;gap:.3rem}"
-  , ".markdown{font:1.08rem/1.72 var(--serif);overflow-wrap:anywhere}.markdown>:is(p,ul,ol,blockquote,h1,h2,h3,h4,h5,h6){max-width:72ch}.markdown>*:first-child{margin-top:0}.markdown>*:last-child{margin-bottom:0}.markdown h1,.markdown h2,.markdown h3,.markdown h4{font-family:var(--sans);line-height:1.16;letter-spacing:-.025em;scroll-margin-top:90px}.markdown h1{font-size:2rem}.markdown h2{margin:2.2rem 0 .8rem;padding-top:.4rem;border-top:1px solid var(--rule);font-size:1.48rem}.markdown h3{margin:1.7rem 0 .6rem;font-size:1.16rem}.markdown p{margin:.85rem 0}.markdown ul,.markdown ol{padding-left:1.35rem}.markdown li{margin:.3rem 0}.markdown blockquote{margin:1.3rem 0;padding:.1rem 0 .1rem 1.1rem;border-left:3px solid var(--quote-rule);color:var(--muted)}.markdown pre{overflow:auto;margin:1.15rem 0;padding:1rem 1.1rem;border:1px solid var(--rule);border-radius:7px;background:var(--paper-deep);font:13px/1.55 var(--mono);tab-size:2}.markdown code{font:.82em var(--mono)}.markdown p code,.markdown li code{padding:.08em .28em;border:1px solid var(--rule);border-radius:3px;background:var(--paper-deep)}.markdown a{color:var(--accent);text-underline-offset:.14em}.markdown hr{margin:2rem 0;border:0;border-top:1px solid var(--rule)}.markdown img{display:block;max-width:100%;height:auto;margin:1rem auto;border-radius:6px}.markdown .image-reference{color:var(--muted);font-style:italic}.table-scroll{max-width:100%;overflow-x:auto;margin:1.25rem 0;border:1px solid var(--rule);border-radius:7px}.markdown table{width:100%;border-collapse:collapse;overflow-wrap:normal;background:var(--surface);font:.82rem/1.45 var(--sans)}.markdown th,.markdown td{min-width:7rem;padding:.58rem .7rem;border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);text-align:left;vertical-align:top}.markdown th:last-child,.markdown td:last-child{border-right:0}.markdown tbody tr:last-child td{border-bottom:0}.markdown th{background:var(--paper-deep);font-weight:750}.markdown .align-center{text-align:center}.markdown .align-right{text-align:right}.source-link{display:inline-flex;align-items:baseline;gap:.3rem;padding:.05rem .38rem;border:1px solid var(--rule);border-radius:4px;background:var(--paper-deep);font-size:.88em}.source-link code{padding:0;border:0;background:transparent;color:var(--muted)}.comment-list{display:grid;gap:.65rem;min-width:0}.comment{min-width:0;padding:.85rem 1rem;border-left:3px solid var(--rule);background:var(--surface)}.comment .markdown{min-width:0;font-size:.95rem}.comment .markdown pre{max-width:100%}.comment header{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .75rem;margin-bottom:.35rem}.comment header strong{font:700 .8rem var(--mono)}.comment header time{color:var(--muted);font-size:.8rem}.anchor-list{display:grid;gap:.7rem}.anchor-list article{padding:.8rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface)}.anchor-list header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1rem;color:var(--muted);font-size:.75rem}.anchor-list pre{overflow:auto;white-space:pre-wrap;font:12px/1.45 var(--mono)}"
-  , ".empty{margin:.5rem 0;color:var(--muted);font:italic .95rem var(--serif)}.empty.compact{font-size:.8rem}.empty-state{display:grid;place-items:center;padding:4rem 1rem;border:1px dashed var(--rule);border-radius:10px;text-align:center}.empty-state span{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;background:var(--empty-bg);color:var(--empty-ink);font-size:1.2rem}.empty-state h2{margin:.8rem 0 .2rem;font:700 1.4rem var(--serif)}.empty-state p{margin:0;color:var(--muted)}.empty-state code{font:.85em var(--mono)}"
-  , ".repo-switcher{position:relative;justify-self:start;min-width:0;max-width:100%}.repo-switcher summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:.55rem;align-items:baseline;cursor:pointer;list-style:none}.repo-switcher summary::-webkit-details-marker{display:none}.repo-switcher summary::after{content:'▾';grid-column:3;grid-row:1/3;align-self:center;color:var(--muted);font-size:.8rem}.repo-switcher[open] summary::after{content:'▴'}.repo-switcher summary:hover strong{color:var(--accent)}.repo-switcher summary>span{grid-row:1/3;color:var(--faint);font-size:.75rem;letter-spacing:.08em;text-transform:uppercase}.repo-switcher summary>strong{font:700 .86rem var(--serif)}.repo-switcher summary>small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:absolute;z-index:50;top:calc(100% + .7rem);left:0;display:grid;width:min(560px,85vw);padding:.45rem;border:1px solid var(--rule);border-radius:9px;background:var(--surface);box-shadow:0 14px 45px #08050555}.repo-switcher nav a{display:grid;padding:.55rem .65rem;border-radius:6px;text-decoration:none}.repo-switcher nav a:hover{background:var(--paper-deep)}.repo-switcher nav a[aria-current='page']{background:var(--paper-deep);box-shadow:inset 3px 0 var(--accent)}.repo-switcher nav strong{font:.9rem var(--serif)}.repo-switcher nav small{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}"
-  , ".issue-actions{display:grid;gap:1rem;margin-top:1rem;padding:1.2rem;border:1px solid var(--rule);border-radius:9px;background:var(--paper-deep)}.issue-actions>h2{margin:0;color:var(--muted);font-size:.75rem;letter-spacing:.1em;text-transform:uppercase}.issue-actions>p{margin:0}.issue-actions form{display:grid;gap:.55rem}.issue-actions label{font-weight:700;font-size:.85rem}.issue-actions textarea{width:100%;min-height:7rem;resize:vertical;padding:.75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:1rem/1.45 var(--serif)}.issue-actions textarea:focus{border-color:var(--focus)}.issue-actions button{justify-self:start;padding:.48rem .8rem;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#fff;font-weight:700;cursor:pointer}.issue-actions .reject-form button{border-color:var(--rule);background:var(--surface);color:var(--accent)}.issue-actions .reject-form button:hover{border-color:var(--accent);background:var(--accent-soft)}.reject-disclosure{padding-top:.9rem;border-top:1px solid var(--rule)}.reject-disclosure summary{width:max-content;cursor:pointer;color:var(--muted);font-size:.85rem;font-weight:650}.reject-disclosure summary:hover{color:var(--accent)}.reject-disclosure[open] summary{margin-bottom:.75rem}.reject-disclosure .form-error{margin-bottom:.75rem}.form-error{margin:0;padding:.65rem .8rem;border:1px solid var(--accent);border-radius:7px;background:var(--accent-soft);color:var(--ink);font-size:.9rem}.unsent-label{display:block;margin-top:.75rem;font-weight:700;font-size:.85rem}.unsent-response{width:100%;min-height:6rem;margin-top:.4rem;padding:.75rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:1rem/1.45 var(--serif)}.empty-daemon{display:grid;place-items:center;min-height:100vh;padding:2rem;text-align:center}.empty-daemon img{width:96px}.empty-daemon h1{margin:.6rem 0 0;font:700 2.2rem var(--serif)}.empty-daemon p{max-width:50ch;margin:.3rem;color:var(--muted)}"
-  , ":root[data-theme='dark']{color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#aaa69d;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#7db8e8;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#1e3348;--status-progress-ink:#7db8e8;--status-ready-bg:#1d3a30;--status-ready-ink:#6cd1a8;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#272e2c;--status-done-ink:#9aa8a0;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#1d3a30;--empty-ink:#6cd1a8;--quote-rule:var(--amber)}"
-  , "@media(prefers-color-scheme:dark){:root:not([data-theme='light']){color-scheme:dark;--paper:#151719;--paper-deep:#1b1e20;--surface:#24282b;--ink:#f1ede4;--muted:#bbb7ae;--faint:#aaa69d;--rule:#3c4246;--accent:#d55348;--accent-soft:#472522;--focus:#dfb657;--green:#58b99b;--amber:#d6aa50;--blue:#7db8e8;--topbar-fill:color-mix(in srgb,var(--paper) 90%,transparent);--mark-fill:linear-gradient(145deg,#b72f2c,var(--accent));--mark-ink:#fff2d2;--mark-shadow:inset 0 0 0 1px #f0c86742,0 3px 14px #08050566;--live-halo:color-mix(in srgb,var(--green) 20%,transparent);--nav-hover:color-mix(in srgb,var(--surface) 78%,var(--paper));--tag-active-border:var(--amber);--tag-active-bg:color-mix(in srgb,var(--amber) 14%,var(--surface));--tag-active-ink:#f0cc74;--selected-shadow:inset 0 -2px var(--accent),0 1px 5px #08050566;--card-shadow:0 3px 16px #08050533;--card-hover-border:#646a6e;--card-hover-shadow:0 10px 30px #08050566;--tag-hover-bg:color-mix(in srgb,var(--accent) 20%,var(--surface));--tag-hover-ink:#f08d7e;--status-progress-bg:#1e3348;--status-progress-ink:#7db8e8;--status-ready-bg:#1d3a30;--status-ready-ink:#6cd1a8;--status-blocked-bg:#44361d;--status-blocked-ink:#e2bb66;--status-backlog-bg:#303438;--status-backlog-ink:#c7c3ba;--status-done-bg:#272e2c;--status-done-ink:#9aa8a0;--status-cancelled-bg:#472725;--status-cancelled-ink:#e88c82;--empty-bg:#1d3a30;--empty-ink:#6cd1a8;--quote-rule:var(--amber)}}"
-  , ":root[data-theme='dark'] .theme-toggle,:root[data-theme='dark'] .kbd-help-btn{color:#dcd6ca}@media(prefers-color-scheme:dark){:root:not([data-theme='light']) .theme-toggle,:root:not([data-theme='light']) .kbd-help-btn{color:#dcd6ca}}"
-  , "@media(max-width:800px){.topbar{grid-template-columns:auto minmax(0,1fr) auto;gap:.75rem;padding:0 1rem}.brand small{display:none}.repo-switcher summary{grid-template-columns:minmax(0,1fr) auto}.repo-switcher summary::after{grid-column:2;grid-row:1}.repo-switcher summary>span,.repo-switcher summary>small{display:none}.repo-switcher summary>strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.repo-switcher nav{position:fixed;top:68px;right:.75rem;left:.75rem;width:auto}.nav-toggle{display:none}.nav-toggle-btn{display:flex;align-items:center;gap:.35rem;padding:.35rem .6rem;border:1px solid var(--rule);border-radius:7px;background:var(--surface);color:var(--ink);font:650 .85rem var(--sans);cursor:pointer}.nav-toggle-btn[aria-expanded='true']{border-color:var(--accent);color:var(--accent)}.kbd-help-btn{display:none}.app-layout{display:block}.sidebar{display:none;position:static;height:auto;padding:1rem;border-right:0;border-bottom:1px solid var(--rule)}body.nav-open .sidebar,.nav-toggle:checked~.app-layout .sidebar{display:block}.side-section{margin-top:1.25rem}.workspace{padding:1.1rem 1rem 3rem}.breadcrumb{margin-bottom:.9rem}.status-summary{display:flex;flex-wrap:wrap;gap:.4rem;border:0}.status-summary a,.status-summary a:last-child{padding:.35rem .6rem;border:1px solid var(--rule);border-radius:8px;background:var(--surface)}.status-summary strong{font-size:1.1rem}.relation-row code{display:none}.record-header{grid-template-columns:minmax(0,1fr);gap:.5rem;margin-bottom:.9rem}.record-status{grid-row:2;justify-content:start;margin:0}.why-panel{padding:.7rem .85rem;margin-bottom:.8rem}.tag-remove-btn{min-width:2rem;min-height:2rem;font-size:1rem}.copy-btn{min-width:1.8rem;height:1.8rem}.ref-inventory{grid-template-columns:repeat(2,minmax(0,1fr))}.responsive-table thead{display:none}.responsive-table,.responsive-table tbody,.responsive-table tr,.responsive-table td{display:block;width:100%}.responsive-table tr{padding:.65rem .75rem;border-bottom:1px solid var(--rule)}.responsive-table tr:last-child{border-bottom:0}.responsive-table td{padding:.22rem 0;border:0;display:flex;flex-wrap:wrap;justify-content:space-between;gap:.2rem .75rem}.responsive-table td::before{content:attr(data-label);color:var(--muted);font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em}.live-indicator{font-size:0}.live-indicator span{margin-right:.2rem}}@media(max-width:480px){.brand>span:last-child{display:none}}"
-  ]
-
-escape :: Text -> Text
-escape = Text.concatMap $ \case
-  '&' -> "&amp;"
-  '<' -> "&lt;"
-  '>' -> "&gt;"
-  '\"' -> "&quot;"
-  '\'' -> "&#39;"
-  character -> Text.singleton character
-
-urlComponent :: Text -> Text
-urlComponent = Text.decodeUtf8 . urlEncode True . Text.encodeUtf8
-
-tshow :: Show a => a -> Text
-tshow = Text.pack . show
+styles = Text.decodeUtf8 appStylesheet
 
 statusClass :: Text -> Text
 statusClass status = case status of
@@ -7023,33 +5701,6 @@ statusClass status = case status of
   "done" -> "done"
   "cancelled" -> "cancelled"
   _ -> "unknown"
-
-validHost :: Request -> Bool
-validHost request = case requestHeaderHost request of
-  Nothing -> False
-  Just host -> any (`BS8.isPrefixOf` host) ["127.0.0.1:", "localhost:", "[::1]:"] ||
-    host `elem` ["127.0.0.1", "localhost", "[::1]"]
-
-authenticated :: Text -> Request -> Bool
-authenticated token request = maybe False (constantTimeEquals (Text.encodeUtf8 token)) tokenCookie
- where
-  tokenCookie = do
-    header <- lookup hCookie (requestHeaders request)
-    let prefix = Text.encodeUtf8 (cookieName token) <> "="
-    value <- find (prefix `BS.isPrefixOf`) (map stripSpace (BS8.split ';' header))
-    pure (BS.drop (BS.length prefix) value)
-  stripSpace = BS8.dropWhile (== ' ')
-
-constantTimeEquals :: BS.ByteString -> BS.ByteString -> Bool
-constantTimeEquals expected actual = BS.length expected == BS.length actual &&
-  foldl' (.|.) 0 (BS.zipWith xor expected actual) == 0
-
-cookie :: Text -> BS.ByteString
-cookie token = Text.encodeUtf8 (cookieName token) <> "=" <> Text.encodeUtf8 token <>
-  "; HttpOnly; SameSite=Strict; Path=/"
-
-cookieName :: Text -> Text
-cookieName token = "gremlin_token_" <> Text.take 12 token
 
 securityHeaders :: ResponseHeaders
 securityHeaders =
@@ -7101,22 +5752,3 @@ png body = responseBuilder status200
    ("X-Content-Type-Options", "nosniff")]
   (BSBuilder.byteString body)
 
-openBrowser :: String -> IO ()
-openBrowser url = case os of
-  "darwin" -> callProcess "open" [url]
-  "linux" -> callProcess "xdg-open" [url]
-  "mingw32" -> callProcess "cmd" ["/c", "start", "", url]
-  _ -> pure ()
-
-openLoopbackPort :: Int -> IO (Int, Socket.Socket)
-openLoopbackPort port = Socket.withSocketsDo $ do
-  socket <- Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol
-  Socket.setSocketOption socket Socket.ReuseAddr 1
-  Socket.bind socket (Socket.SockAddrInet (fromIntegral port)
-    (Socket.tupleToHostAddress (127, 0, 0, 1)))
-  Socket.listen socket Socket.maxListenQueue
-  actual <- Socket.getSocketName socket
-  let actualPort = case actual of
-        Socket.SockAddrInet bound _ -> fromIntegral bound
-        _ -> port
-  pure (actualPort, socket)

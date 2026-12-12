@@ -15,6 +15,7 @@ extra-source-files: test/fixtures/issue-batch.json
                     test/backlog-ui.test.cjs
                     test/editor-api.test.cjs
                     test/tui.test.py
+                    assets/app.css
                     assets/gremlin-icon.png
                     assets/live.js
                     assets/theme.js
@@ -41,7 +42,7 @@ common warnings
       RecordWildCards
       ScopedTypeVariables
 
-library
+library gremlin-internal
   import: warnings
   hs-source-dirs: src
   exposed-modules:
@@ -74,6 +75,9 @@ library
       Gremlin.Types
       Gremlin.Watch
       Gremlin.Web
+      Gremlin.Web.Daemon
+      Gremlin.Web.Markdown
+      Gremlin.Web.Routes
       Gremlin.WebAssets
   build-depends:
       aeson >= 2.2 && < 2.3,
@@ -109,6 +113,14 @@ library
       libsodium >= 1.0.18,
       sqlcipher
 
+library
+  import: warnings
+  reexported-modules:
+      Gremlin.App
+    , Gremlin.CLI
+  build-depends:
+      app-gremlin:gremlin-internal
+
 executable gremlin
   import: warnings
   ghc-options: -threaded -rtsopts "-with-rtsopts=-N2"
@@ -131,13 +143,14 @@ test-suite gremlin-test
   main-is: Main.hs
   build-depends:
       aeson,
-      app-gremlin,
+      app-gremlin:gremlin-internal,
       base,
       bytestring,
       containers,
       directory,
       filepath,
       fsnotify,
+      http-types,
       process,
       text,
       time,

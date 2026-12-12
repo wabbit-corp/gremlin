@@ -42,11 +42,15 @@ import Gremlin.Trust
 import Gremlin.TUI
 import qualified Gremlin.TUI.Markdown as Terminal
 import Gremlin.Types
-import Gremlin.Web (BacklinkItem (..), CommitSummary (..), GitFileHistory (..), LinkedWorktree (..),
-  MarkdownLinkResolver (..), RefTarget (..), backlinksSection, defaultMarkdownLink, findBacklinks,
-  findPathInGitHistory, findPathInLocalBranches, listLinkedWorktrees, renderMarkdown,
-  renderMarkdownWith, resolveCommitSummaries, searchWorkspaceResults)
+import Gremlin.Web (BacklinkItem (..), CommitSummary (..), GitFileHistory (..), IssueBacklinkOrigin (..),
+  LinkedWorktree (..), MarkdownLinkResolver (..), RefTarget (..), backlinksSection, defaultMarkdownLink,
+  findBacklinks, findPathInGitHistory, findPathInLocalBranches, issueBacklinkHref, issueBacklinkOriginText,
+  listLinkedWorktrees, markdownPlainText, renderMarkdown, renderMarkdownWith, resolveCommitSummaries,
+  searchWorkspaceResults)
+import Gremlin.Web.Daemon (DaemonHttpResponse (..), parseHttpResponse)
+import Gremlin.Web.Routes (RepoRoute (..), StaticAsset (..), TopRoute (..), parseRepoRoute, parseTopRoute)
 import Gremlin.Watch
+import Network.HTTP.Types (methodDelete, methodGet, methodPost)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory
@@ -115,6 +119,7 @@ main = do
     , ("Layer B path safety, fail-closed anchors, and projection hardening", testLayerBProjectionAndAnchors)
     , ("Layer C typed Health, Query, and single-authority Commands", testLayerCCommandsAndHealth)
     , ("Layer D1 FileIndex and Conversations hardening", testLayerD1FileIndexAndConversations)
+    , ("Layer D2 typed Web Routes, Daemon HTTP parser, and pure Markdown plain text", testLayerD2WebRoutesDaemonMarkdown)
     ]
   unless (and results) exitFailure
 
@@ -2376,9 +2381,9 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
     docBacklinks <- findBacklinks db "doc" docA (Just docAPath)
     assertEqual "doc backlink count" 3 (length docBacklinks)
     assert "issueA deduplicates body + comment mention"
-      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueA && wh == "description & comment"; _ -> False) docBacklinks)
+      (any (\case IssueBacklink iid _ _ _ orig _ _ -> iid == issueA && issueBacklinkOriginText orig == "description & comment"; _ -> False) docBacklinks)
     assert "issueB comment mention found"
-      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueB && wh == "comment"; _ -> False) docBacklinks)
+      (any (\case IssueBacklink iid _ _ _ orig _ _ -> iid == issueB && issueBacklinkOriginText orig == "comment"; _ -> False) docBacklinks)
     assert "docB document mention found"
       (any (\case DocBacklink did _ _ _ _ _ -> did == docB; _ -> False) docBacklinks)
 
@@ -2422,9 +2427,9 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
       [SqlText "c3", SqlText issueB, SqlText ("Landed fix in commit " <> commit7 <> "."), SqlText "agent", SqlText "2026-11-29T14:30:00Z"]
     commitBls <- findBacklinks db "commit" realFullSha Nothing
     assert "commit backlink includes creation_commit issue"
-      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueA && wh == "creation commit"; _ -> False) commitBls)
+      (any (\case IssueBacklink iid _ _ _ orig _ _ -> iid == issueA && issueBacklinkOriginText orig == "creation commit"; _ -> False) commitBls)
     assert "commit backlink includes 7-char SHA mention in comment"
-      (any (\case IssueBacklink iid _ _ _ wh _ _ -> iid == issueB && wh == "comment"; _ -> False) commitBls)
+      (any (\case IssueBacklink iid _ _ _ orig _ _ -> iid == issueB && issueBacklinkOriginText orig == "comment"; _ -> False) commitBls)
 
     -- Repo file index: Tier 1 (.md, .txt) + Tier 2 (.hs), skipping lockfile & binary
     createDirectoryIfMissing True (directory </> "docs")
@@ -3695,3 +3700,58 @@ testLayerD1FileIndexAndConversations = withScratch "layer-d1" $ \directory -> do
     _ <- refreshRepoConversationsWith cfg convPaths repo projDb "repo-d1" []
     remaining <- queryConversationMentionsWithConfig cfg (Just idxPath) "repo-d1" "issue" uniqueId
     assertEqual "deleted T3 thread pruned from conversation_mentions" [] remaining
+
+testLayerD2WebRoutesDaemonMarkdown :: IO ()
+testLayerD2WebRoutesDaemonMarkdown = do
+  -- 1. Structural route parsing: handles short/overlapping paths cleanly without negative slices
+  assertEqual "short /api/reviews/reply is MethodNotAllowed, not slice panic"
+    MethodNotAllowed (parseRepoRoute methodPost ["api", "reviews", "reply"])
+  assertEqual "valid /api/reviews/<id>/reply parses review ID"
+    (PostApiReviewReply "rev-42") (parseRepoRoute methodPost ["api", "reviews", "rev-42", "reply"])
+  assertEqual "valid /api/doc/<id>/history parses doc ID"
+    (GetApiDocHistory "doc-99") (parseRepoRoute methodGet ["api", "doc", "doc-99", "history"])
+  assertEqual "DELETE on repo route returns MethodNotAllowed"
+    MethodNotAllowed (parseRepoRoute methodDelete ["issue", "abc"])
+  assertEqual "katex font asset parses structurally"
+    (TopStatic (AssetKatexFont "KaTeX_Main-Regular.woff2"))
+    (parseTopRoute methodGet ["assets", "fonts", "katex", "KaTeX_Main-Regular.woff2"])
+  assertEqual "nested conversation path joins segments"
+    (GetConversation "claude/agent-abc123")
+    (parseRepoRoute methodGet ["conversation", "claude", "agent-abc123"])
+
+  -- 2. Typed Daemon HTTP response parser (retiring "404" `isInfixOf` show failure)
+  assertEqual "parses 200 JSON response"
+    (Right (DaemonHttpResponse 200 "HTTP/1.1 200 OK" "{\"ok\":true}"))
+    (parseHttpResponse "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}")
+  assertEqual "parses 404 response status code"
+    (Right (DaemonHttpResponse 404 "HTTP/1.1 404 Not Found" "Unknown"))
+    (parseHttpResponse "HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nUnknown")
+  assert "rejects malformed status line" (isLeft (parseHttpResponse "GARBAGE\r\n\r\n"))
+
+  -- 3. Pure markdownPlainText without HTML round-trip or leaked tags
+  let sampleMd = Text.unlines
+        [ "# Heading **Bold** `code`"
+        , ""
+        , "> [!NOTE] Heads up"
+        , "> Check [Spec](gremlin:/spec.md) and `a < b & c`."
+        , ""
+        , "| Col A | Col B |"
+        , "| --- | --- |"
+        , "| 1 | ~~old~~ *new* |"
+        ]
+      plainTxt = markdownPlainText sampleMd
+  assert "plain text keeps heading words" ("Heading Bold code" `Text.isInfixOf` plainTxt)
+  assert "plain text keeps callout title & link label" ("Heads up Check Spec" `Text.isInfixOf` plainTxt)
+  assert "plain text preserves literal < and & unescaped" ("a < b & c" `Text.isInfixOf` plainTxt)
+  assert "plain text strips HTML tags completely" (not ("<strong>" `Text.isInfixOf` plainTxt))
+
+  -- 4. Typed IssueBacklinkOrigin href routing (retiring blWhere substring scraping)
+  assertEqual "comment-only backlink links to #comments"
+    "/issue/abc12345#comments"
+    (issueBacklinkHref "abc12345" (IssueBacklinkOrigin False 2 False))
+  assertEqual "description + comment backlink links to issue root"
+    "/issue/abc12345"
+    (issueBacklinkHref "abc12345" (IssueBacklinkOrigin True 1 False))
+  assertEqual "creation commit only links to issue root"
+    "/issue/abc12345"
+    (issueBacklinkHref "abc12345" (IssueBacklinkOrigin False 0 True))
