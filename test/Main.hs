@@ -121,6 +121,7 @@ main = do
     , ("Layer D1 FileIndex and Conversations hardening", testLayerD1FileIndexAndConversations)
     , ("Layer D2 typed Web Routes, Daemon HTTP parser, and pure Markdown plain text", testLayerD2WebRoutesDaemonMarkdown)
     , ("Pass 1a typed errors retire userError and classifyFailure", testPass1TypedErrors)
+    , ("Pass 1b DataEvent carries typed EventPayload parsed at open boundary", testPass1bEventPayload)
     ]
   unless (and results) exitFailure
 
@@ -3808,3 +3809,49 @@ testPass1TypedErrors = withScratch "pass1a-errors" $ \directory -> do
   let opts2 = baseOpts { globalAgentId = Just "database is locked busy agent" }
   rcClaim2 <- runGremlin (GremlinRequest opts2 (Issue (IssueClaim Nothing 600)))
   assertEqual "claim unavailable returns exit code 5 (not ErrBusy 7)" 5 rcClaim2
+
+testPass1bEventPayload :: IO ()
+testPass1bEventPayload = withScratch "pass1b-payload" $ \directory -> do
+  -- 1. Valid payload parses into typed EventPayload
+  let validDoc = object
+        [ "schema" .= (1 :: Int)
+        , "operation" .= ("doc.add" :: Text.Text)
+        , "agent_id" .= ("agent-1b" :: Text.Text)
+        , "id" .= ("doc-1" :: Text.Text)
+        , "path" .= ("/notes/spec.md" :: Text.Text)
+        , "title" .= ("Spec" :: Text.Text)
+        , "content" .= ("# Hello" :: Text.Text)
+        , "tags" .= (["rfc"] :: [Text.Text])
+        , "updated_at" .= ("2026-12-12T00:00:00Z" :: Text.Text)
+        ]
+  case parseEventPayload validDoc of
+    Right (EventPayload (Just "agent-1b") (OpDocAdd DocAddPayload {..})) -> do
+      assertEqual "parsed doc id" "doc-1" daId
+      assertEqual "parsed doc content" "# Hello" daContent
+    other -> fail ("expected typed OpDocAdd, got: " <> show other)
+
+  -- 2. Unknown fields & unsupported operations are rejected inside openDataEvent
+  (repo, id1, ctxPub) <- initializedRepository directory "pub-1b"
+  let state = trustContextState ctxPub
+      findActor fp = if fp == publicIdentityFingerprint (identityPublic id1)
+        then Just (identityPublic id1) else Nothing
+      badPayload = object
+        [ "schema" .= (1 :: Int)
+        , "operation" .= ("doc.add" :: Text.Text)
+        , "id" .= ("doc-bad" :: Text.Text)
+        , "path" .= ("/bad.md" :: Text.Text)
+        , "content" .= ("x" :: Text.Text)
+        , "updated_at" .= ("2026-12-12T00:00:00Z" :: Text.Text)
+        , "unexpected_field" .= True
+        ]
+  signedBad <- createDataEvent id1 (trustStateRepository state) PublicEvent [] (trustStateId state) 0 badPayload
+  openedBad <- openDataEvent Public findActor (const Nothing) signedBad
+  assert "openDataEvent rejects payload with unknown fields" (isLeft openedBad)
+  signedGood <- createDataEvent id1 (trustStateRepository state) PublicEvent [] (trustStateId state) 0 validDoc
+  openedGood <- openDataEvent Public findActor (const Nothing) signedGood
+  case openedGood of
+    Right ev -> case eventPayloadOp (dataEventPayload ev) of
+      OpDocAdd d -> assertEqual "openDataEvent yields typed DocAddPayload" "doc-1" (daId d)
+      other -> fail ("unexpected op: " <> show other)
+    Left err -> fail ("expected Right DataEvent, got Left: " <> err)
+  void (pure repo)

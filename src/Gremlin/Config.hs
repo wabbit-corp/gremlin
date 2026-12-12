@@ -45,82 +45,23 @@ import qualified Data.Text.Encoding as TextEncoding
 import Gremlin.Database (Database, SqlValue (..), query)
 import Gremlin.Event (decodeJsonStrict)
 import Gremlin.Types
-  ( ErrorCode (..)
+  ( ConfigKey (..)
+  , ErrorCode (..)
   , HealthOnMutation (..)
   , IssueStatus (..)
   , MessageFormat (..)
   , RelationKind (..)
+  , allConfigKeys
   , allRelationKinds
+  , configKeyText
+  , currentKeyVersion
   , isUserWaitIssueStatus
   , issueStatusText
+  , parseConfigKey
   , parseIssueStatus
   , throwGremlinError
   )
 import Text.Read (readMaybe)
-
-data ConfigKey
-  = CfgMessageFormat
-  | CfgDecisionTag
-  | CfgUserWaitStatus
-  | CfgOnMutation
-  | CfgLeaseRefWarningThreshold
-  | CfgRelationAliases !RelationKind
-  | CfgReviewsEnabled
-  deriving stock (Eq, Ord, Show)
-
-allConfigKeys :: [ConfigKey]
-allConfigKeys =
-  [ CfgMessageFormat
-  , CfgDecisionTag
-  , CfgUserWaitStatus
-  , CfgOnMutation
-  , CfgLeaseRefWarningThreshold
-  , CfgRelationAliases DependsOn
-  , CfgRelationAliases Blocks
-  , CfgRelationAliases DuplicateOf
-  , CfgRelationAliases RelatedTo
-  , CfgRelationAliases References
-  , CfgReviewsEnabled
-  ]
-
-configKeyText :: ConfigKey -> Text
-configKeyText = \case
-  CfgMessageFormat -> "output.message_format"
-  CfgDecisionTag -> "health.decision_tag"
-  CfgUserWaitStatus -> "health.user_wait_status"
-  CfgOnMutation -> "health.on_mutation"
-  CfgLeaseRefWarningThreshold -> "health.lease_ref_warning_threshold"
-  CfgRelationAliases DependsOn -> "relations.depends_on_aliases"
-  CfgRelationAliases Blocks -> "relations.blocks_aliases"
-  CfgRelationAliases DuplicateOf -> "relations.duplicate_of_aliases"
-  CfgRelationAliases RelatedTo -> "relations.related_to_aliases"
-  CfgRelationAliases References -> "relations.references_aliases"
-  CfgReviewsEnabled -> "reviews.enabled"
-
-parseConfigKey :: Text -> Either Text ConfigKey
-parseConfigKey raw = case raw of
-  "output.message_format" -> Right CfgMessageFormat
-  "health.decision_tag" -> Right CfgDecisionTag
-  "health.user_wait_status" -> Right CfgUserWaitStatus
-  "health.on_mutation" -> Right CfgOnMutation
-  "health.lease_ref_warning_threshold" -> Right CfgLeaseRefWarningThreshold
-  "relations.depends_on_aliases" -> Right (CfgRelationAliases DependsOn)
-  "relations.blocks_aliases" -> Right (CfgRelationAliases Blocks)
-  "relations.duplicate_of_aliases" -> Right (CfgRelationAliases DuplicateOf)
-  "relations.related_to_aliases" -> Right (CfgRelationAliases RelatedTo)
-  "relations.references_aliases" -> Right (CfgRelationAliases References)
-  "reviews.enabled" -> Right CfgReviewsEnabled
-  _ -> Left ("unknown config key: " <> raw)
-
-currentKeyVersion :: ConfigKey -> Int
-currentKeyVersion = \case
-  CfgMessageFormat -> 1
-  CfgDecisionTag -> 1
-  CfgUserWaitStatus -> 1
-  CfgOnMutation -> 1
-  CfgLeaseRefWarningThreshold -> 1
-  CfgRelationAliases _ -> 1
-  CfgReviewsEnabled -> 1
 
 data RepoConfig = RepoConfig
   { configMessageFormat :: !MessageFormat

@@ -9,10 +9,9 @@ module Gremlin.Projection
 
 import qualified Control.Exception as Exception
 import Control.Monad (forM_, unless, when)
-import Data.Aeson (Value, withObject, (.:), (.:?), (.!=))
+import Data.Aeson (Value)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
-import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
@@ -21,15 +20,12 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
-import Gremlin.Anchors (SourceAnchor (..), parseAnchorPredicate)
+import Gremlin.Anchors (SourceAnchor (..))
 import Gremlin.Config
-  ( ConfigKey
-  , applyConfigSetting
+  ( applyConfigSetting
   , configKeyDefaultJson
   , configKeyText
-  , currentKeyVersion
   , loadRepoConfig
-  , parseConfigKey
   , validateConfigCombination
   , validateConfigEventValue
   )
@@ -44,435 +40,16 @@ import Gremlin.Types
   ( CommentOrigin (..)
   , ErrorCode (..)
   , IssueStatus (..)
-  , ReviewTargetKind
   , Role (..)
   , VisibilityMode (..)
   , isEditableIssueStatus
   , issueStatusText
-  , parseCommentOrigin
   , parseIssueStatus
-  , parseReviewTargetKind
   , reviewTargetKindText
   , throwGremlinError
   )
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((</>))
-
--- ---------------------------------------------------------------------------
--- Typed event payloads (parsed and schema-validated exactly once per event)
--- ---------------------------------------------------------------------------
-
-data ParsedEvent = ParsedEvent
-  { parsedDataEvent :: !DataEvent
-  , parsedAgentId :: !(Maybe Text)
-  , parsedOp :: !EventOp
-  }
-  deriving stock (Eq, Show)
-
-data RepoStateSnapshot = RepoStateSnapshot
-  { repoStateBranch :: !(Maybe Text)
-  , repoStateCommit :: !(Maybe Text)
-  , repoStateDirty :: !Bool
-  }
-  deriving stock (Eq, Show)
-
-data IssueAddPayload = IssueAddPayload
-  { iaId :: !Text
-  , iaTitle :: !Text
-  , iaBody :: !Text
-  , iaStatus :: !IssueStatus
-  , iaTags :: ![Text]
-  , iaAnchors :: ![SourceAnchor]
-  , iaCreatedAt :: !Text
-  , iaRepoState :: !(Maybe RepoStateSnapshot)
-  }
-  deriving stock (Eq, Show)
-
-data IssueEditPayload = IssueEditPayload
-  { ieId :: !Text
-  , ieTitle :: !(Maybe Text)
-  , ieBody :: !(Maybe Text)
-  , ieStatus :: !(Maybe Text)
-  , ieAnchors :: !(Maybe [SourceAnchor])
-  , ieBaseRevision :: !Text
-  , ieUpdatedAt :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data IssueCommentPayload = IssueCommentPayload
-  { icIssueId :: !Text
-  , icCommentId :: !Text
-  , icBody :: !Text
-  , icOrigin :: !CommentOrigin
-  , icAgentId :: !(Maybe Text)
-  , icCreatedAt :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data IssueRejectPayload = IssueRejectPayload
-  { irjIssueId :: !Text
-  , irjCommentId :: !Text
-  , irjBody :: !Text
-  , irjBaseRevision :: !Text
-  , irjUpdatedAt :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data IssueResolvePayload = IssueResolvePayload
-  { irsId :: !Text
-  , irsBaseRevision :: !Text
-  , irsUpdatedAt :: !Text
-  , irsAgentId :: !(Maybe Text)
-  , irsForce :: !Bool
-  , irsReason :: !(Maybe Text)
-  , irsFailedAnchors :: ![Text]
-  }
-  deriving stock (Eq, Show)
-
-data IssueRemovePayload = IssueRemovePayload
-  { irmId :: !Text
-  , irmBaseRevision :: !Text
-  , irmRemovedAt :: !Text
-  , irmReason :: !Text
-  , irmAgentId :: !(Maybe Text)
-  }
-  deriving stock (Eq, Show)
-
-data DocAddPayload = DocAddPayload
-  { daId :: !Text
-  , daPath :: !Text
-  , daTitle :: !(Maybe Text)
-  , daContent :: !Text
-  , daTags :: ![Text]
-  , daUpdatedAt :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data ReviewOpenPayload = ReviewOpenPayload
-  { roId :: !Text
-  , roTargetKind :: !ReviewTargetKind
-  , roTargetId :: !Text
-  , roQuote :: !Text
-  , roPrefix :: !Text
-  , roSuffix :: !Text
-  , roBody :: !Text
-  , roCreatedAt :: !Text
-  , roAgentId :: !(Maybe Text)
-  }
-  deriving stock (Eq, Show)
-
-data ReviewReplyPayload = ReviewReplyPayload
-  { rrId :: !Text
-  , rrReviewId :: !Text
-  , rrBody :: !Text
-  , rrCreatedAt :: !Text
-  , rrAgentId :: !(Maybe Text)
-  }
-  deriving stock (Eq, Show)
-
-data SecretSetPayload = SecretSetPayload
-  { ssName :: !Text
-  , ssDescription :: !(Maybe Text)
-  , ssEpoch :: !Int
-  , ssNonce :: !Text
-  , ssCiphertext :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data ConfigSetPayload = ConfigSetPayload
-  { csKey :: !ConfigKey
-  , csKeyVersion :: !Int
-  , csReset :: !Bool
-  , csRawValue :: !Value
-  , csBaseRevision :: !(Maybe Text)
-  , csUpdatedAt :: !Text
-  }
-  deriving stock (Eq, Show)
-
-data EventOp
-  = OpIssueAdd !IssueAddPayload
-  | OpIssueBatch ![EventOp]
-  | OpIssueLifecycleBatch ![EventOp]
-  | OpIssueEdit !IssueEditPayload
-  | OpIssueComment !IssueCommentPayload
-  | OpIssueReject !IssueRejectPayload
-  | OpIssueTag !Text !Bool ![Text] !(Maybe Text)
-  | OpIssueLink !Text !Bool !Text !Text
-  | OpIssueResolve !IssueResolvePayload
-  | OpIssueReopen !Text !Text !Text
-  | OpIssueArchive !Text !Text !Text
-  | OpIssueUnarchive !Text !Text !Text
-  | OpIssueRemove !IssueRemovePayload
-  | OpDocAdd !DocAddPayload
-  | OpDocEdit !Text !Text !Text !Text
-  | OpDocMove !Text !Text !Text !Text
-  | OpDocRemove !Text !Text
-  | OpDocTag !Text !Bool ![Text] !Text
-  | OpDocLink !Text !Bool !Text !Text !Text
-  | OpReviewOpen !ReviewOpenPayload
-  | OpReviewReply !ReviewReplyPayload
-  | OpReviewResolve !Text !(Maybe Text) !Text
-  | OpReviewReopen !Text !Text
-  | OpSecretSet !SecretSetPayload
-  | OpSecretRemove !Text
-  | OpTagRename !Text !Text ![Text] ![Text]
-  | OpTagRemove !Text ![Text] ![Text]
-  | OpConfigSet !ConfigSetPayload
-  deriving stock (Eq, Show)
-
-eventOpName :: EventOp -> Text
-eventOpName = \case
-  OpIssueAdd _ -> "issue.add"
-  OpIssueBatch _ -> "issue.batch"
-  OpIssueLifecycleBatch _ -> "issue.lifecycle.batch"
-  OpIssueEdit _ -> "issue.edit"
-  OpIssueComment _ -> "issue.comment"
-  OpIssueReject _ -> "issue.reject"
-  OpIssueTag {} -> "issue.tag"
-  OpIssueLink {} -> "issue.link"
-  OpIssueResolve _ -> "issue.resolve"
-  OpIssueReopen {} -> "issue.reopen"
-  OpIssueArchive {} -> "issue.archive"
-  OpIssueUnarchive {} -> "issue.unarchive"
-  OpIssueRemove _ -> "issue.remove"
-  OpDocAdd _ -> "doc.add"
-  OpDocEdit {} -> "doc.edit"
-  OpDocMove {} -> "doc.move"
-  OpDocRemove {} -> "doc.remove"
-  OpDocTag {} -> "doc.tag"
-  OpDocLink {} -> "doc.link"
-  OpReviewOpen _ -> "review.open"
-  OpReviewReply _ -> "review.reply"
-  OpReviewResolve {} -> "review.resolve"
-  OpReviewReopen {} -> "review.reopen"
-  OpSecretSet _ -> "secret.set"
-  OpSecretRemove _ -> "secret.remove"
-  OpTagRename {} -> "tag.rename"
-  OpTagRemove {} -> "tag.remove"
-  OpConfigSet _ -> "config.set"
-
-parseEvent :: DataEvent -> IO ParsedEvent
-parseEvent event =
-  case AesonTypes.parseEither parsePayload (dataEventPayload event) of
-    Left err -> throwGremlinError ErrValidation (Text.pack err)
-    Right (agentId, op) -> pure ParsedEvent
-      { parsedDataEvent = event
-      , parsedAgentId = agentId
-      , parsedOp = op
-      }
- where
-  parsePayload = withObject "event" $ \fields -> do
-    agentId <- fields .:? "agent_id"
-    op <- parseOp (Aeson.Object fields)
-    pure (agentId, op)
-
-parseOp :: Value -> AesonTypes.Parser EventOp
-parseOp = withObject "event operation" $ \fields -> do
-  operation <- fields .: "operation"
-  schema <- fields .: "schema"
-  allowed <- maybe
-    (fail ("unsupported schema " <> show (schema :: Int) <> " for " <> Text.unpack operation))
-    pure
-    (Map.lookup (operation, schema) operationFields)
-  rejectUnknownFields ("event operation " <> Text.unpack operation) allowed fields
-  case operation of
-    "issue.add" -> do
-      rawStatus <- fields .:? "status" .!= ("backlog" :: Text)
-      status <- case parseIssueStatus rawStatus of
-        Just parsed | isEditableIssueStatus parsed -> pure parsed
-        _ -> fail ("invalid initial issue status: " <> Text.unpack rawStatus)
-      rawAnchors <- fields .:? "anchors" .!= ([] :: [Value])
-      anchors <- traverse parseSourceAnchor rawAnchors
-      repoStateVal <- fields .:? "repository_state"
-      repoState <- traverse parseRepoStateSnapshot repoStateVal
-      OpIssueAdd <$> (IssueAddPayload
-        <$> fields .: "id"
-        <*> fields .: "title"
-        <*> fields .: "body"
-        <*> pure status
-        <*> (fields .:? "tags" .!= [])
-        <*> pure anchors
-        <*> fields .: "created_at"
-        <*> pure repoState)
-    "issue.batch" -> do
-      rawItems <- fields .: "items"
-      ops <- traverse parseBatchItem rawItems
-      pure (OpIssueBatch ops)
-    "issue.lifecycle.batch" -> do
-      rawItems <- fields .: "items"
-      ops <- traverse parseLifecycleBatchItem rawItems
-      pure (OpIssueLifecycleBatch ops)
-    "issue.edit" -> do
-      rawAnchors <- fields .:? "anchors"
-      anchors <- traverse (traverse parseSourceAnchor) rawAnchors
-      OpIssueEdit <$> (IssueEditPayload
-        <$> fields .: "id"
-        <*> fields .:? "title"
-        <*> fields .:? "body"
-        <*> fields .:? "status"
-        <*> pure anchors
-        <*> fields .: "base_revision"
-        <*> fields .: "updated_at")
-    "issue.comment" -> do
-      rawOrigin <- fields .:? "origin" .!= ("agent" :: Text)
-      origin <- maybe (fail "issue comment origin must be agent or user") pure
-        (parseCommentOrigin rawOrigin)
-      agentId <- fields .:? "agent_id"
-      when (origin == OriginUser && agentId /= (Nothing :: Maybe Text)) $
-        fail "user-originated issue comments cannot name an agent"
-      OpIssueComment <$> (IssueCommentPayload
-        <$> fields .: "id"
-        <*> fields .: "comment_id"
-        <*> fields .: "body"
-        <*> pure origin
-        <*> pure agentId
-        <*> fields .: "created_at")
-    "issue.reject" -> do
-      rawOrigin <- fields .: "origin"
-      unless (parseCommentOrigin rawOrigin == Just OriginUser) $
-        fail "issue rejection origin must be user"
-      OpIssueReject <$> (IssueRejectPayload
-        <$> fields .: "id"
-        <*> fields .: "comment_id"
-        <*> fields .: "body"
-        <*> fields .: "base_revision"
-        <*> fields .: "updated_at")
-    "issue.tag" ->
-      OpIssueTag <$> fields .: "id" <*> fields .: "add" <*> fields .: "tags" <*> fields .:? "base_revision"
-    "issue.link" -> do
-      identifier <- fields .: "id"
-      add <- fields .: "add"
-      kind <- fields .: "kind"
-      target <- fields .: "target"
-      unless (kind `elem` ["blocks", "depends-on", "duplicate-of", "related-to", "references"]) $
-        fail ("invalid projected relation kind: " <> Text.unpack kind)
-      pure (OpIssueLink identifier add kind target)
-    "issue.resolve" ->
-      OpIssueResolve <$> (IssueResolvePayload
-        <$> fields .: "id"
-        <*> fields .: "base_revision"
-        <*> fields .: "updated_at"
-        <*> fields .:? "agent_id"
-        <*> (fields .:? "force" .!= False)
-        <*> fields .:? "reason"
-        <*> (fields .:? "failed_anchors" .!= []))
-    "issue.reopen" ->
-      OpIssueReopen <$> fields .: "id" <*> fields .: "base_revision" <*> fields .: "updated_at"
-    "issue.archive" ->
-      OpIssueArchive <$> fields .: "id" <*> fields .: "base_revision" <*> fields .: "updated_at"
-    "issue.unarchive" ->
-      OpIssueUnarchive <$> fields .: "id" <*> fields .: "base_revision" <*> fields .: "updated_at"
-    "issue.remove" ->
-      OpIssueRemove <$> (IssueRemovePayload
-        <$> fields .: "id"
-        <*> fields .: "base_revision"
-        <*> fields .: "removed_at"
-        <*> fields .: "reason"
-        <*> fields .:? "agent_id")
-    "doc.add" ->
-      OpDocAdd <$> (DocAddPayload
-        <$> fields .: "id"
-        <*> fields .: "path"
-        <*> fields .:? "title"
-        <*> fields .: "content"
-        <*> (fields .:? "tags" .!= [])
-        <*> fields .: "updated_at")
-    "doc.edit" ->
-      OpDocEdit <$> fields .: "id" <*> fields .: "content" <*> fields .: "base_revision" <*> fields .: "updated_at"
-    "doc.move" ->
-      OpDocMove <$> fields .: "id" <*> fields .: "path" <*> fields .: "base_revision" <*> fields .: "updated_at"
-    "doc.remove" ->
-      OpDocRemove <$> fields .: "id" <*> fields .: "base_revision"
-    "doc.tag" ->
-      OpDocTag <$> fields .: "id" <*> fields .: "add" <*> fields .: "tags" <*> fields .: "base_revision"
-    "doc.link" -> do
-      identifier <- fields .: "id"
-      add <- fields .: "add"
-      kind <- fields .: "kind"
-      target <- fields .: "target"
-      baseRevision <- fields .: "base_revision"
-      unless (kind `elem` ["depends-on", "duplicate-of", "related-to", "references"]) $
-        fail ("invalid projected relation kind: " <> Text.unpack kind)
-      pure (OpDocLink identifier add kind target baseRevision)
-    "review.open" -> do
-      rawKind <- fields .: "target_kind"
-      targetKind <- maybe (fail "review.open target_kind must be doc, issue, or file") pure
-        (parseReviewTargetKind rawKind)
-      OpReviewOpen <$> (ReviewOpenPayload
-        <$> fields .: "id"
-        <*> pure targetKind
-        <*> fields .: "target_id"
-        <*> fields .: "quote"
-        <*> (fields .:? "prefix" .!= "")
-        <*> (fields .:? "suffix" .!= "")
-        <*> fields .: "body"
-        <*> fields .: "created_at"
-        <*> fields .:? "agent_id")
-    "review.reply" ->
-      OpReviewReply <$> (ReviewReplyPayload
-        <$> fields .: "id"
-        <*> fields .: "review_id"
-        <*> fields .: "body"
-        <*> fields .: "created_at"
-        <*> fields .:? "agent_id")
-    "review.resolve" ->
-      OpReviewResolve <$> fields .: "id" <*> fields .:? "resolution_note" <*> fields .: "resolved_at"
-    "review.reopen" ->
-      OpReviewReopen <$> fields .: "id" <*> fields .: "reopened_at"
-    "secret.set" -> do
-      cipherSuite <- fields .: "cipher_suite"
-      unless ((cipherSuite :: Text) == "xchacha20-poly1305-ietf-v1") $
-        fail "unsupported secret-value cipher suite"
-      OpSecretSet <$> (SecretSetPayload
-        <$> fields .: "name"
-        <*> fields .:? "description"
-        <*> fields .: "epoch"
-        <*> fields .: "nonce"
-        <*> fields .: "ciphertext")
-    "secret.remove" -> OpSecretRemove <$> fields .: "name"
-    "tag.rename" ->
-      OpTagRename <$> fields .: "tag" <*> fields .: "replacement"
-        <*> fields .: "issue_ids" <*> fields .: "document_ids"
-    "tag.remove" ->
-      OpTagRemove <$> fields .: "tag" <*> fields .: "issue_ids" <*> fields .: "document_ids"
-    "config.set" -> do
-      rawKey <- fields .: "key"
-      key <- either (fail . Text.unpack) pure (parseConfigKey rawKey)
-      keyVersion <- fields .: "key_version"
-      unless (keyVersion == currentKeyVersion key) $
-        fail ("config key '" <> Text.unpack (configKeyText key) <> "' (version " <>
-          show keyVersion <> ") requires a newer version of Gremlin")
-      OpConfigSet <$> (ConfigSetPayload
-        <$> pure key
-        <*> pure keyVersion
-        <*> fields .: "reset"
-        <*> (fields .:? "value" .!= Aeson.Null)
-        <*> fields .:? "base_revision"
-        <*> fields .: "updated_at")
-    _ -> fail ("unsupported event operation: " <> Text.unpack operation)
- where
-  parseBatchItem item = do
-    op <- parseOp item
-    case op of
-      OpIssueAdd _ -> pure op
-      OpIssueLink {} -> pure op
-      _ -> fail "batch items must be issue.add or issue.link records"
-  parseLifecycleBatchItem item = do
-    op <- parseOp item
-    case op of
-      OpIssueArchive {} -> pure op
-      OpIssueUnarchive {} -> pure op
-      _ -> fail "issue lifecycle batch items must archive or unarchive issues"
-  parseSourceAnchor = withObject "source anchor" $ \fields -> do
-    rejectUnknownFields "source anchor" ["path", "snippet", "predicate"] fields
-    rawPred <- fields .: "predicate"
-    predicate <- maybe (fail "unsupported source-anchor predicate") pure (parseAnchorPredicate rawPred)
-    SourceAnchor <$> fields .: "path" <*> fields .: "snippet" <*> pure predicate
-  parseRepoStateSnapshot = withObject "repository state" $ \fields -> do
-    rejectUnknownFields "repository state" ["format", "branch", "commit", "worktree_dirty"] fields
-    format <- fields .: "format"
-    unless (format == (1 :: Int)) (fail "unsupported repository-state format")
-    RepoStateSnapshot <$> fields .:? "branch" <*> fields .:? "commit" <*> fields .: "worktree_dirty"
 
 -- ---------------------------------------------------------------------------
 -- Public API
@@ -570,13 +147,12 @@ rebuildProjectionAt repo context database refRevision tips = do
   events <- traverse (\(_, bytes) -> openVerifiedDataEvent context eventKeys bytes) stored
   validateEventGraph context events
   orderedEvents <- topologicalEvents events
-  parsedEvents <- traverse parseEvent orderedEvents
   let oidToEventId = Map.fromList (zip (map fst stored) (map dataEventId events))
   frontier <- deriveFrontierFromVerified tips oidToEventId Map.empty
-  let suppressedDocumentAdditives = concurrentDocumentAdditives parsedEvents
-      suppressedIssueMutations = concurrentIssueMutations parsedEvents
+  let suppressedDocumentAdditives = concurrentDocumentAdditives orderedEvents
+      suppressedIssueMutations = concurrentIssueMutations orderedEvents
   execute database "BEGIN IMMEDIATE" []
-  (clearProjection database >> forM_ parsedEvents
+  (clearProjection database >> forM_ orderedEvents
       (applyEvent context database suppressedDocumentAdditives suppressedIssueMutations) >>
     writeProjectionMetadata database context refRevision tips frontier (length events) >>
     execute database "COMMIT" [])
@@ -618,7 +194,6 @@ extendProjection repo context database refRevision currentTips = do
               else do
                 validateIncrementalAuthorization context events
                 ordered <- topologicalEventsFrom frontierIds events
-                parsedEvents <- traverse parseEvent ordered
                 let oidToEventId = Map.fromList (zip (map fst stored) (map dataEventId events))
                     oldFrontierMap = Map.fromList oldFrontier
                     oldOidToEventId = Map.fromList
@@ -627,10 +202,10 @@ extendProjection repo context database refRevision currentTips = do
                       , Just eventId <- [Map.lookup refName oldFrontierMap]
                       ]
                 frontier <- deriveFrontierFromVerified currentTips oidToEventId oldOidToEventId
-                let suppressed = concurrentDocumentAdditives parsedEvents
-                    suppressedIssues = concurrentIssueMutations parsedEvents
+                let suppressed = concurrentDocumentAdditives ordered
+                    suppressedIssues = concurrentIssueMutations ordered
                 execute database "BEGIN IMMEDIATE" []
-                (forM_ parsedEvents (applyEvent context database suppressed suppressedIssues) >>
+                (forM_ ordered (applyEvent context database suppressed suppressedIssues) >>
                   writeProjectionMetadata database context refRevision currentTips frontier
                     (oldCount + length events) >>
                   execute database "COMMIT" [])
@@ -821,19 +396,20 @@ applyEvent
   -> Database
   -> Set.Set Text
   -> Set.Set (Text, Text)
-  -> ParsedEvent
+  -> DataEvent
   -> IO ()
-applyEvent context database suppressedDocumentAdditives suppressedIssueMutations ParsedEvent {..} = do
+applyEvent context database suppressedDocumentAdditives suppressedIssueMutations event = do
+  let EventPayload {..} = dataEventPayload event
   already <- query database "SELECT 1 FROM applied_events WHERE event_id = ?"
-    [SqlText (dataEventId parsedDataEvent)]
+    [SqlText (dataEventId event)]
   unless (not (null already)) $ do
-    applyOperation context database suppressedDocumentAdditives suppressedIssueMutations parsedDataEvent parsedOp
+    applyOperation context database suppressedDocumentAdditives suppressedIssueMutations event eventPayloadOp
     execute database
       "INSERT INTO applied_events(event_id, actor, agent_id, trust_id) VALUES (?, ?, ?, ?)"
-      [ SqlText (dataEventId parsedDataEvent)
-      , SqlText (dataEventActor parsedDataEvent)
-      , maybe SqlNull SqlText parsedAgentId
-      , SqlText (dataEventTrust parsedDataEvent)
+      [ SqlText (dataEventId event)
+      , SqlText (dataEventActor event)
+      , maybe SqlNull SqlText eventPayloadAgentId
+      , SqlText (dataEventTrust event)
       ]
 
 applyOperation
@@ -1382,19 +958,19 @@ applyOperation context database suppressedDocumentAdditives suppressedIssueMutat
 -- Concurrency detection over typed EventOp (no JSON re-parsing)
 -- ---------------------------------------------------------------------------
 
-concurrentDocumentAdditives :: [ParsedEvent] -> Set.Set Text
+concurrentDocumentAdditives :: [DataEvent] -> Set.Set Text
 concurrentDocumentAdditives events = Set.fromList
-  [ dataEventId (parsedDataEvent additive)
+  [ dataEventId additive
   | additive <- events
-  , Just (identifier, baseRevision) <- [docAdditive (parsedOp additive)]
+  , Just (identifier, baseRevision) <- [docAdditive (eventPayloadOp (dataEventPayload additive))]
   , removal <- events
-  , OpDocRemove removalIdentifier removalBase <- [parsedOp removal]
+  , OpDocRemove removalIdentifier removalBase <- [eventPayloadOp (dataEventPayload removal)]
   , identifier == removalIdentifier
   , baseRevision == removalBase
-  , concurrent (parsedDataEvent additive) (parsedDataEvent removal)
+  , concurrent additive removal
   ]
  where
-  byId = Map.fromList [(dataEventId (parsedDataEvent e), parsedDataEvent e) | e <- events]
+  byId = Map.fromList [(dataEventId e, e) | e <- events]
   concurrent first second =
     not (eventAncestor byId (dataEventId first) (dataEventId second)) &&
     not (eventAncestor byId (dataEventId second) (dataEventId first))
@@ -1403,26 +979,26 @@ concurrentDocumentAdditives events = Set.fromList
     OpDocLink identifier _ _ _ baseRev -> Just (identifier, baseRev)
     _ -> Nothing
 
-concurrentIssueMutations :: [ParsedEvent] -> Set.Set (Text, Text)
+concurrentIssueMutations :: [DataEvent] -> Set.Set (Text, Text)
 concurrentIssueMutations events = Set.fromList
-  [ (dataEventId (parsedDataEvent mutation), primaryIdentifier)
+  [ (dataEventId mutation, primaryIdentifier)
   | (mutation, primaryIdentifier, touchedIdentifiers) <- concatMap issueMutations events
   , (removal, removedIdentifier) <- removals
   , removedIdentifier `elem` touchedIdentifiers
-  , concurrent (parsedDataEvent mutation) (parsedDataEvent removal)
+  , concurrent mutation removal
   ]
  where
   removals =
     [ (e, irmId payload)
     | e <- events
-    , OpIssueRemove payload <- [parsedOp e]
+    , OpIssueRemove payload <- [eventPayloadOp (dataEventPayload e)]
     ]
-  byId = Map.fromList [(dataEventId (parsedDataEvent e), parsedDataEvent e) | e <- events]
+  byId = Map.fromList [(dataEventId e, e) | e <- events]
   concurrent first second =
     not (eventAncestor byId (dataEventId first) (dataEventId second)) &&
     not (eventAncestor byId (dataEventId second) (dataEventId first))
   issueMutations event =
-    map (\(primary, touched) -> (event, primary, touched)) (touchedByOp (parsedOp event))
+    map (\(primary, touched) -> (event, primary, touched)) (touchedByOp (eventPayloadOp (dataEventPayload event)))
   touchedByOp = \case
     OpIssueLifecycleBatch ops -> concatMap touchedByOp ops
     OpIssueLink identifier _ _ target -> [(identifier, [identifier, target])]
@@ -1456,38 +1032,3 @@ metadataValue database key = query database "SELECT value FROM metadata WHERE ke
   [] -> pure Nothing
   [[SqlText value]] -> pure (Just value)
   _ -> throwGremlinError ErrInternal ("invalid projection metadata: " <> key)
-
-operationFields :: Map.Map (Text, Int) [Text]
-operationFields = Map.fromList
-  [ (("issue.add", 1), common ["id", "title", "body", "tags", "anchors", "created_at", "repository_state"])
-  , (("issue.add", 2), common ["id", "title", "body", "status", "tags", "anchors", "created_at", "repository_state"])
-  , (("issue.batch", 1), common ["items"])
-  , (("issue.lifecycle.batch", 1), common ["items"])
-  , (("issue.edit", 1), common ["id", "title", "body", "anchors", "status", "base_revision", "updated_at"])
-  , (("issue.comment", 1), common ["id", "comment_id", "body", "origin", "created_at"])
-  , (("issue.reject", 1), common ["id", "comment_id", "body", "origin", "base_revision", "updated_at"])
-  , (("issue.tag", 1), common ["id", "add", "tags", "base_revision", "updated_at"])
-  , (("issue.link", 1), common ["id", "add", "kind", "target", "updated_at"])
-  , (("issue.resolve", 1), common ["id", "base_revision", "updated_at", "force", "reason", "failed_anchors"])
-  , (("issue.reopen", 1), common ["id", "base_revision", "updated_at"])
-  , (("issue.archive", 1), common ["id", "base_revision", "updated_at"])
-  , (("issue.unarchive", 1), common ["id", "base_revision", "updated_at"])
-  , (("issue.remove", 1), common ["id", "base_revision", "removed_at", "reason"])
-  , (("doc.add", 1), common ["id", "path", "title", "content", "tags", "updated_at"])
-  , (("doc.edit", 1), common ["id", "content", "base_revision", "updated_at"])
-  , (("doc.move", 1), common ["id", "path", "base_revision", "updated_at"])
-  , (("doc.remove", 1), common ["id", "base_revision", "updated_at"])
-  , (("doc.tag", 1), common ["id", "add", "tags", "base_revision", "updated_at"])
-  , (("doc.link", 1), common ["id", "add", "kind", "target", "base_revision", "updated_at"])
-  , (("review.open", 1), common ["id", "target_kind", "target_id", "quote", "prefix", "suffix", "body", "created_at"])
-  , (("review.reply", 1), common ["id", "review_id", "body", "created_at"])
-  , (("review.resolve", 1), common ["id", "resolution_note", "resolved_at"])
-  , (("review.reopen", 1), common ["id", "reopened_at"])
-  , (("secret.set", 1), common ["name", "description", "epoch", "nonce", "ciphertext", "cipher_suite"])
-  , (("secret.remove", 1), common ["name"])
-  , (("tag.rename", 1), common ["tag", "replacement", "issue_ids", "document_ids", "updated_at"])
-  , (("tag.remove", 1), common ["tag", "issue_ids", "document_ids", "updated_at"])
-  , (("config.set", 1), common ["key", "key_version", "reset", "value", "base_revision", "updated_at"])
-  ]
- where
-  common fields = "schema" : "operation" : "agent_id" : fields

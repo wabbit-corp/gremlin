@@ -36,7 +36,6 @@ import Control.Monad (filterM, forever, mfilter, unless, void, when)
 import Data.Aeson (FromJSON (..), Value, encode, object,
   withObject, (.:), (.:?), (.=))
 import qualified Data.Aeson.Key as Key
-import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as Base64
 import qualified Data.ByteString.Builder as BSBuilder
@@ -93,7 +92,12 @@ import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), 
 import Gremlin.Crypto (CryptoError (..), randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
-  ( dataEventActor
+  ( DocAddPayload (..)
+  , EventOp (..)
+  , EventPayload (..)
+  , IssueAddPayload (..)
+  , IssueEditPayload (..)
+  , dataEventActor
   , dataEventId
   , dataEventPayload
   )
@@ -1347,30 +1351,28 @@ getDocHistoryApi repo context identifier = do
         , "revisions" .= revisions
         ]))
  where
-  extractDocEvent ev = fromMaybe [] $ AesonTypes.parseMaybe (withObject "doc event" $ \obj -> do
-    op <- obj .: "operation" :: AesonTypes.Parser Text
-    evId <- obj .: "id" :: AesonTypes.Parser Text
-    if evId /= identifier || op `notElem` ["doc.add", "doc.edit"]
-      then pure []
-      else do
-        content <- obj .: "content" :: AesonTypes.Parser Text
-        ts <- obj .:? "updated_at" :: AesonTypes.Parser (Maybe Text)
-        agent <- obj .:? "agent_id" :: AesonTypes.Parser (Maybe Text)
-        origin <- obj .:? "origin" :: AesonTypes.Parser (Maybe Text)
-        let actorLabel = case agent of
-              Just a | not (Text.null a) -> a
-              _ -> case origin of
-                Just "user" -> "user"
-                _ -> Text.take 12 (dataEventActor ev)
-        pure [object
-          [ "revision" .= dataEventId ev
-          , "short_id" .= Text.take 8 (dataEventId ev)
-          , "operation" .= op
-          , "timestamp" .= fromMaybe "" ts
-          , "actor" .= actorLabel
-          , "agent_id" .= agent
-          , "content" .= content
-          ]]) (dataEventPayload ev)
+  extractDocEvent ev =
+    let EventPayload {..} = dataEventPayload ev
+        actorLabel = case eventPayloadAgentId of
+          Just a | not (Text.null a) -> a
+          _ -> Text.take 12 (dataEventActor ev)
+        mkRev op ts content =
+          [ object
+              [ "revision" .= dataEventId ev
+              , "short_id" .= Text.take 8 (dataEventId ev)
+              , "operation" .= (op :: Text)
+              , "timestamp" .= ts
+              , "actor" .= actorLabel
+              , "agent_id" .= eventPayloadAgentId
+              , "content" .= content
+              ]
+          ]
+    in case eventPayloadOp of
+         OpDocAdd DocAddPayload {..} | daId == identifier ->
+           mkRev "doc.add" daUpdatedAt daContent
+         OpDocEdit docId content _ updatedAt | docId == identifier ->
+           mkRev "doc.edit" updatedAt content
+         _ -> []
 
 getIssueHistoryApi :: Repository -> TrustContext -> Text -> IO Response
 getIssueHistoryApi repo context identifier = do
@@ -1386,35 +1388,31 @@ getIssueHistoryApi repo context identifier = do
         , "revisions" .= revisions
         ]))
  where
-  extractIssueEvent ev = fromMaybe [] $ AesonTypes.parseMaybe (withObject "issue event" $ \obj -> do
-    op <- obj .: "operation" :: AesonTypes.Parser Text
-    evId <- obj .: "id" :: AesonTypes.Parser Text
-    if evId /= identifier || op `notElem` ["issue.add", "issue.edit"]
-      then pure []
-      else do
-        body <- obj .:? "body" :: AesonTypes.Parser (Maybe Text)
-        title <- obj .:? "title" :: AesonTypes.Parser (Maybe Text)
-        ts1 <- obj .:? "updated_at" :: AesonTypes.Parser (Maybe Text)
-        ts2 <- obj .:? "created_at" :: AesonTypes.Parser (Maybe Text)
-        agent <- obj .:? "agent_id" :: AesonTypes.Parser (Maybe Text)
-        origin <- obj .:? "origin" :: AesonTypes.Parser (Maybe Text)
-        let actorLabel = case agent of
-              Just a | not (Text.null a) -> a
-              _ -> case origin of
-                Just "user" -> "user"
-                _ -> Text.take 12 (dataEventActor ev)
-        case body of
-          Nothing -> pure []
-          Just content -> pure [object
-            [ "revision" .= dataEventId ev
-            , "short_id" .= Text.take 8 (dataEventId ev)
-            , "operation" .= op
-            , "timestamp" .= fromMaybe "" (ts1 <|> ts2)
-            , "actor" .= actorLabel
-            , "agent_id" .= agent
-            , "title" .= title
-            , "content" .= content
-            ]]) (dataEventPayload ev)
+  extractIssueEvent ev =
+    let EventPayload {..} = dataEventPayload ev
+        actorLabel = case eventPayloadAgentId of
+          Just a | not (Text.null a) -> a
+          _ -> Text.take 12 (dataEventActor ev)
+        mkRev op ts title content =
+          [ object
+              [ "revision" .= dataEventId ev
+              , "short_id" .= Text.take 8 (dataEventId ev)
+              , "operation" .= (op :: Text)
+              , "timestamp" .= ts
+              , "actor" .= actorLabel
+              , "agent_id" .= eventPayloadAgentId
+              , "title" .= title
+              , "content" .= content
+              ]
+          ]
+        extractOp = \case
+          OpIssueAdd IssueAddPayload {..} | iaId == identifier ->
+            mkRev "issue.add" iaCreatedAt (Just iaTitle) iaBody
+          OpIssueEdit IssueEditPayload {..} | ieId == identifier, Just content <- ieBody ->
+            mkRev "issue.edit" ieUpdatedAt ieTitle content
+          OpIssueBatch ops -> concatMap extractOp ops
+          _ -> []
+    in extractOp eventPayloadOp
 
 getFileHistoryApi :: Repository -> Maybe Text -> IO Response
 getFileHistoryApi repo requestedPath = case requestedPath >>= normalizePortablePath of
