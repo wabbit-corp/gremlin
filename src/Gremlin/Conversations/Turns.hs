@@ -32,7 +32,7 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Vector as Vector
 import Gremlin.Conversations.Types
-import Gremlin.Database (Database, SqlValue (..), query, withReadOnlyDatabase)
+import Gremlin.Database (Database, SqlValue (..), query, tryDatabaseOrIO, withReadOnlyDatabase)
 import System.Directory (getFileSize)
 import System.IO (IOMode (ReadMode), SeekMode (AbsoluteSeek), hSeek, withBinaryFile)
 import System.IO.Error (tryIOError)
@@ -226,31 +226,31 @@ parseAntigravityJsonlLine rawBytes = case eitherDecodeStrict' rawBytes of
 
 loadT3ThreadMessages :: Database -> Bool -> Text -> IO (Either Text [(Text, Text, Maybe Text, Text)])
 loadT3ThreadMessages t3Db preferV2 tid = do
-  tblRes <- tryIOError (query t3Db "SELECT name FROM sqlite_master WHERE type='table'" [])
+  tblRes <- tryDatabaseOrIO (query t3Db "SELECT name FROM sqlite_master WHERE type='table'" [])
   case tblRes of
-    Left err -> pure (Left (Text.pack (show err)))
+    Left err -> pure (Left err)
     Right tblRows -> do
       let tables = Set.fromList [n | [SqlText n] <- tblRows]
           hasV2 = preferV2 && Set.member "orchestration_v2_projection_messages" tables
           hasV1 = Set.member "projection_thread_messages" tables
       v2Res <- if hasV2
-        then tryIOError $ query t3Db
+        then tryDatabaseOrIO $ query t3Db
           ("SELECT message_id,role,created_at,payload_json,COALESCE(search_text,'') " <>
            "FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at ASC, message_id ASC")
           [SqlText tid]
         else pure (Right [])
       case v2Res of
-        Left err -> pure (Left (Text.pack (show err)))
+        Left err -> pure (Left err)
         Right v2Rows
           | not (null v2Rows) -> pure (Right (mapMaybe parseV2Msg v2Rows))
           | not hasV1 -> pure (Right [])
           | otherwise -> do
-              v1Res <- tryIOError $ query t3Db
+              v1Res <- tryDatabaseOrIO $ query t3Db
                 ("SELECT message_id,role,created_at,text " <>
                  "FROM projection_thread_messages WHERE thread_id=? ORDER BY created_at ASC, message_id ASC")
                 [SqlText tid]
               pure $ case v1Res of
-                Left err -> Left (Text.pack (show err))
+                Left err -> Left err
                 Right v1Rows -> Right
                   [ (mid, normalizeRole role, nonEmptyText crAt, txt)
                   | [SqlText mid, SqlText role, SqlText crAt, SqlText txt] <- v1Rows
@@ -267,7 +267,7 @@ loadT3ThreadMessages t3Db preferV2 tid = do
 
 loadT3StructuredTurns :: FilePath -> Text -> Maybe (Text, Text) -> [Text] -> IO [ConversationTurn]
 loadT3StructuredTurns t3DbPath tid maybeTarget extraNeedles = do
-  res <- tryIOError $ withReadOnlyDatabase t3DbPath $ \t3Db ->
+  res <- tryDatabaseOrIO $ withReadOnlyDatabase t3DbPath $ \t3Db ->
     loadT3ThreadMessages t3Db True tid
   pure $ case res of
     Right (Right msgs) ->

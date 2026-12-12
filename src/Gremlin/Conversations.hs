@@ -63,7 +63,7 @@ import qualified Data.Vector as Vector
 import Gremlin.Conversations.Turns
 import Gremlin.Conversations.Types
 import Gremlin.Crypto (sha256)
-import Gremlin.Database (Database, SqlValue (..), execute, query, withDatabase, withReadOnlyDatabase)
+import Gremlin.Database (Database, DatabaseError, SqlValue (..), databaseErrorMessage, execute, query, tryDatabaseOrIO, withDatabase, withReadOnlyDatabase)
 import Gremlin.FileIndex
   ( RepoRefMatcher
   , lineMightMatchJsonBytes
@@ -74,7 +74,7 @@ import Gremlin.FileIndex
   , scanBlockMentions
   )
 import Gremlin.Repository (Repository (..), discoverRepository, gitText)
-import Gremlin.Types (GremlinError)
+import Gremlin.Types (ErrorCode (..), GremlinError, throwGremlinError)
 import System.Directory
   ( canonicalizePath
   , createDirectoryIfMissing
@@ -97,6 +97,7 @@ tryRepoIO :: IO a -> IO (Either Text a)
 tryRepoIO action =
   (Right <$> action) `catches`
     [ Handler (\(err :: GremlinError) -> pure (Left (Text.pack (show err))))
+    , Handler (\(err :: DatabaseError) -> pure (Left (databaseErrorMessage err)))
     , Handler (\(err :: IOException) -> pure (Left (Text.pack (show err))))
     ]
 
@@ -151,7 +152,7 @@ initializeConvIndexSchema db = do
           execute db "CREATE INDEX idx_conv_mentions_target ON conversation_mentions(repo_id, target_type, target_id)" []
           execute db "INSERT OR REPLACE INTO meta(key,value) VALUES ('schema_version',?)" [SqlText convIndexSchemaVersion]
           execute db "COMMIT" []
-    rebuild `onException` (tryIOError (execute db "ROLLBACK" []) >> pure ())
+    rebuild `onException` (tryDatabaseOrIO (execute db "ROLLBACK" []) >> pure ())
 
 hasCurrentConversationSchema :: Database -> IO Bool
 hasCurrentConversationSchema db =
@@ -159,7 +160,7 @@ hasCurrentConversationSchema db =
 
 withCurrentConversationIndex :: FilePath -> a -> (Database -> IO a) -> IO a
 withCurrentConversationIndex path unavailable action = do
-  result <- tryIOError $ withReadOnlyDatabase path $ \db -> do
+  result <- tryDatabaseOrIO $ withReadOnlyDatabase path $ \db -> do
     current <- hasCurrentConversationSchema db
     if current then action db else pure unavailable
   pure (either (const unavailable) id result)
@@ -318,8 +319,8 @@ indexCodexRepo forceReset paths idxDb matcher repoId canonMain workspaceOwner or
   if not exists
     then pure 0
     else do
-      rowsRes <- tryIOError $ withReadOnlyDatabase stateDbPath $ \cxDb -> do
-        spawnRows <- either (const []) id <$> tryIOError
+      rowsRes <- tryDatabaseOrIO $ withReadOnlyDatabase stateDbPath $ \cxDb -> do
+        spawnRows <- either (const []) id <$> tryDatabaseOrIO
           (query cxDb "SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges" [])
         let spawnParentMap = Map.fromList
               [(child, parent) | [SqlText child, SqlText parent] <- spawnRows]
@@ -738,8 +739,8 @@ indexAntigravityRepo forceReset paths idxDb matcher repoId canonMain workspaceOw
   if not exists
     then pure 0
     else do
-      rowsRes <- tryIOError $ withReadOnlyDatabase summaryDbPath $ \agDb -> do
-        parentRows <- either (const []) id <$> tryIOError
+      rowsRes <- tryDatabaseOrIO $ withReadOnlyDatabase summaryDbPath $ \agDb -> do
+        parentRows <- either (const []) id <$> tryDatabaseOrIO
           (query agDb "SELECT conversation_id,parent_id FROM conversation_parents" [])
         let parentTblMap = Map.fromList
               [(cid, pid) | [SqlText cid, SqlText pid] <- parentRows, not (Text.null pid)]
@@ -973,7 +974,7 @@ indexT3Repo forceReset paths idxDb matcher repoId canonMain workspaceOwner = do
       mEnvId <- readT3EnvironmentId (pathsT3Dir paths)
       forM_ mEnvId $ \eid ->
         execute idxDb "INSERT OR REPLACE INTO meta(key,value) VALUES ('t3_environment_id',?)" [SqlText eid]
-      threadsRes <- tryIOError $ withReadOnlyDatabase t3DbPath loadT3Threads
+      threadsRes <- tryDatabaseOrIO $ withReadOnlyDatabase t3DbPath loadT3Threads
       case threadsRes of
         Left _ -> pure 0
         Right threads -> do
@@ -1016,7 +1017,7 @@ loadT3Threads t3Db = do
   let projMap = Map.fromList [(pid, root) | [SqlText pid, SqlText root] <- projRows]
   runtimeMap <- if Set.member "provider_session_runtime" tables
     then do
-      rs <- either (const []) id <$> tryIOError
+      rs <- either (const []) id <$> tryDatabaseOrIO
         (query t3Db "SELECT thread_id,provider_name,status,COALESCE(resume_cursor_json,'') FROM provider_session_runtime" [])
       pure $ Map.fromList
         [ (tid, (normalizeT3Provider pname, st, parseT3ResumeCursor cursorJson))
@@ -1025,7 +1026,7 @@ loadT3Threads t3Db = do
     else pure Map.empty
   v1SessMap <- if Set.member "projection_thread_sessions" tables
     then do
-      rs <- either (const []) id <$> tryIOError
+      rs <- either (const []) id <$> tryDatabaseOrIO
         (query t3Db "SELECT thread_id,COALESCE(provider_name,''),COALESCE(status,''),COALESCE(provider_thread_id,''),COALESCE(provider_session_id,'') FROM projection_thread_sessions" [])
       pure $ Map.fromList
         [ (tid, (normalizeT3Provider pname, st, nonEmptyText ptid `orElseMaybe` nonEmptyText psid))
@@ -1034,7 +1035,7 @@ loadT3Threads t3Db = do
     else pure Map.empty
   v2ProvMap <- if Set.member "orchestration_v2_projection_provider_threads" tables
     then do
-      rs <- either (const []) id <$> tryIOError
+      rs <- either (const []) id <$> tryDatabaseOrIO
         (query t3Db "SELECT COALESCE(thread_id,''),provider,COALESCE(status,''),provider_thread_id FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL" [])
       pure $ Map.fromList
         [ (tid, (normalizeT3Provider pname, st, nonEmptyText ptid))
@@ -1243,7 +1244,7 @@ indexT3Thread forceReset idxDb t3DbPath matcher repoId canonMain th = do
                   , SqlInteger (fromIntegral (length msgs)), SqlBlob stampHash, SqlInteger nowSec
                   ]
                 execute idxDb "COMMIT" []
-          writeAll `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
+          writeAll `onException` (tryDatabaseOrIO (execute idxDb "ROLLBACK" []) >> pure ())
           pure 1
 
 -- ============================================================================
@@ -1277,7 +1278,7 @@ scanJsonlConversationWithMeta
   -> (ScanMode -> meta -> IO ())
   -> IO (JsonlScanOutcome meta)
 scanJsonlConversationWithMeta forceReset verify idxDb matcher source convId repoId fpath nowSec parseLine initMeta stepMeta onCommit = do
-  snapshot <- tryIOError $ do
+  snapshot <- tryRepoIO $ do
     inode <- getFileInode fpath
     withBinaryFile fpath ReadMode $ \handle -> do
       sizeBytes <- fromIntegral <$> hFileSize handle
@@ -1387,7 +1388,7 @@ streamScanJsonl handle startOffset endOffset matcher existingCommits parseLine i
   readChunk offset = do
     let count = fromIntegral (min 65536 (endOffset - offset))
     chunk <- BS.hGet handle count
-    when (BS.length chunk /= count) (ioError (userError "Conversation file shrank during scan."))
+    when (BS.length chunk /= count) (throwGremlinError ErrConflict "Conversation file shrank during scan.")
     pure chunk
 
   loop !lineOff !pending !acc !commits !meta = do
@@ -1579,7 +1580,7 @@ peekConversationMentionWithConfig cfg paths repo projectionDb repoId source conv
             if not allowed
               then pure (Right (Left "T3 database path is outside its expected directory."))
               else do
-                msgsRes <- tryIOError $ withReadOnlyDatabase t3DbPath $ \t3Db ->
+                msgsRes <- tryDatabaseOrIO $ withReadOnlyDatabase t3DbPath $ \t3Db ->
                   loadT3ThreadMessages t3Db True convId
                 pure $ case msgsRes of
                   Right (Right msgs) ->
@@ -1991,7 +1992,7 @@ clearRepoConversationIndex maybeIdxPath repoId = do
             execute idxDb "DELETE FROM conversations WHERE repo_id=?" [SqlText repoId]
             execute idxDb "DELETE FROM repo_matcher_digests WHERE repo_id=?" [SqlText repoId]
             execute idxDb "COMMIT" []
-      wipe `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
+      wipe `onException` (tryDatabaseOrIO (execute idxDb "ROLLBACK" []) >> pure ())
 
 conversationLineage :: Database -> Text -> Text -> Text -> Maybe Text -> Maybe Text -> IO [ConversationLink]
 conversationLineage db repoId source convId spawnParent foldRoot =
@@ -2079,7 +2080,7 @@ forgetConversation db repoId source convId expectedPath = do
             execute db "DELETE FROM source_watermarks WHERE repo_id=? AND source=? AND conv_id=?" key
             execute db "DELETE FROM conversations WHERE repo_id=? AND source=? AND conv_id=?" key
             execute db "COMMIT" []
-      remove `onException` (tryIOError (execute db "ROLLBACK" []) >> pure ())
+      remove `onException` (tryDatabaseOrIO (execute db "ROLLBACK" []) >> pure ())
       pure True
     _ -> pure False
 

@@ -12,7 +12,7 @@ import qualified Brick.Widgets.Edit as E
 import qualified Brick.Widgets.List as L
 import Control.Concurrent (MVar, forkIO, killThread, newEmptyMVar, takeMVar, tryPutMVar, tryTakeMVar, threadDelay)
 import Control.Applicative ((<|>))
-import Control.Exception (IOException, bracket, displayException, try)
+import Control.Exception (Handler (..), IOException, bracket, catches, displayException)
 import Control.Monad (forever, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (findIndex)
@@ -22,6 +22,8 @@ import qualified Data.Text as T
 import qualified Data.Vector as Vec
 import qualified Graphics.Vty as V
 import qualified Graphics.Vty.CrossPlatform as V
+import Gremlin.Crypto (CryptoError (..))
+import Gremlin.Database (DatabaseError, databaseErrorMessage)
 import Gremlin.Query
   ( TuiDetail (..)
   , TuiIssue (..)
@@ -34,7 +36,7 @@ import Gremlin.Query
   )
 import Gremlin.TagExpression (TagFilter)
 import Gremlin.TUI.Markdown (Block, Span (..), Style (..), safeText, terminalLines)
-import Gremlin.Types (ArchiveSelection (..))
+import Gremlin.Types (ArchiveSelection (..), ErrorCode (..), GremlinError (..), throwGremlinError)
 import Lens.Micro (Lens', lens)
 import System.Environment (lookupEnv)
 import System.IO (hIsTerminalDevice, stdin, stdout)
@@ -54,7 +56,7 @@ requireTerminal = do
   output <- hIsTerminalDevice stdout
   terminal <- lookupEnv "TERM"
   unless (input && output && terminal /= Just "dumb") $
-    ioError (userError "gremlin tui requires an interactive terminal; use `gremlin issue list` or `gremlin issue grep` in scripts")
+    throwGremlinError ErrValidation "gremlin tui requires an interactive terminal; use `gremlin issue list` or `gremlin issue grep` in scripts"
 
 data Name = Results | Reader | Search | Tags deriving stock (Eq, Ord, Show)
 data Focus = ListFocus | ReaderFocus | SearchFocus | TagsFocus deriving stock (Eq)
@@ -102,7 +104,13 @@ runTui label queryValue backend = do
     void (customMain terminal build (Just channel) application state)
  where
   attempt :: forall a. IO a -> IO (Either Text a)
-  attempt action = either (Left . safeText . T.pack . displayException) Right <$> (try action :: IO (Either IOException a))
+  attempt action =
+    (Right <$> action) `catches`
+      [ Handler (\(err :: GremlinError) -> pure (Left (safeText (gremlinErrorMessage err))))
+      , Handler (\(err :: DatabaseError) -> pure (Left (safeText (databaseErrorMessage err))))
+      , Handler (\(err :: CryptoError) -> pure (Left (safeText (cryptoErrorMessage err))))
+      , Handler (\(err :: IOException) -> pure (Left (safeText (T.pack (displayException err)))))
+      ]
 
 enqueue :: Job -> EventM Name State ()
 enqueue job = do
@@ -146,9 +154,13 @@ handle backend event = do
         Left message -> modify (\s -> s {errorText = Just message})
         Right value -> modify (\s -> s {detail = value})
     AppEvent Tick | not (busy state) && focus state `notElem` [SearchFocus, TagsFocus] -> do
-      current <- liftIO (try (backendRevision backend) :: IO (Either IOException [(Text, Text)]))
+      current <- liftIO $ (Right <$> backendRevision backend) `catches`
+        [ Handler (\(_ :: GremlinError) -> pure (Left ()))
+        , Handler (\(_ :: DatabaseError) -> pure (Left ()))
+        , Handler (\(_ :: IOException) -> pure (Left ()))
+        ]
       case current of
-        Left _ -> pure ()
+        Left () -> pure ()
         Right tips | tips /= revision state -> modify (\s -> s {revision = tips}) >> reload
         _ -> pure ()
     -- Stale worker replies and idle ticks are not editor input. In particular,

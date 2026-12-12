@@ -61,6 +61,7 @@ import Gremlin.Crypto
   , randomBytes
   , sha256
   )
+import Gremlin.Types (ErrorCode (..), throwGremlinError)
 
 data PublicIdentity = PublicIdentity
   { publicIdentityKey :: !Ed25519PublicKey
@@ -111,7 +112,8 @@ ensureDefaultIdentity = do
     when privateExists (validateRegular "private identity" path)
     when publicExists (validateRegular "public identity" (path <> ".pub"))
     unless privateExists $ do
-      when publicExists $ ioError (userError ("refusing to replace orphaned public key: " <> path <> ".pub"))
+      when publicExists $ throwGremlinError ErrConflict
+        ("refusing to replace orphaned public key: " <> Text.pack path <> ".pub")
       suffix <- Text.unpack . encodeBase64Url <$> randomBytes 12
       let temporary = path <> ".tmp-" <> suffix
           cleanup = do
@@ -122,17 +124,17 @@ ensureDefaultIdentity = do
       case status of
         ExitSuccess -> (do
           raced <- doesFileExist path
-          when raced (ioError (userError ("identity appeared during initialization: " <> path)))
+          when raced (throwGremlinError ErrConflict ("identity appeared during initialization: " <> Text.pack path))
           setPrivateFileMode temporary
           setPublicFileMode (temporary <> ".pub")
           renameFile temporary path
           renameFile (temporary <> ".pub") (path <> ".pub")) `onException` cleanup
-        ExitFailure _ -> ioError (userError ("ssh-keygen failed: " <> errors))
+        ExitFailure _ -> throwGremlinError ErrInternal ("ssh-keygen failed: " <> Text.pack errors)
     when (privateExists && not publicExists) $ do
       (status, publicText, errors) <- readProcessWithExitCode "ssh-keygen" ["-y", "-f", path] ""
       case status of
         ExitSuccess -> writeFile (path <> ".pub") (Text.unpack (Text.strip (Text.pack publicText)) <> " gremlin default identity\n")
-        ExitFailure _ -> ioError (userError ("ssh-keygen could not reconstruct the public key: " <> errors))
+        ExitFailure _ -> throwGremlinError ErrInternal ("ssh-keygen could not reconstruct the public key: " <> Text.pack errors)
     setPrivateFileMode path
     whenM (doesFileExist (path <> ".pub")) (setPublicFileMode (path <> ".pub"))
   whenM action consequence = action >>= (`when` consequence)
@@ -143,10 +145,10 @@ loadIdentity :: FilePath -> IO Identity
 loadIdentity path = do
   validateRegularFile "identity" path
   pem <- BS.readFile path
-  decoded <- either (ioError . userError) pure (decodePrivatePem pem)
-  (publicKeyBytes, secretKeyBytes) <- either (ioError . userError) pure (parseOpenSshPrivate decoded)
-  publicKey <- either (ioError . userError) pure (mkEd25519PublicKey publicKeyBytes)
-  secretKey <- either (ioError . userError) pure (mkEd25519SecretKey secretKeyBytes)
+  decoded <- either (throwGremlinError ErrValidation . Text.pack) pure (decodePrivatePem pem)
+  (publicKeyBytes, secretKeyBytes) <- either (throwGremlinError ErrValidation . Text.pack) pure (parseOpenSshPrivate decoded)
+  publicKey <- either (throwGremlinError ErrValidation . Text.pack) pure (mkEd25519PublicKey publicKeyBytes)
+  secretKey <- either (throwGremlinError ErrValidation . Text.pack) pure (mkEd25519SecretKey secretKeyBytes)
   public <- publicFromKey publicKey
   pure Identity
     { identityPath = path
@@ -160,7 +162,7 @@ validateRegularFile label path = do
   exists <- doesFileExist path
   symbolic <- if exists then pathIsSymbolicLink path else pure False
   unless (exists && not symbolic) $
-    ioError (userError (label <> " is not a regular, non-symlink file: " <> path))
+    throwGremlinError ErrValidation (Text.pack (label <> " is not a regular, non-symlink file: " <> path))
 
 setPrivateDirectoryMode, setPrivateFileMode, setPublicFileMode :: FilePath -> IO ()
 setPrivateDirectoryMode _ = pure ()
@@ -170,7 +172,7 @@ setPublicFileMode _ = pure ()
 validateRegularFile label path = do
   status <- getSymbolicLinkStatus path
   unless (isRegularFile status && not (isSymbolicLink status)) $
-    ioError (userError (label <> " is not a regular, non-symlink file: " <> path))
+    throwGremlinError ErrValidation (Text.pack (label <> " is not a regular, non-symlink file: " <> path))
 
 setPrivateDirectoryMode, setPrivateFileMode, setPublicFileMode :: FilePath -> IO ()
 setPrivateDirectoryMode path = setFileMode path 0o700
@@ -191,9 +193,9 @@ loadPublicIdentity pathOrKey = do
       validateRegularFile "public identity" pathOrKey
       bytes <- BS.readFile pathOrKey
       case Text.decodeUtf8' bytes of
-        Left _ -> ioError (userError ("public identity file is not valid UTF-8: " <> pathOrKey))
+        Left _ -> throwGremlinError ErrValidation ("public identity file is not valid UTF-8: " <> Text.pack pathOrKey)
         Right decoded -> pure (Text.strip decoded)
-  parsePublicIdentityText input >>= either (ioError . userError) pure
+  parsePublicIdentityText input >>= either (throwGremlinError ErrValidation . Text.pack) pure
 
 -- | Parse an OpenSSH @ssh-ed25519@ public key purely from text, performing
 -- zero filesystem I/O.

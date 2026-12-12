@@ -2,6 +2,9 @@
 
 module Gremlin.Database
   ( Database
+  , DatabaseError (..)
+  , databaseErrorMessage
+  , tryDatabaseOrIO
   , SqlValue (..)
   , withDatabase
   , withReadOnlyDatabase
@@ -9,7 +12,7 @@ module Gremlin.Database
   , query
   ) where
 
-import Control.Exception (Exception, bracket, onException, throwIO, try)
+import Control.Exception (Exception, Handler (..), IOException, bracket, catches, onException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BSU
@@ -36,6 +39,37 @@ data SqlValue
   | SqlText !Text
   | SqlBlob !BS.ByteString
   deriving stock (Eq, Show)
+
+data DatabaseError
+  = DatabaseBusy !Text
+  | DatabaseAuthFailed !Text
+  | DatabaseFault !Int !Text
+  deriving stock (Eq, Show)
+
+instance Exception DatabaseError
+
+databaseErrorMessage :: DatabaseError -> Text
+databaseErrorMessage = \case
+  DatabaseBusy msg -> msg
+  DatabaseAuthFailed msg -> msg
+  DatabaseFault _ msg -> msg
+
+tryDatabaseOrIO :: IO a -> IO (Either Text a)
+tryDatabaseOrIO action =
+  (Right <$> action) `catches`
+    [ Handler (\(err :: DatabaseError) -> pure (Left (databaseErrorMessage err)))
+    , Handler (\(err :: IOException) -> pure (Left (Text.pack (show err))))
+    ]
+
+classifyDatabaseError :: CInt -> String -> DatabaseError
+classifyDatabaseError status rawMsg =
+  let baseCode = (fromIntegral status :: Int) `mod` 256
+      msg = Text.pack (rawMsg <> " (SQLite status " <> show status <> ")")
+  in case baseCode of
+       5 -> DatabaseBusy msg
+       6 -> DatabaseBusy msg
+       26 -> DatabaseAuthFailed msg
+       _ -> DatabaseFault (fromIntegral status) msg
 
 data SqliteOpenError = SqliteOpenError !CInt !String
   deriving stock (Eq, Show)
@@ -113,10 +147,10 @@ withDatabase path key action = bracket open close $ \database -> do
     if status == 0 then pure (Database pointer) else do
       message <- if pointer == nullPtr then pure "unable to open database" else databaseError pointer
       when (pointer /= nullPtr) (c_close pointer >> pure ())
-      ioError (userError message)
+      throwIO (classifyDatabaseError status message)
   close (Database pointer) = do
     status <- c_close pointer
-    unless (status == 0) (databaseError pointer >>= ioError . userError)
+    unless (status == 0) (databaseError pointer >>= throwIO . classifyDatabaseError status)
 
 -- Strictly read-only SQLite connection for inspecting external tool databases
 -- without creating WAL/SHM files or acquiring write locks.
@@ -144,7 +178,7 @@ withReadOnlyDatabase path action = bracket openRo close action
               execute db "PRAGMA query_only = ON" []
               execute db "PRAGMA busy_timeout = 500" []
               pure db) `onException` close db
-        | otherwise -> ioError (userError (message <> " (SQLite status " <> show code <> ")"))
+        | otherwise -> throwIO (classifyDatabaseError code message)
   canUseImmutableFallback code =
     let baseCode = code `mod` 256
     in baseCode == 8 || baseCode == 10 || baseCode == 14
@@ -158,7 +192,7 @@ withReadOnlyDatabase path action = bracket openRo close action
       throwIO (SqliteOpenError status message)
   close (Database pointer) = do
     status <- c_close pointer
-    unless (status == 0) (databaseError pointer >>= ioError . userError)
+    unless (status == 0) (databaseError pointer >>= throwIO . classifyDatabaseError status)
   encodeUriPath = Text.replace "#" "%23" . Text.replace "?" "%3F" . Text.replace "%" "%25"
   executeWithCode database sql params = withStatementCode database sql $ \stmt -> do
     bindAll database stmt params
@@ -267,15 +301,16 @@ readRow statement = do
       size <- c_columnBytes statement index
       SqlBlob <$> BS.packCStringLen (castPtr pointer, fromIntegral size)
     5 -> pure SqlNull
-    other -> ioError (userError ("unsupported SQLite column type tag: " <> show other))
+    other -> throwIO (DatabaseFault (fromIntegral other) ("unsupported SQLite column type tag: " <> Text.pack (show other)))
 
 statementError :: Database -> CInt -> IO a
 statementError (Database database) status = do
   message <- databaseError database
-  ioError (userError (message <> " (SQLite status " <> show status <> ")"))
+  throwIO (classifyDatabaseError status message)
 
 checkDatabase :: Ptr CDatabase -> CInt -> IO ()
-checkDatabase database status = unless (status == 0) $ databaseError database >>= ioError . userError
+checkDatabase database status = unless (status == 0) $
+  databaseError database >>= throwIO . classifyDatabaseError status
 
 databaseError :: Ptr CDatabase -> IO String
 databaseError database = Text.unpack . Text.decodeUtf8With TextError.lenientDecode <$>

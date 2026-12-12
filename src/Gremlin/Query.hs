@@ -28,7 +28,7 @@ module Gremlin.Query
   , readTuiDetail
   ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (Handler (..), IOException, catches)
 import Control.Monad (unless, when)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Map.Strict as Map
@@ -48,6 +48,7 @@ import Gremlin.TUI.Markdown (Block, parseMarkdown)
 import Gremlin.Types
   ( ArchiveSelection (..)
   , ErrorCode (..)
+  , GremlinError
   , ReviewTargetKind (..)
   , reviewTargetKindText
   , throwGremlinError
@@ -209,7 +210,10 @@ repositoryGitState repo = do
     ])
  where
   optionalGit arguments = do
-    result <- try (Text.strip <$> gitText repo arguments) :: IO (Either IOException Text)
+    result <- (Right . Text.strip <$> gitText repo arguments) `catches`
+      [ Handler (\(_ :: GremlinError) -> pure (Left ()))
+      , Handler (\(_ :: IOException) -> pure (Left ()))
+      ]
     pure $ case result of
       Right value | not (Text.null value) -> Just value
       _ -> Nothing

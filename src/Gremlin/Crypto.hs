@@ -1,7 +1,8 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 
 module Gremlin.Crypto
-  ( Ed25519PublicKey
+  ( CryptoError (..)
+  , Ed25519PublicKey
   , mkEd25519PublicKey
   , ed25519PublicKeyBytes
   , Ed25519SecretKey
@@ -33,18 +34,25 @@ module Gremlin.Crypto
   , aeadDecrypt
   ) where
 
-import Control.Exception (evaluate)
+import Control.Exception (Exception, evaluate, throwIO)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
 import Data.Bits (xor)
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.Text (Text)
+import qualified Data.Text as Text
 import Data.Word (Word8)
 import Foreign.C.Types (CInt (..), CSize (..), CULLong (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import System.IO.Unsafe (unsafePerformIO)
+
+newtype CryptoError = CryptoError { cryptoErrorMessage :: Text }
+  deriving stock (Eq, Show)
+
+instance Exception CryptoError
 
 foreign import ccall unsafe "sodium_init"
   c_sodium_init :: IO CInt
@@ -86,7 +94,7 @@ foreign import ccall unsafe "crypto_aead_xchacha20poly1305_ietf_decrypt"
 sodiumReady :: ()
 sodiumReady = unsafePerformIO $ do
   result <- c_sodium_init
-  when (result < 0) (ioError (userError "libsodium initialization failed"))
+  when (result < 0) (throwIO (CryptoError "libsodium initialization failed"))
   pure ()
 {-# NOINLINE sodiumReady #-}
 
@@ -96,7 +104,7 @@ ensureSodium = evaluate sodiumReady
 randomBytes :: Int -> IO BS.ByteString
 randomBytes size = do
   ensureSodium
-  when (size < 0) (ioError (userError "negative random byte count"))
+  when (size < 0) (throwIO (CryptoError "negative random byte count"))
   BSI.create size $ \output -> c_randombytes_buf output (fromIntegral size)
 
 sha256 :: BS.ByteString -> IO BS.ByteString
@@ -198,7 +206,7 @@ signDetached (Ed25519SecretKey secretKey) message = do
         signature <- checkedCreateWith 64 $ \output ->
           c_signDetached output actualLength messagePtr (fromIntegral messageLength) secretPtr
         lengthValue <- peek actualLength
-        unless (lengthValue == 64) (ioError (userError "libsodium returned an invalid signature length"))
+        unless (lengthValue == 64) (throwIO (CryptoError "libsodium returned an invalid signature length"))
         pure (Ed25519Signature signature)
 
 verifyDetached :: Ed25519PublicKey -> BS.ByteString -> Ed25519Signature -> IO Bool
@@ -261,7 +269,7 @@ aeadEncrypt (AeadKey key) (AeadNonce nonce) (AssociatedData associatedData) plai
               adPtr (fromIntegral adLength) nullPtr noncePtr keyPtr
           lengthValue <- peek actualLength
           unless (fromIntegral lengthValue == messageLength + 16) $
-            ioError (userError "libsodium returned an invalid ciphertext length")
+            throwIO (CryptoError "libsodium returned an invalid ciphertext length")
           pure ciphertext
 
 aeadDecrypt
@@ -299,9 +307,9 @@ checkedCreateWith size action = do
   statusAndBytes <- BSI.createAndTrim size $ \output -> do
     status <- action output
     pure (if status == 0 then size else 0)
-  when (BS.length statusAndBytes /= size) (ioError (userError "libsodium operation failed"))
+  when (BS.length statusAndBytes /= size) (throwIO (CryptoError "libsodium operation failed"))
   pure statusAndBytes
 
 ensureLength :: String -> Int -> BS.ByteString -> IO ()
 ensureLength label expected actual = unless (BS.length actual == expected) $
-  ioError (userError (label <> " must be " <> show expected <> " bytes"))
+  throwIO (CryptoError (Text.pack (label <> " must be " <> show expected <> " bytes")))

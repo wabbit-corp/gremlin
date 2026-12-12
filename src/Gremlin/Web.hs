@@ -90,7 +90,7 @@ import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), 
   ConversationLink (..), ConversationMention (..), ConversationTurn (..), clearRepoConversationIndex,
   conversationConfigPath, isRepoConversationsEnabled, loadConversationConfig, loadConversationDetailFocused,
   loadConversationStats, queryConversationMentions, refreshRepoConversationsWithMatcher, saveConversationConfig)
-import Gremlin.Crypto (randomBytes, sha256)
+import Gremlin.Crypto (CryptoError (..), randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
   ( dataEventActor
@@ -163,6 +163,7 @@ import Gremlin.Trust
   )
 import Gremlin.Types
   ( ClaimState (..)
+  , ErrorCode (ErrValidation)
   , GremlinError (..)
   , HealthSeverity (..)
   , ReviewTargetKind (..)
@@ -171,6 +172,7 @@ import Gremlin.Types
   , claimStateText
   , errorCodeHttpStatus
   , parseReviewTargetKind
+  , throwGremlinError
   )
 import Gremlin.Watch
 import Gremlin.Web.Daemon
@@ -257,7 +259,7 @@ import qualified System.FSNotify as FS
 import System.FilePath ((</>), isAbsolute, makeRelative, takeDirectory, takeExtension,
   takeFileName)
 import System.IO (IOMode (ReadMode), hFileSize, hPutStrLn, stderr, withBinaryFile)
-import System.IO.Error (ioeGetErrorString, isUserError, tryIOError)
+import System.IO.Error (tryIOError)
 import Text.Read (readMaybe)
 
 -- Default writer lock timeout (seconds) for browser mutations.
@@ -471,7 +473,7 @@ data WatchedRepo = WatchedRepo
 serveGremlin :: Repository -> Identity -> Text -> Int -> Bool -> IO ()
 serveGremlin repo identity repoId requestedPort noOpen = do
   unless (requestedPort >= 0 && requestedPort <= 65535) $
-    ioError (userError "serve port must be between 0 and 65535")
+    throwGremlinError ErrValidation "serve port must be between 0 and 65535"
   daemonMode <- (== Just "1") <$> lookupEnv "GREMLIN_SERVE_DAEMON"
   if daemonMode
     then runDaemon repo identity requestedPort
@@ -1108,7 +1110,7 @@ saveFileApi selected csrfToken request = do
                                   Left problem -> do
                                     void (try (removeFile tmpPath) :: IO (Either IOException ()))
                                     pure (jsonResponse status500 (object
-                                      [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                                      [ "error" .= Text.pack (show problem) ]))
                                   Right () -> do
                                     nextDigest <- encodeBase64Url <$> sha256 nextBytes
                                     pure (jsonResponse status200 (object
@@ -1508,11 +1510,13 @@ getFileAssetApi repo requestedPath = case requestedPath >>= normalizePortablePat
           let target = repositoryRoot repo </> Text.unpack path
           readRes <- try (withBinaryFile target ReadMode $ \handle -> do
             size <- hFileSize handle
-            when (size > 10 * 1024 * 1024) (ioError (userError "Image exceeds 10 MiB limit."))
-            BS.hGet handle (fromIntegral size)) :: IO (Either IOException BS.ByteString)
+            if size > 10 * 1024 * 1024
+              then pure (Left ("Image exceeds 10 MiB limit." :: Text))
+              else Right <$> BS.hGet handle (fromIntegral size)) :: IO (Either IOException (Either Text BS.ByteString))
           pure $ case readRes of
             Left _ -> plain status404 "Image asset could not be read."
-            Right bytes -> responseBuilder status200
+            Right (Left msg) -> plain status400 (Text.encodeUtf8 msg)
+            Right (Right bytes) -> responseBuilder status200
               [ (hContentType, mime)
               , (hCacheControl, "private, max-age=300")
               , ("X-Content-Type-Options", "nosniff")
@@ -1586,7 +1590,7 @@ uploadFileImageApi selected csrfToken repositoryId request = do
                                 Left problem -> do
                                   void (try (removeFile tmpPath) :: IO (Either IOException ()))
                                   pure (jsonResponse status500 (object
-                                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+                                    [ "error" .= Text.pack (show problem) ]))
                                 Right () -> do
                                   let relMdPath = computeRelativePortablePath docPath repoRelPath
                                       previewUrl = "/api/file/asset?path=" <> urlComponent repoRelPath <> "&repo=" <> urlComponent repositoryId
@@ -2058,8 +2062,14 @@ tryDomain action =
         in pure (Left (status422, "Blocked by repository health check: " <> summary)))
     , Handler (\(err :: GremlinError) ->
         pure (Left (httpStatusFor (errorCodeHttpStatus (gremlinErrorCode err)), gremlinErrorMessage err)))
+    , Handler (\(err :: DatabaseError) -> case err of
+        DatabaseBusy msg -> pure (Left (status503, msg))
+        DatabaseAuthFailed msg -> pure (Left (status403, msg))
+        DatabaseFault _ msg -> pure (Left (status500, msg)))
+    , Handler (\(err :: CryptoError) ->
+        pure (Left (status500, cryptoErrorMessage err)))
     , Handler (\(problem :: IOException) ->
-        pure (Left (status409, Text.pack (if isUserError problem then ioeGetErrorString problem else show problem))))
+        pure (Left (status500, Text.pack (show problem))))
     ]
  where
   httpStatusFor code = case code of
@@ -3883,12 +3893,12 @@ readRepositoryMarkdownInRoot rootDir path = do
   if not safe then pure (Left "Repository Markdown path escapes the repository.") else do
     result <- tryIOError $ withBinaryFile fullPath ReadMode $ \handle -> do
       size <- hFileSize handle
-      when (size > maxMarkdownBytes) $ ioError
-        (userError "Repository Markdown files larger than 2 MiB are not rendered.")
-      bytes <- BS.hGet handle (fromIntegral size)
-      either (const (ioError (userError "Repository Markdown must be UTF-8."))) pure
-        (Text.decodeUtf8' bytes)
-    pure (either (Left . Text.pack . show) Right result)
+      if size > maxMarkdownBytes
+        then pure (Left "Repository Markdown files larger than 2 MiB are not rendered.")
+        else do
+          bytes <- BS.hGet handle (fromIntegral size)
+          pure $ either (const (Left "Repository Markdown must be UTF-8.")) Right (Text.decodeUtf8' bytes)
+    pure (either (Left . Text.pack . show) id result)
  where
   maxMarkdownBytes = 2 * 1024 * 1024
 
@@ -4296,7 +4306,7 @@ findBacklinks database targetKind targetId maybeDocPath = do
     else do
       -- 1. Candidate issue bodies (via FTS5 search_index with INSTR fallback)
       issueBodyRows <- do
-        res <- tryIOError $ query database
+        res <- tryDatabaseOrIO $ query database
           ("SELECT i.id,i.title,i.status,i.archived_at,i.body,i.updated_at " <>
            "FROM search_index s JOIN issues i ON i.id=s.entity_id " <>
            "WHERE s.entity_type='issue' AND search_index MATCH ? AND i.removed_at IS NULL AND i.id<>? LIMIT 80")
@@ -4354,7 +4364,7 @@ findBacklinks database targetKind targetId maybeDocPath = do
 
       -- 3. Candidate documents (FTS5 + explicit references_index)
       docBodyRows <- do
-        res <- tryIOError $ query database
+        res <- tryDatabaseOrIO $ query database
           ("SELECT d.id,d.path,COALESCE(d.title,''),d.content,d.updated_at " <>
            "FROM search_index s JOIN documents d ON d.id=s.entity_id " <>
            "WHERE s.entity_type='doc' AND search_index MATCH ? AND d.id<>? LIMIT 80")
@@ -4846,7 +4856,7 @@ searchWorkspaceResults repo database markdown rawQuery = do
          "WHERE removed_at IS NULL AND lower(id) LIKE ? ESCAPE '\\' LIMIT 6")
         [SqlText prefixPat]
       ftsIssueRows <- do
-        res <- tryIOError $ query database
+        res <- tryDatabaseOrIO $ query database
           ("SELECT i.id,i.title,i.status,i.archived_at,i.updated_at " <>
            "FROM search_index s JOIN issues i ON i.id=s.entity_id " <>
            "WHERE s.entity_type='issue' AND search_index MATCH ? AND i.removed_at IS NULL " <>
@@ -4902,7 +4912,7 @@ searchWorkspaceResults repo database markdown rawQuery = do
          "ORDER BY updated_at DESC LIMIT 8")
         [SqlText prefixPat, SqlText likePat, SqlText likePat]
       ftsDocRows <- do
-        res <- tryIOError $ query database
+        res <- tryDatabaseOrIO $ query database
           ("SELECT d.id,d.path,COALESCE(d.title,''),d.updated_at " <>
            "FROM search_index s JOIN documents d ON d.id=s.entity_id " <>
            "WHERE s.entity_type='doc' AND search_index MATCH ? ORDER BY rank LIMIT 8")

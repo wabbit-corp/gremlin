@@ -120,6 +120,7 @@ main = do
     , ("Layer C typed Health, Query, and single-authority Commands", testLayerCCommandsAndHealth)
     , ("Layer D1 FileIndex and Conversations hardening", testLayerD1FileIndexAndConversations)
     , ("Layer D2 typed Web Routes, Daemon HTTP parser, and pure Markdown plain text", testLayerD2WebRoutesDaemonMarkdown)
+    , ("Pass 1a typed errors retire userError and classifyFailure", testPass1TypedErrors)
     ]
   unless (and results) exitFailure
 
@@ -3755,3 +3756,55 @@ testLayerD2WebRoutesDaemonMarkdown = do
   assertEqual "creation commit only links to issue root"
     "/issue/abc12345"
     (issueBacklinkHref "abc12345" (IssueBacklinkOrigin False 0 True))
+
+testPass1TypedErrors :: IO ()
+testPass1TypedErrors = withScratch "pass1a-errors" $ \directory -> do
+  -- 1. CryptoError is thrown structurally (not IOException/userError)
+  cryptoRes <- try (randomBytes (-1)) :: IO (Either CryptoError BS.ByteString)
+  assert "randomBytes (-1) throws typed CryptoError" (isLeft cryptoRes)
+
+  -- 2. DatabaseError distinguishes auth failures and general SQL faults
+  let dbPath = directory </> "keyed.sqlite3"
+  key1 <- randomBytes 32
+  key2 <- randomBytes 32
+  withDatabase dbPath (Just key1) $ \db ->
+    execute db "CREATE TABLE t (x INTEGER)" []
+  authRes <- try (withDatabase dbPath (Just key2) (\_ -> pure ())) :: IO (Either DatabaseError ())
+  case authRes of
+    Left (DatabaseAuthFailed _) -> pure ()
+    other -> fail ("expected DatabaseAuthFailed, got: " <> show other)
+  faultRes <- try (withDatabase dbPath (Just key1) (\db -> execute db "SELECT * FROM nonexistent_table" []))
+    :: IO (Either DatabaseError ())
+  case faultRes of
+    Left (DatabaseFault _ _) -> pure ()
+    other -> fail ("expected DatabaseFault, got: " <> show other)
+
+  -- 3. Agent ID containing 'busy' does NOT trigger ErrBusy (no classifyFailure string matching)
+  let repoDir = directory </> "repo"
+  createDirectoryIfMissing True repoDir
+  callProcess "git" ["-C", repoDir, "init", "-q"]
+  callProcess "git" ["-C", repoDir, "config", "user.email", "test@example.com"]
+  callProcess "git" ["-C", repoDir, "config", "user.name", "Test User"]
+  let keyPath = directory </> "keys" </> "id_ed25519"
+  createDirectoryIfMissing True (takeDirectory keyPath)
+  generateIdentity keyPath
+  let baseOpts = GlobalOptions
+        { globalRepo = Just repoDir
+        , globalIdentity = Just keyPath
+        , globalAgentId = Just "agent-busy-worker"
+        , globalMessageFormat = Just Json
+        , globalLockTimeoutSeconds = 5
+        , globalHistorical = False
+        }
+  rcInit <- runGremlin (GremlinRequest baseOpts (Init False False))
+  assertEqual "init succeeds" 0 rcInit
+  rcAdd <- runGremlin (GremlinRequest baseOpts
+    (Issue (IssueAdd (Just "Test claim error") (Just "Body") Nothing [] (Just "ready") False Nothing)))
+  assertEqual "issue add succeeds" 0 rcAdd
+  rcClaim1 <- runGremlin (GremlinRequest baseOpts (Issue (IssueClaim Nothing 600)))
+  assertEqual "first claim succeeds" 0 rcClaim1
+  -- Second claim by a different agent when no ready issue remains must exit 5 (ErrClaimUnavailable),
+  -- NOT 7 (ErrBusy), even though the agent ID contains "busy".
+  let opts2 = baseOpts { globalAgentId = Just "database is locked busy agent" }
+  rcClaim2 <- runGremlin (GremlinRequest opts2 (Issue (IssueClaim Nothing 600)))
+  assertEqual "claim unavailable returns exit code 5 (not ErrBusy 7)" 5 rcClaim2

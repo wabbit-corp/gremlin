@@ -28,7 +28,7 @@ module Gremlin.Repository
   , updateRefsAtomically
   ) where
 
-import Control.Exception (IOException, bracketOnError, finally, try)
+import Control.Exception (Handler (..), IOException, bracketOnError, catches, finally)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (forM, unless, void, when)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
@@ -39,7 +39,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Text.IO as TextIO
-import Gremlin.Types (ErrorCode (..), throwGremlinError)
+import Gremlin.Types (ErrorCode (..), GremlinError, throwGremlinError)
 import System.Directory
   ( canonicalizePath
   , createDirectoryIfMissing
@@ -106,10 +106,13 @@ discoverRepository requested = do
   resolved <- maybe (canonicalizePath ".") canonicalizePath requested
   isDirectory <- doesDirectoryExist resolved
   let start = if isDirectory then resolved else takeDirectory resolved
-  rootResult <- try (rawGit start ["rev-parse", "--show-toplevel"] Nothing)
+  rootResult <- (Right <$> rawGit start ["rev-parse", "--show-toplevel"] Nothing) `catches`
+    [ Handler (\(_ :: GremlinError) -> pure (Left ()))
+    , Handler (\(_ :: IOException) -> pure (Left ()))
+    ]
   rootText <- case rootResult of
     Right value -> pure value
-    Left (_ :: IOException) ->
+    Left () ->
       throwGremlinError ErrNotRepository
         "not a Git repository; run Gremlin inside one, pass --repo PATH, or set GREMLIN_REPO"
   root <- canonicalizePath (normalise (Text.unpack (Text.strip rootText)))
@@ -157,10 +160,13 @@ ensureReplica repo@Repository {..} replicaId = do
   unless (validReplicaId replicaId) (throwGremlinError ErrValidation "invalid Gremlin replica ID")
   ensureRuntimeLayout repo
   let path = repositoryCommonGitDir </> "gremlin" </> "replica-id"
-  result <- try (writeFileExclusive path (Text.unpack replicaId <> "\n"))
+  result <- (Right <$> writeFileExclusive path (Text.unpack replicaId <> "\n")) `catches`
+    [ Handler (\(_ :: GremlinError) -> pure (Left ()))
+    , Handler (\(_ :: IOException) -> pure (Left ()))
+    ]
   case result of
     Right () -> pure repo {repositoryReplicaId = Just replicaId}
-    Left (_ :: IOException) -> do
+    Left () -> do
       existing <- Text.strip <$> TextIO.readFile path
       unless (validReplicaId existing) $
         throwGremlinError ErrValidation "invalid Gremlin replica ID; run `gremlin doctor --repair`"
@@ -188,7 +194,7 @@ writeFileExclusive :: FilePath -> String -> IO ()
 #ifdef mingw32_HOST_OS
 writeFileExclusive path content = do
   exists <- doesFileExist path
-  when exists (ioError (userError "replica file already exists"))
+  when exists (throwGremlinError ErrConflict "replica file already exists")
   writeFile path content
 #else
 writeFileExclusive path content =
@@ -234,7 +240,7 @@ rawGitBytes cwd args input = do
   status <- waitForProcess processHandle
   case status of
     ExitSuccess -> pure output
-    ExitFailure _ -> ioError (userError (Text.unpack (Text.strip (Text.decodeUtf8 errors))))
+    ExitFailure _ -> throwGremlinError ErrInternal (Text.strip (Text.decodeUtf8 errors))
 
 listRefTips :: Repository -> Text -> IO [(Text, Text)]
 listRefTips repo prefix = do
@@ -317,7 +323,7 @@ commitDescendsFrom repo ancestor descendant = do
       case status of
         ExitSuccess -> pure True
         ExitFailure 1 -> pure False
-        ExitFailure _ -> ioError (userError (Text.unpack (Text.strip (Text.pack errors))))
+        ExitFailure _ -> throwGremlinError ErrInternal (Text.strip (Text.pack errors))
 
 validObjectId :: Text -> Bool
 validObjectId value = Text.length value `elem` [40, 64] && Text.all isHexDigit value
@@ -327,7 +333,7 @@ readObjectBodies _ [] = pure []
 readObjectBodies repo objects = do
   output <- rawGitBytes (repositoryRoot repo) ["cat-file", "--batch"]
     (Just (Text.encodeUtf8 (Text.unlines objects)))
-  either (ioError . userError) pure (parseBatchObjects (length objects) output)
+  either (throwGremlinError ErrInternal . Text.pack) pure (parseBatchObjects (length objects) output)
 
 parseBatchObjects :: Int -> BS.ByteString -> Either String [BS.ByteString]
 parseBatchObjects expected = go expected []
@@ -467,7 +473,7 @@ isAncestor repo old new = do
   waitForProcess processHandle >>= \case
     ExitSuccess -> pure True
     ExitFailure 1 -> pure False
-    ExitFailure _ -> ioError (userError "git merge-base failed")
+    ExitFailure _ -> throwGremlinError ErrInternal "git merge-base failed"
 
 updateRefsAtomically :: Repository -> [(Text, Text)] -> [(Text, Text)] -> IO Int
 updateRefsAtomically repo originals desired = do

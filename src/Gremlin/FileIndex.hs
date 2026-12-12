@@ -41,7 +41,7 @@ import qualified Data.Text.Encoding as Text
 import Data.Time.Clock.POSIX (getPOSIXTime, utcTimeToPOSIXSeconds)
 import Data.Word (Word8)
 import Gremlin.Crypto (sha256)
-import Gremlin.Database (Database, SqlValue (..), execute, query, withDatabase, withReadOnlyDatabase)
+import Gremlin.Database (Database, SqlValue (..), execute, query, tryDatabaseOrIO, withDatabase, withReadOnlyDatabase)
 import Gremlin.Identity (encodeBase64Url)
 import Gremlin.PathSafety (isRepoMarkdownPath, safeRepoFile)
 import Gremlin.Repository (Repository (..), gitBytes, gitText)
@@ -550,7 +550,7 @@ refreshRepoFileIndexWithMatcher repo matcher = do
                     execute idxDb "INSERT OR REPLACE INTO meta(key,value) VALUES ('matcher_digest',?)"
                       [SqlText (matcherDigest matcher)]
                   execute idxDb "COMMIT" []
-            commitWork `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
+            commitWork `onException` (tryDatabaseOrIO (execute idxDb "ROLLBACK" []) >> pure ())
             pure (length [() | (_, _, _, _, _, FileScanned _) <- scannedResults]
                   + length [() | (_, _, _, _, _, FileSkipped) <- scannedResults])
  where
@@ -569,7 +569,7 @@ queryFileMentions repo targetType targetId = do
   if not exists
     then pure []
     else do
-      res <- tryIOError $ withReadOnlyDatabase dbPath $ \idxDb -> do
+      res <- tryDatabaseOrIO $ withReadOnlyDatabase dbPath $ \idxDb -> do
         rows <- query idxDb
           ("SELECT path,tier,line_no,byte_offset,mention_count,snippet FROM file_mentions " <>
            "WHERE target_type=? AND target_id=? ORDER BY tier ASC, path ASC LIMIT 40")
@@ -588,7 +588,7 @@ loadFileIndexStats repo = do
   if not exists
     then pure (0, 0)
     else do
-      res <- tryIOError $ withReadOnlyDatabase dbPath $ \idxDb -> do
+      res <- tryDatabaseOrIO $ withReadOnlyDatabase dbPath $ \idxDb -> do
         fRows <- query idxDb "SELECT count(*) FROM file_scan_state" []
         mRows <- query idxDb "SELECT count(*) FROM file_mentions" []
         let fCnt = case fRows of [[SqlInteger n]] -> fromIntegral n; _ -> 0
@@ -600,7 +600,7 @@ clearRepoFileIndex :: Repository -> IO ()
 clearRepoFileIndex repo = do
   let dbPath = fileIndexPath repo
   exists <- doesFileExist dbPath
-  when exists $ void $ tryIOError $ withDatabase dbPath Nothing $ \idxDb -> do
+  when exists $ void $ tryDatabaseOrIO $ withDatabase dbPath Nothing $ \idxDb -> do
     initializeFileIndexSchema idxDb
     execute idxDb "BEGIN IMMEDIATE" []
     let wipe = do
@@ -608,7 +608,7 @@ clearRepoFileIndex repo = do
           execute idxDb "DELETE FROM file_scan_state" []
           execute idxDb "DELETE FROM meta WHERE key='matcher_digest'" []
           execute idxDb "COMMIT" []
-    wipe `onException` (tryIOError (execute idxDb "ROLLBACK" []) >> pure ())
+    wipe `onException` (tryDatabaseOrIO (execute idxDb "ROLLBACK" []) >> pure ())
 
 tryGit :: IO a -> IO (Either Text a)
 tryGit action =

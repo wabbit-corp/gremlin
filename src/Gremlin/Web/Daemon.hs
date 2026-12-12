@@ -66,6 +66,7 @@ import Gremlin.Crypto (hmacSha256, randomBytes)
 import Gremlin.Event (decodeJsonStrict, rejectUnknownFields)
 import Gremlin.Identity (Identity, encodeBase64Url, gremlinHomeDirectory, identityPath)
 import Gremlin.Repository (Repository (..))
+import Gremlin.Types (ErrorCode (..), throwGremlinError)
 import Gremlin.Watch (RepositoryWatch)
 import Network.HTTP.Types (Method, hCookie, methodGet, methodPost, urlEncode)
 import Network.Wai (Request, requestHeaderHost, requestHeaders)
@@ -185,7 +186,7 @@ readDaemonFile = do
   exists <- doesFileExist path
   if not exists then pure Nothing else do
     bytes <- BS.readFile path
-    Just <$> either (ioError . userError) pure (decodeJsonStrict bytes)
+    Just <$> either (throwIO . DaemonProtocolError . Text.pack) pure (decodeJsonStrict bytes)
 
 writeDaemonFile :: DaemonFile -> IO ()
 writeDaemonFile state = do
@@ -313,7 +314,7 @@ httpExchange port request = do
         (Socket.tupleToHostAddress (127, 0, 0, 1)))
       SocketBS.sendAll socket request
       receiveAll socket) `finally` close)
-  raw <- maybe (ioError (userError "timed out communicating with the Gremlin web daemon")) pure result
+  raw <- maybe (throwIO (DaemonProtocolError "timed out communicating with the Gremlin web daemon")) pure result
   either (throwIO . DaemonProtocolError) pure (parseHttpResponse raw)
 
 receiveAll :: Socket.Socket -> IO BS.ByteString
@@ -322,7 +323,7 @@ receiveAll socket = go 0 []
   go total chunks = do
     chunk <- SocketBS.recv socket 4096
     let next = total + BS.length chunk
-    when (next > 131072) (ioError (userError "Gremlin web daemon response exceeds 128 KiB"))
+    when (next > 131072) (throwIO (DaemonProtocolError "Gremlin web daemon response exceeds 128 KiB"))
     if BS.null chunk then pure (BS.concat (reverse chunks)) else go next (chunk : chunks)
 
 verifyDaemon :: DaemonFile -> IO ()
@@ -364,16 +365,16 @@ requireDaemon = do
   alive <- maybe (pure False) daemonAlive current
   case (current, alive) of
     (Just state, True) -> pure state
-    _ -> ioError (userError "Gremlin web daemon is not running")
+    _ -> throwGremlinError ErrInternal "Gremlin web daemon is not running"
 
 waitForStop :: DaemonFile -> Int -> IO ()
-waitForStop _ 0 = ioError (userError "Gremlin web daemon did not stop")
+waitForStop _ 0 = throwGremlinError ErrBusy "Gremlin web daemon did not stop"
 waitForStop state attempts = do
   alive <- daemonAlive state
   if not alive then pure () else threadDelay 50000 >> waitForStop state (attempts - 1)
 
 waitForDaemon :: Int -> IO DaemonFile
-waitForDaemon 0 = ioError (userError "Gremlin web daemon did not start")
+waitForDaemon 0 = throwGremlinError ErrBusy "Gremlin web daemon did not start"
 waitForDaemon attempts = do
   threadDelay 100000
   current <- readDaemonFile
@@ -413,8 +414,8 @@ ensureDaemon repo identity requestedPort = do
     case (current, alive) of
       (Just state, True) -> do
         when (requestedPort /= 0 && requestedPort /= daemonPort state) $
-          ioError (userError ("Gremlin web daemon already uses port " <> show (daemonPort state) <>
-            "; stop it before selecting a different port"))
+          throwGremlinError ErrConflict ("Gremlin web daemon already uses port " <> Text.pack (show (daemonPort state)) <>
+            "; stop it before selecting a different port")
         pure state
       _ -> do
         removeIfPresent path
@@ -436,9 +437,12 @@ removeGremlinRepository repo = do
 -- both harmless; any other HTTP/transport error propagates honestly.
 unregisterGremlinRepositoryIfRunning :: Repository -> IO Bool
 unregisterGremlinRepositoryIfRunning repo = do
-  stateResult <- try readDaemonFile
+  stateResult <- (Right <$> readDaemonFile) `catches`
+    [ Handler (\(_ :: DaemonControlError) -> pure (Left ()))
+    , Handler (\(_ :: IOException) -> pure (Left ()))
+    ]
   case stateResult of
-    Left (_ :: IOException) -> pure False
+    Left () -> pure False
     Right Nothing -> pure False
     Right (Just state) -> do
       alive <- daemonAlive state
@@ -464,10 +468,13 @@ repairGremlinDaemonState = do
   withFileLock (path <> ".lock") Exclusive $ \_ -> do
     exists <- doesFileExist path
     if not exists then pure False else do
-      result <- try readDaemonFile
+      result <- (Right <$> readDaemonFile) `catches`
+        [ Handler (\(_ :: DaemonControlError) -> pure (Left ()))
+        , Handler (\(_ :: IOException) -> pure (Left ()))
+        ]
       case result of
         Right _ -> pure False
-        Left (_ :: IOException) -> do
+        Left () -> do
           suffix <- Text.unpack . encodeBase64Url <$> randomBytes 8
           renameFile path (path <> ".corrupt-" <> suffix)
           pure True

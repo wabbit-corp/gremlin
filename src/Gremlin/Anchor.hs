@@ -48,7 +48,7 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Gremlin.Crypto (sha256)
-import Gremlin.Database (Database, withDatabase)
+import Gremlin.Database (Database, DatabaseError (..), withDatabase)
 import Gremlin.Event
   ( canonicalJson
   , decodeJsonStrict
@@ -82,7 +82,7 @@ import Gremlin.Trust
   , trustStateRepository
   , trustStateVisibility
   )
-import Gremlin.Types (ErrorCode (..), GremlinError, VisibilityMode (..), throwGremlinError)
+import Gremlin.Types (ErrorCode (..), GremlinError (..), VisibilityMode (..), throwGremlinError)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FileLock (SharedExclusive (Exclusive, Shared), tryLockFile, unlockFile, withFileLock)
 import System.FilePath ((</>), takeDirectory)
@@ -180,16 +180,38 @@ withUsableCache repo context action = do
           void (ensureProjection repo context database)
           writeIORef enteredAction True
           action database
-  result <- tryGremlinOrIO openAndUse
+      attemptOpen =
+        (Right <$> openAndUse) `catches`
+          [ Handler (\(err :: DatabaseError) -> pure (Left (CacheDatabaseError err)))
+          , Handler (\(err :: GremlinError) -> pure (Left (CacheGremlinError err)))
+          , Handler (\(err :: IOException) -> pure (Left (CacheIOError err)))
+          ]
+      rethrow = \case
+        CacheDatabaseError err -> throwIO err
+        CacheGremlinError err -> throwIO err
+        CacheIOError err -> throwIO err
+      shouldRebuild = \case
+        CacheDatabaseError (DatabaseBusy _) -> False
+        CacheDatabaseError _ -> True
+        CacheGremlinError GremlinError {gremlinErrorCode = ErrBusy} -> False
+        CacheGremlinError GremlinError {gremlinErrorCode = ErrTrust} -> False
+        CacheGremlinError _ -> True
+        CacheIOError _ -> True
+  result <- attemptOpen
   case result of
     Right value -> pure value
     Left failure -> do
       entered <- readIORef enteredAction
-      if entered
-        then either throwIO throwIO failure
+      if entered || not (shouldRebuild failure)
+        then rethrow failure
         else do
           void (rebuildCacheAtomically repo context)
           openAndUse
+
+data CacheOpenError
+  = CacheDatabaseError !DatabaseError
+  | CacheGremlinError !GremlinError
+  | CacheIOError !IOException
 
 rebuildCacheAtomically :: Repository -> TrustContext -> IO Int
 rebuildCacheAtomically repo context = do
@@ -522,16 +544,20 @@ readReachabilityCache anchor = do
   let path = anchor <> ".reachability.json"
   exists <- doesFileExist path
   if not exists then pure Nothing else do
-    decoded <- try $ do
-      bytes <- BS.readFile path
-      value <- either (ioError . userError) pure (decodeJsonStrict bytes :: Either String Value)
-      either (ioError . userError) pure (AesonTypes.parseEither
-        (withObject "rollback reachability cache" $ \fields -> do
-          rejectUnknownFields "rollback reachability cache" ["format", "anchor", "events"] fields
-          format <- fields .: "format"
-          unless (format == (1 :: Int)) (fail "unsupported rollback reachability cache")
-          RollbackReachability <$> fields .: "anchor" <*> fields .: "events") value)
-    pure (either (const Nothing) Just (decoded :: Either IOException RollbackReachability))
+    bytesResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+    pure $ case bytesResult of
+      Left _ -> Nothing
+      Right bytes ->
+        let parsed = do
+              value <- decodeJsonStrict bytes :: Either String Value
+              AesonTypes.parseEither
+                (withObject "rollback reachability cache" $ \fields -> do
+                  rejectUnknownFields "rollback reachability cache" ["format", "anchor", "events"] fields
+                  format <- fields .: "format"
+                  unless (format == (1 :: Int)) (fail "unsupported rollback reachability cache")
+                  RollbackReachability <$> fields .: "anchor" <*> fields .: "events")
+                value
+        in either (const Nothing) Just parsed
 
 writeReachabilityCache :: FilePath -> RollbackReachability -> IO ()
 writeReachabilityCache anchor cache = do

@@ -3,7 +3,7 @@ module Gremlin.App
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (Exception, Handler (..), IOException, bracket, catch, catches, finally, onException, throwIO, try)
+import Control.Exception (Exception, Handler (..), IOException, bracket, catch, catches, finally, onException, throwIO)
 import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), Value, object, withObject, (.:), (.:?), (.!=), (.=))
 import qualified Data.Aeson as Aeson
@@ -77,6 +77,7 @@ import Gremlin.Commands
 import Gremlin.Config
 import Gremlin.Crypto
   ( AssociatedData (..)
+  , CryptoError (..)
   , aeadDecrypt
   , aeadEncrypt
   , aeadNonceBytes
@@ -113,6 +114,7 @@ import Gremlin.TUI (TuiBackend (..), initialQuery, readTuiIssues, readTuiDetail,
 import Gremlin.Types
 import Gremlin.Web (removeGremlinRepository, repairGremlinDaemonState, serveGremlin,
   stopGremlinDaemon, unregisterGremlinRepositoryIfRunning)
+import Gremlin.Web.Daemon (DaemonControlError (..))
 import System.Directory
   ( createDirectoryIfMissing
   , canonicalizePath
@@ -226,34 +228,30 @@ runGremlin (GremlinRequest options command) = do
   let env = AppEnv options formatRef
       handle failure = emitError env failure >> pure (exitCodeFor failure)
       handleRefused (HealthRefused findings) = emitHealthRefused env findings >> pure 6
+      fromDatabaseError = \case
+        DatabaseBusy msg -> GremlinError ErrBusy msg (defaultErrorHint ErrBusy)
+        DatabaseAuthFailed msg -> GremlinError ErrTrust msg (defaultErrorHint ErrTrust)
+        DatabaseFault _ msg -> GremlinError ErrInternal msg (defaultErrorHint ErrInternal)
+      fromDaemonError = \case
+        DaemonHttpRejected statusCode statusLine ->
+          GremlinError ErrInternal
+            ("Gremlin web daemon rejected request (HTTP " <> Text.pack (show statusCode) <> "): " <>
+              Text.decodeUtf8 statusLine)
+            (defaultErrorHint ErrInternal)
+        DaemonProtocolError msg ->
+          GremlinError ErrInternal msg (defaultErrorHint ErrInternal)
   (dispatch env command >> pure 0) `catches`
     [ Handler (\(_ :: DoctorFailure) -> pure 5)
     , Handler (\(_ :: HealthCheckFailure) -> pure 1)
     , Handler handleRefused
     , Handler (\(gremlinFailure :: GremlinError) -> handle gremlinFailure)
-    , Handler (\(ioFailure :: IOException) -> handle (classifyFailure (Text.pack (ioeGetErrorString ioFailure))))
+    , Handler (\(dbFailure :: DatabaseError) -> handle (fromDatabaseError dbFailure))
+    , Handler (\(cryptoFailure :: CryptoError) ->
+        handle (GremlinError ErrInternal (cryptoErrorMessage cryptoFailure) (defaultErrorHint ErrInternal)))
+    , Handler (\(daemonFailure :: DaemonControlError) -> handle (fromDaemonError daemonFailure))
+    , Handler (\(ioFailure :: IOException) ->
+        handle (GremlinError ErrInternal (Text.pack (ioeGetErrorString ioFailure)) (defaultErrorHint ErrInternal)))
     ]
-
-classifyFailure :: Text -> GremlinError
-classifyFailure message = GremlinError code message hint
- where
-  lower = Text.toLower message
-  has needle = needle `Text.isInfixOf` lower
-  compoundIssue = has "body appears to contain multiple issues"
-  code
-    | any has ["timed out waiting", "database is locked", "database table is locked", "resource busy"] = ErrBusy
-    | has "not a git repository" = ErrNotRepository
-    | has "not initialized" = ErrNotInitialized
-    | any has ["issue is already claimed", "no ready issue is available"] = ErrClaimUnavailable
-    | has "claim is contested" = ErrClaimContested
-    | any has ["conflict", "divergent", "forked", "cycle"] = ErrConflict
-    | any has ["trust", "governance", "administrator", "signature", "decrypt", "epoch", "rollback anchor", "authentication failed"] = ErrTrust
-    | compoundIssue = ErrValidation
-    | any has ["invalid", "unsafe", "required", "requires", "unknown", "ambiguous", "must", "cannot", "outside", "already exists", "snippets still exist", "disabled"] = ErrValidation
-    | otherwise = ErrInternal
-  hint
-    | compoundIssue = Just "Split independent concerns with `gremlin issue batch`, or use --allow-compound --reason TEXT for one intentionally structured issue."
-    | otherwise = defaultErrorHint code
 
 exitCodeFor :: GremlinError -> Int
 exitCodeFor = errorCodeExitCode . gremlinErrorCode
@@ -261,7 +259,7 @@ exitCodeFor = errorCodeExitCode . gremlinErrorCode
 dispatch :: AppEnv -> GremlinCommand -> IO ()
 dispatch env command = do
   when (globalHistorical (envOptions env) && commandMutates command) $
-    ioError (userError "--historical is read-only and cannot be used with this command")
+    throwGremlinError ErrValidation "--historical is read-only and cannot be used with this command"
   dispatchCommand env command
 
 dispatchCommand :: AppEnv -> GremlinCommand -> IO ()
@@ -290,7 +288,7 @@ dispatchCommand env = \case
       , "conflicts" .= conflicts
       , "claims" .= map (leaseJsonWith leases) leases
       ]) warnings
-  Doctor True True -> ioError (userError "doctor --pre-commit and --repair cannot be combined")
+  Doctor True True -> throwGremlinError ErrValidation "doctor --pre-commit and --repair cannot be combined"
   Doctor _ True -> runDoctorRepair env
   Doctor preCommit False -> withContext env $ \repo _ context database -> do
     count <- if preCommit
@@ -337,7 +335,7 @@ dispatchCommand env = \case
     repo <- discoverRepository (globalRepo (envOptions env))
     trustRefs <- listRefTips repo "refs/gremlin/trust/"
     when (null trustRefs) $
-      ioError (userError "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`")
+      throwGremlinError ErrNotInitialized "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`"
     identity <- selectedIdentity (envOptions env)
     context <- loadTrust repo identity
     unless (globalHistorical (envOptions env)) (validateAnchor repo context)
@@ -361,18 +359,18 @@ dispatchCommand env = \case
   Backup backup -> runBackup env backup
   Admin admin -> runAdmin env admin
   Version -> TextIO.putStrLn "gremlin 0.3.1.0"
-  Help path -> either (ioError . userError . show) TextIO.putStrLn (renderHelpAt gremlinCommand path)
+  Help path -> either (throwGremlinError ErrValidation . Text.pack . show) TextIO.putStrLn (renderHelpAt gremlinCommand path)
   Completions shellName -> do
     shell <- case shellName of
       "bash" -> pure Bash
       "fish" -> pure Fish
       "zsh" -> pure Zsh
-      _ -> ioError (userError "shell must be bash, fish, or zsh")
-    artifact <- either (ioError . userError . show) pure
+      _ -> throwGremlinError ErrValidation "shell must be bash, fish, or zsh"
+    artifact <- either (throwGremlinError ErrInternal . Text.pack . show) pure
       (completionArtifact shell StaticCompletions "gremlin" gremlinCommand)
     TextIO.putStr (artifactContent artifact)
   Schema path -> do
-    schema <- either (ioError . userError . Text.unpack) pure
+    schema <- either (throwGremlinError ErrValidation) pure
       (resolveCommandSchema path (commandSchema gremlinCommand))
     BS.putStr (LBS.toStrict (Aeson.encode schema))
     TextIO.putStrLn ""
@@ -473,10 +471,10 @@ runDoctorRepair :: AppEnv -> IO ()
 runDoctorRepair env = withRepositoryLock env $ \repo0 -> do
   let options = envOptions env
   when (globalHistorical options) $
-    ioError (userError "doctor --repair cannot be used with --historical")
+    throwGremlinError ErrValidation "doctor --repair cannot be used with --historical"
   trustRefs <- listRefTips repo0 "refs/gremlin/trust/"
   when (null trustRefs) $
-    ioError (userError "Gremlin is not initialized; there is no canonical state to repair from")
+    throwGremlinError ErrNotInitialized "Gremlin is not initialized; there is no canonical state to repair from"
   replicaWasValid <- pure (maybe False validReplicaId (repositoryReplicaId repo0))
   repo <- ensureLocalReplica repo0
   staleRefLocks <- cleanupStaleRefLocks repo
@@ -563,19 +561,19 @@ runConfig env command = case command of
           ]
   ConfigGet rawKey -> withContext env $ \repo _ context database -> do
     refresh repo context database
-    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    key <- either (throwGremlinError ErrValidation) pure (parseConfigKey rawKey)
     entries <- loadConfigEntries database
-    entry <- maybe (ioError (userError ("unknown config key: " <> Text.unpack rawKey))) pure
+    entry <- maybe (throwGremlinError ErrValidation ("unknown config key: " <> rawKey)) pure
       (find ((== key) . configEntryKey) entries)
     emit env (configEntryJson entry)
   ConfigSet rawKey rawValue -> withMutationIdentity env $ \repo identity context database -> do
     authorizeAdmin context identity
-    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    key <- either (throwGremlinError ErrValidation) pure (parseConfigKey rawKey)
     let keyVersion = currentKeyVersion key
         keyName = configKeyText key
-    parsedVal <- either (ioError . userError . Text.unpack) pure (parseConfigCliValue key rawValue)
+    parsedVal <- either (throwGremlinError ErrValidation) pure (parseConfigCliValue key rawValue)
     currentCfg <- loadRepoConfig database
-    _ <- either (ioError . userError . Text.unpack) pure
+    _ <- either (throwGremlinError ErrValidation) pure
       (applyConfigSetting key keyVersion parsedVal currentCfg >>= validateConfigCombination)
     baseRevision <- loadSettingRevision database key
     now <- timestamp
@@ -596,12 +594,12 @@ runConfig env command = case command of
       ])
   ConfigUnset rawKey -> withMutationIdentity env $ \repo identity context database -> do
     authorizeAdmin context identity
-    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    key <- either (throwGremlinError ErrValidation) pure (parseConfigKey rawKey)
     let keyVersion = currentKeyVersion key
         keyName = configKeyText key
     currentCfg <- loadRepoConfig database
     let defaultVal = configKeyDefaultJson key
-    _ <- either (ioError . userError . Text.unpack) pure
+    _ <- either (throwGremlinError ErrValidation) pure
       (applyConfigSetting key keyVersion defaultVal currentCfg >>= validateConfigCombination)
     baseRevision <- loadSettingRevision database key
     if isNothing baseRevision
@@ -701,8 +699,10 @@ runSync env syncCommand = withRepositoryLock env $ \repo0 -> do
 
 resolveRemote :: Repository -> Text -> IO Text
 resolveRemote repo remote = do
-  result <- try (Text.strip <$> gitText repo ["remote", "get-url", Text.unpack remote])
-    :: IO (Either IOException Text)
+  result <- (Right . Text.strip <$> gitText repo ["remote", "get-url", Text.unpack remote]) `catches`
+    [ Handler (\(_ :: GremlinError) -> pure (Left ()))
+    , Handler (\(_ :: IOException) -> pure (Left ()))
+    ]
   pure $ case result of
     Right value | not (Text.null value) -> value
     _ -> remote
@@ -711,7 +711,7 @@ runIssue :: AppEnv -> IssueCommand -> IO ()
 runIssue env command = case command of
   IssueAdd title body bodyFile tags statusOpt allowCompound reason -> withMutation env $ \repo identity context database -> do
     let options = envOptions env
-    issueTitle <- maybe (ioError (userError "issue title is required")) pure title
+    issueTitle <- maybe (throwGremlinError ErrValidation "issue title is required") pure title
     forM_ statusOpt validateEditableStatus
     let initialStatus = fromMaybe "backlog" statusOpt
         normalizedTags = normalizeTags tags
@@ -719,9 +719,11 @@ runIssue env command = case command of
     issueBody <- normalizeIssueBody repo rawBody
     let compound = looksCompound issueBody
     when (compound && not allowCompound) $
-      ioError (userError "body appears to contain multiple issues; use `issue batch` or --allow-compound --reason ...")
+      throwGremlinErrorWithHint ErrValidation
+        "body appears to contain multiple issues; use `issue batch` or --allow-compound --reason ..."
+        (Just "Split independent concerns with `gremlin issue batch`, or use --allow-compound --reason TEXT for one intentionally structured issue.")
     when (compound && allowCompound && maybe True Text.null reason) $
-      ioError (userError "--reason is required with --allow-compound")
+      throwGremlinError ErrValidation "--reason is required with --allow-compound"
     identifier <- newEntityId
     cfg <- loadRepoConfig database
     warnings <- evaluatePendingHealth cfg repo context database False
@@ -741,7 +743,7 @@ runIssue env command = case command of
     let options = envOptions env
     cfg <- loadRepoConfig database
     bytes <- BS.readFile path
-    BatchSpec issues relations <- either (ioError . userError) pure (decodeJsonStrict bytes)
+    BatchSpec issues relations <- either (throwGremlinError ErrValidation . Text.pack) pure (decodeJsonStrict bytes)
     resolvedRelations <- validateBatch cfg issues relations
     now <- timestamp
     state <- repositoryState repo
@@ -800,7 +802,7 @@ runIssue env command = case command of
     changedBody <- case (body, bodyFile) of
       (Nothing, Nothing) -> pure Nothing
       _ -> Just <$> (readOptionalContent body bodyFile >>= normalizeIssueBody repo)
-    when (all not [isJust title, isJust changedBody, isJust status]) (ioError (userError "no issue fields were changed"))
+    when (all not [isJust title, isJust changedBody, isJust status]) (throwGremlinError ErrValidation "no issue fields were changed")
     cfg <- loadRepoConfig database
     warnings <- case status of
       Nothing -> pure []
@@ -816,7 +818,7 @@ runIssue env command = case command of
     currentStatus <- query database "SELECT status FROM issues WHERE id=?" [SqlText identifier]
     statusValue <- case currentStatus of
       [[SqlText value]] -> pure value
-      _ -> ioError (userError "invalid issue projection")
+      _ -> throwGremlinError ErrInternal "invalid issue projection"
     emitWithWarnings env (object
       [ "id" .= identifier
       , "updated" .= True
@@ -851,13 +853,13 @@ runIssue env command = case command of
         rows <- readyIssues repo context database (TagFilter [] Nothing) (Just 1)
         case rows of
           (SqlText value : _):_ -> pure value
-          _ -> ioError (userError "no ready issue is available")
+          _ -> throwGremlinError ErrClaimUnavailable "no ready issue is available"
     statusRows <- query database "SELECT status FROM issues WHERE id=?" [SqlText identifier]
     case statusRows of
       [[SqlText value]] | value `elem` ["done", "cancelled"] ->
-        ioError (userError "cannot claim a done or cancelled issue")
+        throwGremlinError ErrValidation "cannot claim a done or cancelled issue"
       [[SqlText _]] -> pure ()
-      _ -> ioError (userError "invalid issue projection")
+      _ -> throwGremlinError ErrInternal "invalid issue projection"
     lease <- claimIssue repo (trustVerificationView context) identity agent identifier duration
     emit env (leaseJson lease)
   IssueRelease reference force -> withLockedContext env $ \repo identity context database -> do
@@ -893,7 +895,7 @@ runIssue env command = case command of
   IssueLink add reference rawRelation target force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
     cfg <- loadRepoConfig database
-    kind <- either (ioError . userError . Text.unpack) pure (resolveRelationKind cfg rawRelation)
+    kind <- either (throwGremlinError ErrValidation) pure (resolveRelationKind cfg rawRelation)
     let resolveTarget = if add then resolveIssue database else resolveAnyIssue database
     (identifier, targetId, sourceId, normalizedKind, normalizedTarget) <- case kind of
       Blocks -> do
@@ -922,14 +924,14 @@ runIssue env command = case command of
       , "claim" .= fmap leaseJson renewed
       ]) warnings
   IssueResolve reference force reason -> do
-    when (force && maybe True Text.null reason) (ioError (userError "--reason is required with --force"))
+    when (force && maybe True Text.null reason) (throwGremlinError ErrValidation "--reason is required with --force")
     withMutationIdentity env $ \repo identity context database -> do
       let options = envOptions env
       identifier <- resolveIssue database reference
       failures <- failingAnchors repo database identifier
-      when (not (null failures) && not force) $ ioError (userError
-        ("source snippets still exist: " <> Text.unpack (Text.intercalate ", " failures) <>
-         "; update the source or use --force --reason ..."))
+      when (not (null failures) && not force) $ throwGremlinError ErrValidation
+        ("source snippets still exist: " <> Text.intercalate ", " failures <>
+         "; update the source or use --force --reason ...")
       cfg <- loadRepoConfig database
       -- Resolution only produces warning-level status.done-with-open-prerequisite; never refuse.
       warnings <- evaluatePendingHealth cfg repo context database True
@@ -971,18 +973,18 @@ runIssue env command = case command of
     runIssueArchive env archive references status before dryRun
   IssueRemove reference reason force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
-    when (Text.null (Text.strip reason)) (ioError (userError "--reason must not be empty"))
+    when (Text.null (Text.strip reason)) (throwGremlinError ErrValidation "--reason must not be empty")
     identifier <- resolveIssue database reference
     rows <- query database "SELECT status,revision FROM issues WHERE id=? AND removed_at IS NULL"
       [SqlText identifier]
     (status, baseRevision) <- case rows of
       [[SqlText currentStatus, SqlText revision]] -> pure (currentStatus, revision)
-      _ -> ioError (userError "invalid issue projection")
+      _ -> throwGremlinError ErrInternal "invalid issue projection"
     unless (status `elem` ["done", "cancelled"]) $
-      ioError (userError "an issue cannot be removed unless it is done or cancelled")
+      throwGremlinError ErrValidation "an issue cannot be removed unless it is done or cancelled"
     leases <- activeLeases repo (trustVerificationView context)
     when (any ((== identifier) . leaseIssue) leases) $
-      ioError (userError "a claimed issue cannot be removed; release its claim first")
+      throwGremlinError ErrValidation "a claimed issue cannot be removed; release its claim first"
     cfg <- loadRepoConfig database
     warnings <- evaluatePendingHealth cfg repo context database force (virtRemove identifier)
     now <- timestamp
@@ -1009,7 +1011,7 @@ runIssue env command = case command of
           , "resolution_ready" .= null failures
           , "source_anchor_failures" .= failures
           ])
-      _ -> ioError (userError "invalid issue projection")
+      _ -> throwGremlinError ErrInternal "invalid issue projection"
   IssueHealth tagFilterValue minSeverity archives checkMode -> withContext env $ \repo _ context database -> do
     refresh repo context database
     cfg <- loadRepoConfig database
@@ -1030,7 +1032,7 @@ runIssue env command = case command of
     cfg <- loadRepoConfig database
     (leases, totalRefs) <- activeLeasesWithCount repo (trustVerificationView context)
     graph <- loadHealthGraphWithLeases database leases totalRefs
-    report <- maybe (ioError (userError ("unknown issue: " <> Text.unpack identifier))) pure
+    report <- maybe (throwGremlinError ErrNotFound ("unknown issue: " <> identifier)) pure
       (explainWhy cfg graph identifier)
     fmt <- readIORef (envFormat env)
     case fmt of
@@ -1046,13 +1048,13 @@ runIssueArchive env archive references status before dryRun =
   (if dryRun then withContext else withMutationIdentity) env $ \repo identity context database -> do
     let options = envOptions env
     when (not archive && (isJust status || isJust before || dryRun)) $
-      ioError (userError "unarchive cannot be combined with bulk selectors or --dry-run")
+      throwGremlinError ErrValidation "unarchive cannot be combined with bulk selectors or --dry-run"
     when (not (null references) && (isJust status || isJust before)) $
-      ioError (userError "issue IDs cannot be combined with bulk --status/--before selectors")
+      throwGremlinError ErrValidation "issue IDs cannot be combined with bulk --status/--before selectors"
     when (null references && not archive) $
-      ioError (userError "unarchive requires at least one issue ID")
+      throwGremlinError ErrValidation "unarchive requires at least one issue ID"
     when (null references && not (isJust status || isJust before)) $
-      ioError (userError "bulk archive requires --status or --before")
+      throwGremlinError ErrValidation "bulk archive requires --status or --before"
     cutoff <- traverse parseArchiveCutoff before
     rows <- if null references
       then query database
@@ -1073,14 +1075,14 @@ runIssueArchive env archive references status before dryRun =
     when archive $ forM_ candidates $ \case
       [_, _, SqlText currentStatus, _, _, _]
         | currentStatus `elem` ["done", "cancelled"] -> pure ()
-        | otherwise -> ioError (userError "an issue cannot be archived unless it is done or cancelled")
-      _ -> ioError (userError "invalid issue archive projection")
+        | otherwise -> throwGremlinError ErrValidation "an issue cannot be archived unless it is done or cancelled"
+      _ -> throwGremlinError ErrInternal "invalid issue archive projection"
     leases <- activeLeases repo (trustVerificationView context)
     let claimed = [identifier | identifier <- identifiers,
           any ((== identifier) . leaseIssue) leases]
-    when (archive && not (null claimed)) $ ioError (userError
+    when (archive && not (null claimed)) $ throwGremlinError ErrValidation
       ("claimed issues cannot be archived: " <>
-       Text.unpack (Text.intercalate ", " claimed)))
+       Text.intercalate ", " claimed)
     if dryRun || null candidates
       then emit env (archiveResult archive dryRun candidates)
       else do
@@ -1126,8 +1128,8 @@ parseArchiveCutoff raw = do
         (parseTimeM True defaultTimeLocale "%Y-%m-%d" (Text.unpack trimmed) :: Maybe UTCTime)
   cutoff <- case duration of
     Just seconds -> pure (addUTCTime (negate seconds) now)
-    Nothing -> maybe (ioError (userError
-      "--before must be an age such as 90d or 12h, a date, or a UTC timestamp")) pure absolute
+    Nothing -> maybe (throwGremlinError ErrValidation
+      "--before must be an age such as 90d or 12h, a date, or a UTC timestamp") pure absolute
   pure (Text.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" cutoff))
 
 runTag :: AppEnv -> TagCommand -> IO ()
@@ -1152,7 +1154,7 @@ runTagMutation env includeArchived old replacement force =
     let options = envOptions env
     oldTag <- normalizeOneTag old
     newTag <- traverse normalizeOneTag replacement
-    when (newTag == Just oldTag) (ioError (userError "the new tag must differ from the old tag"))
+    when (newTag == Just oldTag) (throwGremlinError ErrValidation "the new tag must differ from the old tag")
     issueRows <- query database
       ("SELECT i.id FROM issue_tags t JOIN issues i ON i.id=t.issue_id " <>
        "WHERE t.tag=? AND i.removed_at IS NULL AND (?=1 OR i.archived_at IS NULL) ORDER BY i.id")
@@ -1189,7 +1191,7 @@ runTagMutation env includeArchived old replacement force =
 normalizeOneTag :: Text -> IO Text
 normalizeOneTag value = case normalizeTags [value] of
   [tag] -> pure tag
-  _ -> ioError (userError "tag must not be empty")
+  _ -> throwGremlinError ErrValidation "tag must not be empty"
 
 uniqueTexts :: [Text] -> [Text]
 uniqueTexts [] = []
@@ -1201,7 +1203,7 @@ runDoc env command = case command of
     let options = envOptions env
     virtualPath <- normalizeDocPath repo path
     duplicate <- query database "SELECT id FROM documents WHERE path=?" [SqlText (Text.pack virtualPath)]
-    unless (null duplicate) (ioError (userError "a document already exists at that virtual path"))
+    unless (null duplicate) (throwGremlinError ErrValidation "a document already exists at that virtual path")
     content <- maybe (readStdinOrEmpty) TextIO.readFile file
     identifier <- newEntityId
     now <- timestamp
@@ -1241,7 +1243,7 @@ runDoc env command = case command of
     virtualPath <- normalizeDocPath repo path
     duplicate <- query database "SELECT id FROM documents WHERE path=? AND id<>?"
       [SqlText (Text.pack virtualPath), SqlText identifier]
-    unless (null duplicate) (ioError (userError "a document already exists at that virtual path"))
+    unless (null duplicate) (throwGremlinError ErrValidation "a document already exists at that virtual path")
     baseRevision <- entityRevision database "documents" identifier
     now <- timestamp
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
@@ -1253,7 +1255,7 @@ runDoc env command = case command of
   DocLink add reference rawRelation target -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
     cfg <- loadRepoConfig database
-    kind <- either (ioError . userError . Text.unpack) pure (resolveRelationKind cfg rawRelation)
+    kind <- either (throwGremlinError ErrValidation) pure (resolveRelationKind cfg rawRelation)
     let normalizedKind = case kind of
           Blocks -> DependsOn
           other -> other
@@ -1334,7 +1336,7 @@ runSecret env command = case command of
   SecretSet name value file allowInsecureValue description -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
     when (isJust value && not allowInsecureValue) $
-      ioError (userError "--value requires --allow-insecure-value; prefer stdin or --file")
+      throwGremlinError ErrValidation "--value requires --allow-insecure-value; prefer stdin or --file"
     plaintext <- Text.encodeUtf8 <$> readRequiredContent value file
     let state = trustContextState context
         epoch = trustStateEpoch state
@@ -1349,19 +1351,19 @@ runSecret env command = case command of
     emit env (object ["name" .= name, "set" .= True])
   SecretGet name -> withContext env $ \repo _ context database -> do
     when (globalMessageFormat (envOptions env) `elem` [Just Json, Just JsonLines]) $
-      ioError (userError "secret get emits raw bytes and cannot be combined with a JSON message format")
+      throwGremlinError ErrValidation "secret get emits raw bytes and cannot be combined with a JSON message format"
     refresh repo context database
     rows <- query database "SELECT epoch,nonce,ciphertext FROM secrets WHERE name=?" [SqlText name]
     case rows of
       [[SqlInteger epoch, SqlText nonceText, SqlText ciphertextText]] -> do
-        nonce <- either (ioError . userError) pure (decodeBase64Url nonceText >>= mkAeadNonce)
-        ciphertext <- either (ioError . userError) pure (decodeBase64Url ciphertextText)
+        nonce <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeBase64Url nonceText >>= mkAeadNonce)
+        ciphertext <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeBase64Url ciphertextText)
         key <- deriveSecretKey context (fromIntegral epoch)
         let associated = AssociatedData (Text.encodeUtf8 (trustStateRepository (trustContextState context) <> "\NUL" <> name))
         plaintext <- aeadDecrypt key nonce associated ciphertext >>= maybe
-          (ioError (userError "secret authentication failed")) pure
+          (throwGremlinError ErrTrust "secret authentication failed") pure
         BS.putStr plaintext
-      _ -> ioError (userError ("unknown secret: " <> Text.unpack name))
+      _ -> throwGremlinError ErrNotFound ("unknown secret: " <> name)
   SecretList -> withContext env $ \repo _ context database -> do
     refresh repo context database
     query database "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" [] >>=
@@ -1381,7 +1383,7 @@ runAdmin env command = case command of
     emit env (memberJson member)
   AdminTrust path role -> withTrustMutation env (\repo identity context -> do
     when (not (trustStateRolesEnabled (trustContextState context)) && isJust role) $
-      ioError (userError "--role is only valid after `gremlin admin roles enable`")
+      throwGremlinError ErrValidation "--role is only valid after `gremlin admin roles enable`"
     public <- loadPublicIdentity path
     updated <- trustIdentity repo identity context public role
     pure (updated, object ["trusted" .= publicIdentityFingerprint public,
@@ -1425,7 +1427,7 @@ runAdmin env command = case command of
     stored <- readAnchor repo context
     let expectedValue = if expected == "none" then Nothing else Just expected
     unless (fmap rollbackAnchorTrust stored == expectedValue) $
-      ioError (userError "rollback anchor changed; inspect `gremlin admin anchor show` and retry with the exact current value")
+      throwGremlinError ErrTrust "rollback anchor changed; inspect `gremlin admin anchor show` and retry with the exact current value"
     replaceAnchor repo context stored (Just reason)
     emit env (object ["accepted" .= trustStateId (trustContextState context),
       "previous" .= fmap rollbackAnchorTrust stored, "reason" .= reason])
@@ -1437,11 +1439,11 @@ runDeinit env dryRun confirmation = do
   (repositoryId, resuming) <- deinitRepositoryIdentity options repo
   case confirmation of
     Just supplied -> unless (supplied == repositoryId) $
-      ioError (userError ("invalid --confirm: value does not match this repository ID; expected " <>
-        Text.unpack repositoryId))
-    Nothing -> unless dryRun $ ioError (userError
+      throwGremlinError ErrValidation ("invalid --confirm: value does not match this repository ID; expected " <>
+        repositoryId)
+    Nothing -> unless dryRun $ throwGremlinError ErrValidation
       ("--confirm is required; first run `gremlin admin deinit --dry-run`, then rerun with --confirm " <>
-        Text.unpack repositoryId))
+        repositoryId)
   plan <- buildDeinitPlan repo repositoryId
   if dryRun
     then emit env (deinitPlanJson repo repositoryId True resuming plan)
@@ -1482,10 +1484,10 @@ deinitRepositoryIdentity options repo = do
   if null trustRefs
     then do
       marker <- readDeinitMarker repo >>= maybe
-        (ioError (userError "Gremlin is not initialized and no interrupted deinitialization can be resumed")) pure
+        (throwGremlinError ErrNotInitialized "Gremlin is not initialized and no interrupted deinitialization can be resumed") pure
       unless (deinitRepositoryRoot marker == repositoryRoot repo &&
           deinitCommonGitDir marker == repositoryCommonGitDir repo) $
-        ioError (userError "deinitialization marker belongs to another repository checkout")
+        throwGremlinError ErrValidation "deinitialization marker belongs to another repository checkout"
       pure (deinitRepositoryId marker, True)
     else do
       identity <- selectedIdentity options
@@ -1521,10 +1523,13 @@ isAttachedWorktree :: Repository -> FilePath -> IO Bool
 isAttachedWorktree repo root
   | root == repositoryRoot repo = pure True
   | otherwise = do
-      discovered <- try (discoverRepository (Just root))
+      discovered <- (Right <$> discoverRepository (Just root)) `catches`
+        [ Handler (\(_ :: GremlinError) -> pure (Left ()))
+        , Handler (\(_ :: IOException) -> pure (Left ()))
+        ]
       pure $ case discovered of
         Right attached -> repositoryCommonGitDir attached == repositoryCommonGitDir repo
-        Left (_ :: IOException) -> False
+        Left () -> False
 
 deinitPlanJson :: Repository -> Text -> Bool -> Bool -> DeinitPlan -> Value
 deinitPlanJson repo repositoryId dryRun resuming plan = object
@@ -1583,8 +1588,8 @@ readDeinitMarker repo = do
   exists <- doesFileExist path
   if not exists then pure Nothing else do
     bytes <- BS.readFile path
-    value <- either (ioError . userError) pure (decodeJsonStrict bytes :: Either String Value)
-    Just <$> either (ioError . userError) pure (AesonTypes.parseEither parseJSON value)
+    value <- either (throwGremlinError ErrValidation . Text.pack) pure (decodeJsonStrict bytes :: Either String Value)
+    Just <$> either (throwGremlinError ErrValidation . Text.pack) pure (AesonTypes.parseEither parseJSON value)
 
 removeGremlinExclude :: Repository -> IO Bool
 removeGremlinExclude repo = do
@@ -1636,7 +1641,7 @@ runBackup :: AppEnv -> BackupCommand -> IO ()
 runBackup env backup = case backup of
   BackupCreate path -> withRepositoryMode env Shared $ \repo -> do
       refs <- fmap fst <$> listRefTips repo "refs/gremlin/"
-      when (null refs) (ioError (userError "repository has no Gremlin refs"))
+      when (null refs) (throwGremlinError ErrNotInitialized "repository has no Gremlin refs")
       void (gitText repo (["bundle", "create", path] <> map Text.unpack refs))
       emit env (object ["created" .= path, "refs" .= length refs])
   BackupVerify path -> verifyBackup (envOptions env) path >>= emit env
@@ -1650,11 +1655,11 @@ runBackup env backup = case backup of
             let refName = Text.strip remainder,
             "refs/gremlin/" `Text.isPrefixOf` refName]
           refs = map fst heads
-      when (null refs) (ioError (userError "backup contains no Gremlin refs"))
+      when (null refs) (throwGremlinError ErrValidation "backup contains no Gremlin refs")
       let desired = Map.fromList heads
       unless (all (\(refName, oid) -> Map.lookup refName desired == Just oid) current) $
-        ioError (userError
-          "existing Gremlin refs differ from this backup; restore only supports an empty or matching partial restore")
+        throwGremlinError ErrConflict
+          "existing Gremlin refs differ from this backup; restore only supports an empty or matching partial restore"
       let refspecs = [Text.unpack refName <> ":" <> Text.unpack refName | refName <- refs]
           rollback = restoreRefs lockedRepo current
       (do
@@ -1680,7 +1685,7 @@ verifyBackup options path = do
           let (_oid, remainder) = Text.breakOn " " line,
           let refName = Text.strip remainder,
           "refs/gremlin/" `Text.isPrefixOf` refName]
-    when (null refs) (ioError (userError "backup contains no Gremlin refs"))
+    when (null refs) (throwGremlinError ErrValidation "backup contains no Gremlin refs")
     temporaryRepo <- ensureLocalReplica temporaryRepo0
     let refspecs = [Text.unpack refName <> ":" <> Text.unpack refName | refName <- refs]
     void (gitText temporaryRepo (["fetch", "--atomic", bundle] <> refspecs))
@@ -1714,7 +1719,7 @@ withContext env action = do
   repo <- discoverRepository (globalRepo options)
   trustRefs <- listRefTips repo "refs/gremlin/trust/"
   when (null trustRefs) $
-    ioError (userError "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`")
+    throwGremlinError ErrNotInitialized "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`"
   withRepositoryModeAt options Shared repo $ \lockedRepo ->
     withContextAt env lockedRepo action
 
@@ -1724,7 +1729,7 @@ withContextAt env repo action = do
   let options = envOptions env
   trustRefs <- listRefTips repo "refs/gremlin/trust/"
   when (null trustRefs) $
-    ioError (userError "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`")
+    throwGremlinError ErrNotInitialized "Gremlin is not initialized; run `gremlin init` or `gremlin sync pull`"
   identity <- selectedIdentity options
   context <- loadTrust repo identity
   unless (globalHistorical options) (validateAnchor repo context)
@@ -1736,7 +1741,7 @@ withContextAt env repo action = do
 withLockedContext :: AppEnv -> (Repository -> Identity -> TrustContext -> Database -> IO a) -> IO a
 withLockedContext env action = withRepositoryLock env $ \repo -> do
   when (globalHistorical (envOptions env)) $
-    ioError (userError "--historical is read-only and cannot be used with mutations")
+    throwGremlinError ErrValidation "--historical is read-only and cannot be used with mutations"
   lockedRepo <- ensureLocalReplica repo
   withContextAt env lockedRepo $ \_ identity context database -> do
     ensureWriterCompatible context
@@ -1754,7 +1759,7 @@ withTrustMutation :: AppEnv ->
 withTrustMutation env action = withRepositoryLock env $ \repo -> do
   let options = envOptions env
   when (globalHistorical options) $
-    ioError (userError "--historical is read-only and cannot be used with trust mutations")
+    throwGremlinError ErrValidation "--historical is read-only and cannot be used with trust mutations"
   repoWithReplica <- ensureLocalReplica repo
   identity <- selectedIdentity options
   initialContext <- loadTrust repoWithReplica identity
@@ -1805,7 +1810,7 @@ refresh repo context database = void (ensureProjection repo context database)
 
 validateServeControlOptions :: Int -> Bool -> IO ()
 validateServeControlOptions port noOpen = when (port /= 0 || noOpen) $
-  ioError (userError "--port and --no-open cannot be used with serve --remove or serve --stop")
+  throwGremlinError ErrValidation "--port and --no-open cannot be used with serve --remove or serve --stop"
 
 resolveIssue :: Database -> Text -> IO Text
 resolveIssue = resolveIssueRef
@@ -1824,8 +1829,8 @@ resolveMember context reference = do
     else pure reference
   case filter (matches lookupValue) (Map.elems (trustStateMembers (trustContextState context))) of
     [member] -> pure member
-    [] -> ioError (userError ("unknown trusted identity: " <> Text.unpack lookupValue))
-    _ -> ioError (userError ("ambiguous identity prefix: " <> Text.unpack lookupValue))
+    [] -> throwGremlinError ErrNotFound ("unknown trusted identity: " <> lookupValue)
+    _ -> throwGremlinError ErrValidation ("ambiguous identity prefix: " <> lookupValue)
  where
   matches lookupValue member = lookupValue `Text.isPrefixOf` trustMemberFingerprint member
 
@@ -2013,7 +2018,7 @@ quoteFts :: Text -> Text
 quoteFts value = "\"" <> Text.replace "\"" "\"\"" value <> "\""
 
 readOptionalContent :: Maybe Text -> Maybe FilePath -> IO Text
-readOptionalContent (Just _) (Just _) = ioError (userError "choose either an inline value or a file")
+readOptionalContent (Just _) (Just _) = throwGremlinError ErrValidation "choose either an inline value or a file"
 readOptionalContent (Just value) Nothing = pure value
 readOptionalContent Nothing (Just path) = TextIO.readFile path
 readOptionalContent Nothing Nothing = readStdinOrEmpty
@@ -2021,7 +2026,7 @@ readOptionalContent Nothing Nothing = readStdinOrEmpty
 readRequiredContent :: Maybe Text -> Maybe FilePath -> IO Text
 readRequiredContent value file = do
   result <- readOptionalContent value file
-  when (Text.null result) (ioError (userError "content is required"))
+  when (Text.null result) (throwGremlinError ErrValidation "content is required")
   pure result
 
 readStdinOrEmpty :: IO Text
@@ -2041,27 +2046,27 @@ failingAnchors repo database identifier = do
 
 validateBatch :: RepoConfig -> [BatchIssue] -> [BatchRelation] -> IO [(Text, RelationKind, Text)]
 validateBatch cfg issues relations = do
-  when (null issues) (ioError (userError "batch issues must not be empty"))
-  when (any (Text.null . Text.strip) names) (ioError (userError "batch issue names must not be empty"))
+  when (null issues) (throwGremlinError ErrValidation "batch issues must not be empty")
+  when (any (Text.null . Text.strip) names) (throwGremlinError ErrValidation "batch issue names must not be empty")
   forM_ issues $ \(BatchIssue _ title _ statusOpt tags) -> do
-    when (Text.null (Text.strip title)) (ioError (userError "batch issue titles must not be empty"))
+    when (Text.null (Text.strip title)) (throwGremlinError ErrValidation "batch issue titles must not be empty")
     forM_ statusOpt validateEditableStatus
-    when (any (Text.null . Text.strip) tags) (ioError (userError "batch issue tags must not be empty"))
+    when (any (Text.null . Text.strip) tags) (throwGremlinError ErrValidation "batch issue tags must not be empty")
   unless (length names == Map.size (Map.fromList [(name, ()) | name <- names]))
-    (ioError (userError "batch issue names must be unique"))
+    (throwGremlinError ErrValidation "batch issue names must be unique")
   resolved <- traverse resolveRel relations
   let dependencies name =
         [ target | (source, DependsOn, target) <- resolved, source == name ] <>
         [ source | (source, Blocks, target) <- resolved, target == name ]
       graph = stronglyConnComp [(name, name, dependencies name) | name <- names]
-  when (any cyclic graph) (ioError (userError "batch dependency graph contains a cycle"))
+  when (any cyclic graph) (throwGremlinError ErrConflict "batch dependency graph contains a cycle")
   pure resolved
  where
   names = [name | BatchIssue name _ _ _ _ <- issues]
   resolveRel (BatchRelation source rawKind target) = do
     unless (source `elem` names && target `elem` names)
-      (ioError (userError "batch relation refers to an unknown local issue name"))
-    kind <- either (ioError . userError . Text.unpack) pure (resolveRelationKind cfg rawKind)
+      (throwGremlinError ErrValidation "batch relation refers to an unknown local issue name")
+    kind <- either (throwGremlinError ErrValidation) pure (resolveRelationKind cfg rawKind)
     pure (source, kind, target)
   cyclic (CyclicSCC _) = True
   cyclic (AcyclicSCC _) = False
@@ -2069,7 +2074,7 @@ validateBatch cfg issues relations = do
 batchIssueValue :: Repository -> Text -> Value -> Map.Map Text Text -> BatchIssue -> IO Value
 batchIssueValue repo now state identifiers (BatchIssue name title body statusOpt tags) = do
   normalized <- normalizeIssueBody repo body
-  identifier <- maybe (ioError (userError "invalid batch issue name")) pure (Map.lookup name identifiers)
+  identifier <- maybe (throwGremlinError ErrValidation "invalid batch issue name") pure (Map.lookup name identifiers)
   let initialStatus = fromMaybe "backlog" statusOpt
       fields =
         [ "operation" .= ("issue.add" :: Text), "id" .= identifier
@@ -2093,12 +2098,12 @@ batchRelationValue identifiers (source, kind, target) = do
   pure (object ["schema" .= (1 :: Int), "operation" .= ("issue.link" :: Text), "id" .= normalizedSource,
     "add" .= True, "kind" .= normalizedKind, "target" .= normalizedTarget])
  where
-  lookupName name = maybe (ioError (userError "invalid batch relation")) pure (Map.lookup name identifiers)
+  lookupName name = maybe (throwGremlinError ErrValidation "invalid batch relation") pure (Map.lookup name identifiers)
 
 requireAgentId :: GlobalOptions -> IO Text
 requireAgentId options = case globalAgentId options of
   Just value | not (Text.null (Text.strip value)) -> pure value
-  _ -> ioError (userError "claims require a non-empty --agent-id or GREMLIN_AGENT_ID")
+  _ -> throwGremlinError ErrValidation "claims require a non-empty --agent-id or GREMLIN_AGENT_ID"
 
 renewOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
 renewOwnClaim options repo context identity identifier = do
