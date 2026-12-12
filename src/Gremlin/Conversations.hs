@@ -10,6 +10,7 @@ module Gremlin.Conversations
   , ConversationTurn (..)
   , ConversationLink (..)
   , ConversationDetail (..)
+  , ConversationSummary (..)
   , ConversationIndexStats (..)
   , PeekTurnResult (..)
   , defaultConversationConfig
@@ -36,6 +37,8 @@ module Gremlin.Conversations
   , loadConversationDetailFocused
   , loadConversationDetailFocusedWithConfig
   , loadConversationStats
+  , listRepoConversations
+  , listRepoConversationsWithConfig
   , clearRepoConversationIndex
   , findFirstLineContaining
   , peekConversationMention
@@ -67,6 +70,8 @@ import Gremlin.Conversations.Store
   , loadConversationDetailFocused
   , loadConversationDetailFocusedWithConfig
   , loadConversationStats
+  , listRepoConversations
+  , listRepoConversationsWithConfig
   , newConversationWorkspaceOwner
   , queryConversationMentions
   , queryConversationMentionsWithConfig

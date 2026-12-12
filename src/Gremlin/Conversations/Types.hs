@@ -13,6 +13,7 @@ module Gremlin.Conversations.Types
   , ConversationTurn (..)
   , ConversationLink (..)
   , ConversationDetail (..)
+  , ConversationSummary (..)
   , ConversationIndexStats (..)
   , PeekTurnResult (..)
   , ScanMode (..)
@@ -247,6 +248,24 @@ data ConversationDetail = ConversationDetail
   , cdLineage :: ![ConversationLink]
   , cdChildren :: ![ConversationLink]
   , cdLaunchFocus :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show)
+
+data ConversationSummary = ConversationSummary
+  { csSource :: !Text
+  , csConvId :: !Text
+  , csTitle :: !Text
+  , csStatus :: !Text
+  , csArchived :: !Bool
+  , csPinned :: !Bool
+  , csCreatedAt :: !(Maybe Text)
+  , csLastMessagedAt :: !(Maybe Text)
+  , csGitBranch :: !(Maybe Text)
+  , csModel :: !(Maybe Text)
+  , csMentionCount :: !Int
+  , csSubagentCount :: !Int
+  , csAppLinks :: ![(Text, Text)]
+  , csResumeCommand :: !(Maybe Text)
   }
   deriving stock (Eq, Show)
 

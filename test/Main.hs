@@ -39,6 +39,7 @@ import Gremlin.Markdown (MdBlock (..), MdCalloutKind (..), MdInline (..), parseM
 import Gremlin.PathSafety (ensureSafeSubdirectory, normalizePortableRelPath)
 import Gremlin.Projection
 import Gremlin.Projection.Schema (initializeSchema)
+import Gremlin.Query (WebSecretSummary (..), loadWebSecretCipher, loadWebSecrets)
 import Gremlin.Repository
 import Gremlin.TagExpression (TagParseError (..), matchesTagExpression, parseTagExpression, renderTagParseError)
 import Gremlin.Trust
@@ -3742,6 +3743,20 @@ testLayerD2WebRoutesDaemonMarkdown = do
   assertEqual "nested conversation path joins segments"
     (GetConversation "claude/agent-abc123")
     (parseRepoRoute methodGet ["conversation", "claude", "agent-abc123"])
+  assertEqual "GET /secrets parses GetSecrets"
+    GetSecrets (parseRepoRoute methodGet ["secrets"])
+  assertEqual "POST /secrets parses PostSecretSet"
+    PostSecretSet (parseRepoRoute methodPost ["secrets"])
+  assertEqual "POST /secrets/remove parses PostSecretRemove"
+    PostSecretRemove (parseRepoRoute methodPost ["secrets", "remove"])
+  assertEqual "POST /api/secret/reveal parses PostApiSecretReveal"
+    PostApiSecretReveal (parseRepoRoute methodPost ["api", "secret", "reveal"])
+  assertEqual "GET /commits parses GetCommits"
+    GetCommits (parseRepoRoute methodGet ["commits"])
+  assertEqual "GET /conversations parses GetConversations"
+    GetConversations (parseRepoRoute methodGet ["conversations"])
+  assertEqual "GET /settings aliases GetRepo"
+    GetRepo (parseRepoRoute methodGet ["settings"])
 
   -- 2. Typed Daemon HTTP response parser (retiring "404" `isInfixOf` show failure)
   assertEqual "parses 200 JSON response"
@@ -4106,3 +4121,18 @@ testPhaseTypesAndHtml = do
       LeaseStatusActive _ -> fail "expected released lease to carry LeaseStatusReleased"
     active2 <- activeLeases repo vView
     assertEqual "activeLeases excludes released lease" 0 (length active2)
+
+    -- 5. cmdSetSecret / cmdRemoveSecret round-trip via Web query models
+    epochSet <- cmdSetSecret 10 repo identity Nothing "WEB_API_KEY" (Just "Demo key") "s3cr3t-value"
+    assertEqual "cmdSetSecret uses current trust epoch" 0 epochSet
+    dbKey <- deriveDatabaseKey context
+    withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just dbKey) $ \db -> do
+      secretList <- loadWebSecrets db
+      assertEqual "loadWebSecrets lists stored secret metadata"
+        [WebSecretSummary "WEB_API_KEY" "Demo key" 0] secretList
+      cipher <- loadWebSecretCipher db "WEB_API_KEY"
+      assert "loadWebSecretCipher returns encrypted payload" (isJust cipher)
+    cmdRemoveSecret 10 repo identity Nothing "WEB_API_KEY"
+    withDatabase (repositoryRuntimeDir repo </> "db.sqlite3") (Just dbKey) $ \db -> do
+      secretList2 <- loadWebSecrets db
+      assertEqual "cmdRemoveSecret removes secret from projection" [] secretList2

@@ -72,6 +72,25 @@
       }
       return;
     }
+    const secretRevealBtn = event.target.closest('.secret-reveal-btn');
+    if (secretRevealBtn) {
+      event.preventDefault();
+      void revealSecretCard(secretRevealBtn, false);
+      return;
+    }
+    const secretCopyBtn = event.target.closest('.secret-copy-btn');
+    if (secretCopyBtn) {
+      event.preventDefault();
+      void revealSecretCard(secretCopyBtn, true);
+      return;
+    }
+    const secretHideBtn = event.target.closest('.secret-hide-btn');
+    if (secretHideBtn) {
+      event.preventDefault();
+      const slot = secretHideBtn.closest('.secret-reveal-slot');
+      if (slot) hideSecretSlot(slot);
+      return;
+    }
     const treeBtn = event.target.closest('.tree-toggle-btn');
     if (treeBtn) {
       const section = treeBtn.closest('.document-section');
@@ -160,6 +179,86 @@
     }
   });
 
+  const secretTimers = new WeakMap();
+  function hideSecretSlot(slot) {
+    const prevTimer = secretTimers.get(slot);
+    if (prevTimer) clearTimeout(prevTimer);
+    secretTimers.delete(slot);
+    slot.removeAttribute('data-revealed');
+    slot.replaceChildren();
+    slot.hidden = true;
+    const card = slot.closest('.secret-card');
+    const btn = card?.querySelector('.secret-reveal-btn');
+    if (btn) btn.textContent = 'Reveal';
+  }
+  async function revealSecretCard(button, copyOnly) {
+    const card = button.closest('.secret-card');
+    const slot = card?.querySelector('.secret-reveal-slot');
+    const name = button.dataset.secretName || '';
+    const csrf = button.dataset.csrf || '';
+    if (!card || !slot || !name) return;
+    if (!copyOnly && slot.dataset.revealed === 'true') {
+      hideSecretSlot(slot);
+      return;
+    }
+    const prevLabel = button.textContent;
+    button.disabled = true;
+    button.textContent = copyOnly ? 'Copying…' : 'Decrypting…';
+    try {
+      const repo = metadata.dataset.repository;
+      const endpoint = repo ? '/api/secret/reveal?repo=' + encodeURIComponent(repo) : '/api/secret/reveal';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({csrf, name})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not decrypt secret.');
+      if (copyOnly) {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(data.value || '');
+        }
+        button.textContent = 'Copied ✓';
+        setTimeout(() => { button.textContent = prevLabel; }, 1600);
+        return;
+      }
+      slot.replaceChildren();
+      const head = document.createElement('div');
+      head.className = 'secret-reveal-head';
+      const note = document.createElement('span');
+      note.textContent = data.encoding === 'base64url'
+        ? 'Decrypted binary secret (base64url) · auto-hides in 20s'
+        : 'Decrypted value · auto-hides in 20s';
+      const hideBtn = document.createElement('button');
+      hideBtn.type = 'button';
+      hideBtn.className = 'btn-secondary secret-hide-btn';
+      hideBtn.textContent = 'Hide';
+      head.append(note, hideBtn);
+      const pre = document.createElement('pre');
+      pre.className = 'secret-reveal-value';
+      pre.textContent = data.value || '';
+      slot.append(head, pre);
+      slot.dataset.revealed = 'true';
+      slot.hidden = false;
+      button.textContent = 'Hide';
+      const prevTimer = secretTimers.get(slot);
+      if (prevTimer) clearTimeout(prevTimer);
+      secretTimers.set(slot, setTimeout(() => hideSecretSlot(slot), 20000));
+    } catch (err) {
+      slot.replaceChildren();
+      const errP = document.createElement('p');
+      errP.className = 'form-error';
+      errP.textContent = err?.message || 'Decryption failed.';
+      slot.append(errP);
+      slot.dataset.revealed = 'true';
+      slot.hidden = false;
+      button.textContent = prevLabel;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   // Selection cookies are shared by tabs. Pin each page, link and form to
   // its own repository so another tab cannot redirect its reads or writes.
   function pinRepository(doc, repository, base) {
@@ -170,7 +269,9 @@
       const url = new URL(href, base);
       if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/file' ||
           url.pathname === '/docs' || url.pathname === '/docs/new' || url.pathname === '/decisions' || url.pathname === '/health' ||
-          url.pathname === '/repo' || url.pathname === '/new' || /^\/(issue|doc|commit|conversation)\//.test(url.pathname))) {
+          url.pathname === '/secrets' || url.pathname === '/commits' || url.pathname === '/conversations' ||
+          url.pathname === '/repo' || url.pathname === '/settings' || url.pathname === '/new' ||
+          /^\/(issue|doc|commit|conversation)\//.test(url.pathname))) {
         url.searchParams.set('repo', repository);
         link.setAttribute('href', url.pathname + url.search + url.hash);
       }
@@ -220,6 +321,9 @@
     // Preserve mounted unified CodeMirror 6 editors across live SSE patches;
     // deliver the incoming bootstrap payload so the editor can 3-way merge cleanly.
     if (current.matches('[data-gremlin-outline]')) {
+      return;
+    }
+    if (current.matches('.secret-reveal-slot[data-revealed="true"]')) {
       return;
     }
     if (current.matches('[data-gremlin-editor]')) {
@@ -348,7 +452,10 @@
     items.push({kind: 'nav', id: 'nav-archived', title: 'Go to Archived', subtitle: '/?view=archived', href: '/?view=archived'});
     items.push({kind: 'nav', id: 'nav-health', title: 'Go to Dependency health', subtitle: '/health', href: '/health'});
     items.push({kind: 'nav', id: 'nav-docs', title: 'Go to Documents', subtitle: '/docs', href: '/docs'});
-    items.push({kind: 'nav', id: 'nav-repo', title: 'Go to Repo & trust', subtitle: '/repo', href: '/repo'});
+    items.push({kind: 'nav', id: 'nav-secrets', title: 'Go to Secrets', subtitle: '/secrets', href: '/secrets'});
+    items.push({kind: 'nav', id: 'nav-commits', title: 'Go to Commits', subtitle: '/commits', href: '/commits'});
+    items.push({kind: 'nav', id: 'nav-conversations', title: 'Go to Agent conversations', subtitle: '/conversations', href: '/conversations'});
+    items.push({kind: 'nav', id: 'nav-repo', title: 'Go to Settings & trust', subtitle: '/repo', href: '/repo'});
     if (document.querySelector('#main .issue-card')) {
       items.push({kind: 'shortcut', id: 'kbd-jk', title: 'Move selection down / up in issue list', subtitle: 'Keyboard shortcut', shortcut: 'j / k', run: () => moveCardFocus(1)});
       items.push({kind: 'shortcut', id: 'kbd-enter', title: 'Open selected issue', subtitle: 'Keyboard shortcut', shortcut: 'Enter', run: () => document.querySelector('#main .issue-card.kbd-focus h3 a')?.click()});
@@ -557,7 +664,7 @@
 
   function previewTargetFor(link) {
     if (!link || !link.matches(PREVIEW_ANCHOR_SELECTOR)) return null;
-    if (link.closest('.nav-link, .breadcrumb, .repo-switcher, .issue-card h3, .jump-bar, .hover-preview, .cmd-palette')) return null;
+    if (link.closest('.nav-link, .nav-rail, .sidebar-doc-tree, .breadcrumb, .repo-switcher, .issue-card h3, .jump-bar, .hover-preview, .cmd-palette')) return null;
     const rawHref = link.getAttribute('href') || link.getAttribute('data-href');
     if (!rawHref) return null;
     let url;

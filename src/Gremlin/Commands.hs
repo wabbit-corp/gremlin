@@ -37,6 +37,8 @@ module Gremlin.Commands
   , cmdResolveReviewWithEnv
   , cmdReopenReview
   , cmdReopenReviewWithEnv
+  , cmdSetSecret
+  , cmdRemoveSecret
   ) where
 
 import Control.Exception (Exception, onException, throwIO)
@@ -44,10 +46,12 @@ import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as AesonKeyMap
-import Data.Char (isDigit)
+import qualified Data.ByteString as BS
+import Data.Char (isControl, isDigit, isSpace)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Text
 import Data.Time (defaultTimeLocale, formatTime)
 import Gremlin.Anchor
   ( ensureLocalReplica
@@ -72,6 +76,12 @@ import Gremlin.Config
   , loadRepoConfig
   , resolveRelationKind
   )
+import Gremlin.Crypto
+  ( AssociatedData (..)
+  , aeadEncrypt
+  , aeadNonceBytes
+  , generateAeadNonce
+  )
 import Gremlin.Database (Database, SqlValue (..), query)
 import Gremlin.Health
   ( HealthFinding (..)
@@ -85,7 +95,7 @@ import Gremlin.Health
   , virtTag
   )
 import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
-import Gremlin.Identity (Identity)
+import Gremlin.Identity (Identity, encodeBase64Url)
 import Gremlin.Lease (activeLeases, liveLeaseIssue, releaseIssue)
 import Gremlin.PathSafety (portableAbsolutePath)
 import Gremlin.Projection (appendPayload, ensureProjection, newEntityId)
@@ -101,8 +111,12 @@ import Gremlin.Query
 import Gremlin.Repository (Repository (..), WritableRepository, listRefTips, writableRepository)
 import Gremlin.Trust
   ( TrustContext
+  , deriveSecretKey
   , ensureWriterCompatible
   , loadTrust
+  , trustContextState
+  , trustStateEpoch
+  , trustStateRepository
   , trustVerificationView
   )
 import Gremlin.Types
@@ -1307,3 +1321,54 @@ executeDomainWrite
   -> IO Text
 executeDomainWrite hostEnv agentId wrepo identity context database writeCmd =
   appendAndRefreshWithEnv hostEnv agentId wrepo identity context database (encodeDomainWrite writeCmd)
+
+cmdSetSecret
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Maybe Text
+  -> BS.ByteString
+  -> IO Int
+cmdSetSecret timeoutSeconds repo identity agentId rawName rawDesc plaintext = do
+  let name = Text.strip rawName
+      description = case fmap Text.strip rawDesc of
+        Just d | not (Text.null d) -> Just d
+        _ -> Nothing
+  when (Text.null name) $
+    throwGremlinError ErrValidation "Enter a secret name."
+  when (Text.length name > 160 || Text.any (\c -> isSpace c || isControl c) name) $
+    throwGremlinError ErrValidation "Secret name must be 1–160 non-whitespace characters."
+  when (BS.null plaintext) $
+    throwGremlinError ErrValidation "Secret value cannot be empty."
+  when (maybe False ((> 500) . Text.length) description) $
+    throwGremlinError ErrValidation "Secret description is too long."
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    let state = trustContextState context
+        epoch = trustStateEpoch state
+        associated = AssociatedData (Text.encodeUtf8 (trustStateRepository state <> "\NUL" <> name))
+    nonce <- generateAeadNonce
+    key <- deriveSecretKey context epoch
+    ciphertext <- aeadEncrypt key nonce associated plaintext
+    void $ executeDomainWrite defaultHostEnv agentId lockedWRepo lockedIdentity context database $
+      WriteSecretSet name description epoch (encodeBase64Url (aeadNonceBytes nonce)) (encodeBase64Url ciphertext)
+    pure epoch
+
+cmdRemoveSecret
+  :: Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> IO ()
+cmdRemoveSecret timeoutSeconds repo identity agentId rawName = do
+  let name = Text.strip rawName
+  when (Text.null name) $
+    throwGremlinError ErrValidation "Enter a secret name to remove."
+  withLockedMutation timeoutSeconds repo identity $ \lockedWRepo lockedIdentity context database -> do
+    existing <- query database "SELECT 1 FROM secrets WHERE name=? LIMIT 1" [SqlText name]
+    when (null existing) $
+      throwGremlinError ErrNotFound ("Unknown secret: " <> name)
+    void $ executeDomainWrite defaultHostEnv agentId lockedWRepo lockedIdentity context database $
+      WriteSecretRemove name

@@ -36,6 +36,12 @@ module Gremlin.Query.Web
   , loadWebIssueCounts
   , WebTagPreview (..)
   , loadWebTagPreview
+    -- * Secrets & commit mention queries
+  , WebSecretSummary (..)
+  , WebSecretCipher (..)
+  , loadWebSecrets
+  , loadWebSecretCipher
+  , loadWebMentionedCommitShas
     -- * Backlink & workspace search candidate queries
   , WebBacklinkIssueRow (..)
   , WebBacklinkCreationRow (..)
@@ -56,6 +62,8 @@ module Gremlin.Query.Web
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Gremlin.Database (Database, SqlValue (..), query, tryDatabaseOrIO)
@@ -390,6 +398,7 @@ data WebWorkspaceBase = WebWorkspaceBase
   , wwbAllTags :: ![Text]
   , wwbActiveIssues :: ![(Text, Text)]
   , wwbCommentCounts :: !(Map Text Int)
+  , wwbSecretCount :: !Int
   }
   deriving stock (Eq, Show)
 
@@ -402,12 +411,17 @@ loadWebWorkspaceBase database = do
   allTagRows <- query database "SELECT DISTINCT tag FROM issue_tags ORDER BY tag" []
   activeIssueRows <- query database "SELECT id,title FROM issues WHERE removed_at IS NULL" []
   commentCountRows <- query database "SELECT issue_id,COUNT(*) FROM issue_comments GROUP BY issue_id" []
+  secretCountRows <- query database "SELECT COUNT(*) FROM secrets" []
+  let secretCount = case secretCountRows of
+        [[cnt]] -> sqlInt cnt
+        _ -> 0
   pure WebWorkspaceBase
     { wwbDocuments = [WebDocSummary did path title | [SqlText did, SqlText path, SqlText title] <- docRows]
     , wwbTagCounts = [(tag, fromIntegral cnt) | [SqlText tag, SqlInteger cnt] <- tagCountRows]
     , wwbAllTags = [tag | [SqlText tag] <- allTagRows]
     , wwbActiveIssues = [(iid, title) | [SqlText iid, SqlText title] <- activeIssueRows]
     , wwbCommentCounts = Map.fromList [(iid, fromIntegral cnt) | [SqlText iid, SqlInteger cnt] <- commentCountRows]
+    , wwbSecretCount = secretCount
     }
 
 loadWebIssueStatusFlags :: Database -> WebIssueFilterParams -> IO [(Text, Text, Bool)]
@@ -456,6 +470,53 @@ loadWebTagPreview database tagName = do
         _ -> (0, 0)
       samples = [(iid, title, st) | [SqlText iid, SqlText title, SqlText st] <- sampleRows]
   pure (WebTagPreview openC totalC samples)
+
+-- ---------------------------------------------------------------------------
+-- Secrets & commit mention queries
+-- ---------------------------------------------------------------------------
+
+data WebSecretSummary = WebSecretSummary
+  { wssName :: !Text
+  , wssDescription :: !Text
+  , wssEpoch :: !Int
+  }
+  deriving stock (Eq, Show)
+
+data WebSecretCipher = WebSecretCipher
+  { wscName :: !Text
+  , wscEpoch :: !Int
+  , wscNonce :: !Text
+  , wscCiphertext :: !Text
+  }
+  deriving stock (Eq, Show)
+
+loadWebSecrets :: Database -> IO [WebSecretSummary]
+loadWebSecrets database = do
+  rows <- query database
+    "SELECT name,COALESCE(description,''),epoch FROM secrets ORDER BY name" []
+  pure
+    [ WebSecretSummary name desc (sqlInt epochVal)
+    | [SqlText name, SqlText desc, epochVal] <- rows
+    ]
+
+loadWebSecretCipher :: Database -> Text -> IO (Maybe WebSecretCipher)
+loadWebSecretCipher database secretName = do
+  rows <- query database
+    "SELECT name,epoch,nonce,ciphertext FROM secrets WHERE name=? LIMIT 1"
+    [SqlText secretName]
+  pure $ case rows of
+    [[SqlText name, epochVal, SqlText nonce, SqlText cipher]] ->
+      Just (WebSecretCipher name (sqlInt epochVal) nonce cipher)
+    _ -> Nothing
+
+loadWebMentionedCommitShas :: Database -> IO (Set Text)
+loadWebMentionedCommitShas database = do
+  creationRows <- query database
+    "SELECT DISTINCT lower(creation_commit) FROM issues WHERE removed_at IS NULL AND creation_commit IS NOT NULL AND creation_commit <> ''" []
+  refRows <- query database
+    "SELECT DISTINCT lower(target) FROM references_index WHERE kind='commit'" []
+  pure $ Set.fromList
+    ([sha | [SqlText sha] <- creationRows] <> [sha | [SqlText sha] <- refRows])
 
 -- ---------------------------------------------------------------------------
 -- Backlink & workspace search candidate queries

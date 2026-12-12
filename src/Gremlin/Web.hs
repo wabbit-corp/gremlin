@@ -478,6 +478,23 @@ repositoryApplication selected repos csrfToken revisionRef request respond =
           newDocumentPage repoViews csrfToken repo database leases refs markdown revisionRef selectedId (Just failure)) >>= respond
         Right identifier -> respond $ responseLBS status303
           [(hLocation, Text.encodeUtf8 ("/doc/" <> identifier <> "?repo=" <> urlComponent selectedId))] ""
+    PostSecretSet -> withFormOrigin $ do
+      result <- setSecretWebMutation selected csrfToken request
+      case result of
+        Left failure -> withLiveState selected (\context refs database leases markdown ->
+          secretsPage repoViews csrfToken repo context database leases refs markdown revisionRef selectedId request Nothing (Just failure)) >>= respond
+        Right _ -> respond $ responseLBS status303
+          [(hLocation, Text.encodeUtf8 ("/secrets?repo=" <> urlComponent selectedId <> "&notice=saved"))] ""
+    PostSecretRemove -> withFormOrigin $ do
+      result <- removeSecretWebMutation selected csrfToken request
+      case result of
+        Left failure -> withLiveState selected (\context refs database leases markdown ->
+          secretsPage repoViews csrfToken repo context database leases refs markdown revisionRef selectedId request Nothing (Just failure)) >>= respond
+        Right _ -> respond $ responseLBS status303
+          [(hLocation, Text.encodeUtf8 ("/secrets?repo=" <> urlComponent selectedId <> "&notice=removed"))] ""
+    PostApiSecretReveal -> withJsonOrigin $
+      withLiveState selected (\context _ database _ _ ->
+        revealSecretApi context database csrfToken request) >>= respond
     PostApiDocSave did -> withJsonOrigin $
       saveDocumentApi selected csrfToken did request >>= respond
     PostApiFileSave -> withJsonOrigin $
@@ -516,6 +533,17 @@ repositoryApplication selected repos csrfToken revisionRef request respond =
       withLiveState selected (\context refs database leases markdown ->
         repoPage repoViews csrfToken repo context refs database leases markdown revisionRef selectedId
           (queryText "notice" request)) >>= respond
+    GetSecrets ->
+      withLiveState selected (\context refs database leases markdown ->
+        secretsPage repoViews csrfToken repo context database leases refs markdown revisionRef selectedId
+          request (queryText "notice" request) Nothing) >>= respond
+    GetCommits ->
+      withLiveState selected (\_ refs database leases markdown ->
+        commitsPage repoViews repo database leases refs markdown revisionRef selectedId request) >>= respond
+    GetConversations ->
+      withLiveState selected (\context refs database leases markdown -> do
+        triggerConversationRefresh selected context
+        conversationsPage repoViews repo database leases refs markdown revisionRef selectedId request) >>= respond
     GetDocs ->
       withLiveState selected (\_ refs database leases markdown ->
         documentsPage repoViews repo database leases refs markdown revisionRef selectedId request) >>= respond

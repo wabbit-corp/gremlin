@@ -2,6 +2,7 @@ module Gremlin.Web.Pages
   ( IssueView (..)
   , IssueSortMode (..)
   , IssueFilters (..)
+  , NavPillar (..)
   , NavLocation (..)
   , Workspace (..)
   , noRepositoriesPage
@@ -12,6 +13,9 @@ module Gremlin.Web.Pages
   , decisionsPage
   , healthPage
   , repoPage
+  , secretsPage
+  , commitsPage
+  , conversationsPage
   , documentPage
   , repositoryDocumentPage
   , commitPage
@@ -52,8 +56,11 @@ import Gremlin.Conversations
   , ConversationIndexStats (..)
   , ConversationLink (..)
   , ConversationMention (..)
+  , ConversationSummary (..)
   , ConversationTurn (..)
   , conversationConfigPath
+  , isRepoConversationsEnabled
+  , listRepoConversations
   , loadConversationConfig
   , loadConversationDetailFocused
   , loadConversationStats
@@ -97,6 +104,7 @@ import Gremlin.Query
   , WebIssueRemovedRecord (..)
   , WebIssueRow (..)
   , WebIssueScope (..)
+  , WebSecretSummary (..)
   , WebWorkspaceBase (..)
   , loadWebAllIssueTags
   , loadWebDecisionIssueBodies
@@ -106,6 +114,8 @@ import Gremlin.Query
   , loadWebIssueBundle
   , loadWebIssueCounts
   , loadWebIssueStatusFlags
+  , loadWebMentionedCommitShas
+  , loadWebSecrets
   , loadWebWorkspaceBase
   )
 import Gremlin.Repository (Repository (..), gitText, isInternalEventCommit)
@@ -220,14 +230,52 @@ data IssueFilters = IssueFilters
   , filterQuick :: !(Maybe Text)
   }
 
+data NavPillar
+  = PillarIssues
+  | PillarDocuments
+  | PillarSecrets
+  | PillarCommits
+  | PillarConversations
+  | PillarSettings
+  deriving stock (Eq, Show)
+
 data NavLocation
   = NavIssues !IssueView
+  | NavIssueDetail !Text
+  | NavNewIssue
   | NavDecisions
   | NavHealth
-  | NavDocuments
-  | NavRepo
+  | NavDocuments !(Maybe Text)
+  | NavDocDetail !Text
+  | NavFileDetail !Text
+  | NavNewDoc
+  | NavSecrets ![WebSecretSummary] !Int
+  | NavCommits !(Maybe Text) !Bool ![(Text, Text)]
+  | NavCommitDetail !Text ![(Text, Text)]
+  | NavConversations !(Maybe Text) !(Maybe Text) !ConversationIndexStats
+  | NavConversationDetail !Text !ConversationIndexStats
+  | NavSettings !Text !Int !Int
   | NavRecord
   deriving stock (Eq)
+
+navPillar :: NavLocation -> NavPillar
+navPillar = \case
+  NavIssues _ -> PillarIssues
+  NavIssueDetail _ -> PillarIssues
+  NavNewIssue -> PillarIssues
+  NavDecisions -> PillarIssues
+  NavHealth -> PillarIssues
+  NavDocuments _ -> PillarDocuments
+  NavDocDetail _ -> PillarDocuments
+  NavFileDetail _ -> PillarDocuments
+  NavNewDoc -> PillarDocuments
+  NavSecrets _ _ -> PillarSecrets
+  NavCommits _ _ _ -> PillarCommits
+  NavCommitDetail _ _ -> PillarCommits
+  NavConversations _ _ _ -> PillarConversations
+  NavConversationDetail _ _ -> PillarConversations
+  NavSettings _ _ _ -> PillarSettings
+  NavRecord -> PillarIssues
 
 -- A rejected browser response. The issue page is rendered again with the
 -- user's unsent text and the same action ID instead of a bare error page.
@@ -418,7 +466,7 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
       queryScope = toWebIssueScope issueView
       queryFilter = toWebIssueFilter sqlFilters
       requestedPage = fromMaybe 1 (queryText "page" request >>= readPositivePage)
-  workspace <- loadWorkspace database leases refs markdown filters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown filters
   tagMap <- loadWebAllIssueTags database
   let unblocksMap = workspaceUnblocks workspace
       claimedSet = Set.fromList (map liveLeaseIssue (workspaceClaims workspace))
@@ -723,7 +771,7 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
       pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
       failingAnchorCount = length [() | (_, _, "absent", res) <- anchorStatuses, res /= AnchorSatisfied]
-  workspace0 <- loadWorkspace database leases refs markdown noFilters
+  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let commitTexts = case wibDetail <$> maybeBundle of
         Just (WebIssueActive WebIssueActiveRecord {..}) ->
           wiaBody : map wicBody comments
@@ -749,7 +797,7 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
       loadMarginReviewsJson database ReviewTargetIssue wiaId
     _ -> pure []
   let totalBacklinks = length backlinks + length fileMentions + length convMentions
-      render status title = html status . page revision repositoryId title repos repo workspace NavRecord
+      render status title = html status . page revision repositoryId title repos repo workspace (NavIssueDetail identifier)
   pure $ case wibDetail <$> maybeBundle of
     Just (WebIssueRemoved WebIssueRemovedRecord {..}) ->
         render pageStatus "Removed issue" $
@@ -911,7 +959,7 @@ newIssuePage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLeas
   Text -> Maybe (Status, FormFailure) -> IO Response
 newIssuePage repos csrfToken repo database leases refs markdown revisionRef repositoryId failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases refs markdown noFilters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
       initialTitle = fromMaybe "" (formFailure >>= failureTitle)
@@ -1004,13 +1052,13 @@ newIssuePage repos csrfToken repo database leases refs markdown revisionRef repo
                   )
               )
           )
-  pure (html pageStatus (page revision repositoryId "New issue" repos repo workspace NavRecord content))
+  pure (html pageStatus (page revision repositoryId "New issue" repos repo workspace NavNewIssue content))
 
 newDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Maybe (Status, DocFormFailure) -> IO Response
 newDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases refs markdown noFilters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
       initialPath = maybe "" docFailurePath formFailure
@@ -1095,12 +1143,12 @@ newDocumentPage repos csrfToken repo database leases refs markdown revisionRef r
                   )
               )
           )
-  pure (html pageStatus (page revision repositoryId "New document" repos repo workspace NavDocuments content))
+  pure (html pageStatus (page revision repositoryId "New document" repos repo workspace NavNewDoc content))
 
 decisionsPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
 decisionsPage repos csrfToken repo database leases refs markdown revisionRef repositoryId = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace0 <- loadWorkspace database leases refs markdown noFilters
+  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let waiting = sortOn (\w -> (Down (length (waitingIssues w)), Down (Map.findWithDefault 0 (waitingDecisionId w) (workspaceUnblocks workspace0)), waitingDecisionTitle w))
         (reportWaitingOnUser (workspaceHealthReport workspace0))
       totalBlocked = summaryIssuesWaitingOnUser (reportSummary (workspaceHealthReport workspace0))
@@ -1194,7 +1242,7 @@ decisionsPage repos csrfToken repo database leases refs markdown revisionRef rep
 healthPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 healthPage repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases refs markdown noFilters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let report = workspaceHealthReport workspace
       summary = reportSummary report
       graph = workspaceHealthGraph workspace
@@ -1291,7 +1339,7 @@ healthPage repos repo database leases refs markdown revisionRef repositoryId req
 repoPage :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> [(Text, Text)] -> Database -> [LiveLease] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
 repoPage repos csrfToken repo context refs database leases markdown revisionRef repositoryId maybeNotice = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases refs markdown noFilters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   configEntries <- loadConfigEntries database
   convCfg <- loadConversationConfig
   cfgPath <- conversationConfigPath
@@ -1327,7 +1375,7 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
             el "span" [] (text label)
           )
       indexingSection =
-        el "section" [class_ "detail-section"]
+        el "section" [class_ "detail-section", id_ "indexing"]
           ( el "h2" [] (text "Local search & conversation indexing") <>
             noticeHtml <>
             el "p" [class_ "section-note"]
@@ -1389,12 +1437,15 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
                    then el "span" [class_ "status status-blocked"] (text "Overridden")
                    else el "span" [class_ "status status-backlog"] (text "Default"))
              )
+      visShort = case trustStateVisibility state of
+        Private -> "Private"
+        Public -> "Public"
       content =
         el "div" [class_ "workspace-heading"]
           ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
-            el "h1" [] (text "Repository & trust")
+            el "h1" [] (text "Settings & trust")
           ) <>
-        el "section" [class_ "detail-section repo-overview"]
+        el "section" [class_ "detail-section repo-overview", id_ "trust"]
           ( el "h2" [] (text "Trust & protocol") <>
             el "dl" [class_ "kv-grid"]
               ( kv "Repository ID"
@@ -1411,17 +1462,17 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
               )
           ) <>
         indexingSection <>
-        el "section" [class_ "detail-section"]
+        el "section" [class_ "detail-section", id_ "refs"]
           ( el "h2" [] (text "Git ref inventory") <>
             el "div" [class_ "health-summary ref-inventory"]
               ( refStat (countPrefix "refs/gremlin/events/") "Replica event logs" <>
                 refStat (countPrefix "refs/gremlin/trust/") "Trust refs" <>
                 refStat (countPrefix "refs/gremlin/leases/") "Lease refs" <>
-                refStat (countPrefix "refs/gremlin/secrets/") "Encrypted secrets" <>
+                refStat (workspaceSecretCount workspace) "Encrypted secrets" <>
                 refStat (countPrefix "refs/gremlin/snapshots/") "Snapshots"
               )
           ) <>
-        el "section" [class_ "detail-section"]
+        el "section" [class_ "detail-section", id_ "identities"]
           ( el "h2" [] (text "Trusted identities" <> el "b" [] (ttext (length members))) <>
             el "div" [class_ "table-scroll"]
               ( el "table" [class_ "data-table responsive-table"]
@@ -1430,7 +1481,7 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
                   )
               )
           ) <>
-        el "section" [class_ "detail-section"]
+        el "section" [class_ "detail-section", id_ "config"]
           ( el "h2" [] (text "Repository configuration" <> el "b" [] (ttext (length configEntries))) <>
             el "div" [class_ "table-scroll"]
               ( el "table" [class_ "data-table responsive-table"]
@@ -1439,13 +1490,373 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
                   )
               )
           )
-  pure (html status200 (page revision repositoryId "Repository & trust" repos repo workspace NavRepo content))
+  pure (html status200 (page revision repositoryId "Settings & trust" repos repo workspace (NavSettings visShort (trustStateEpoch state) (length members)) content))
  where
   roleSort RoleAdmin = 0 :: Int
   roleSort RoleMember = 1
   kv label val = el "div" [] (el "dt" [] (text label) <> el "dd" [] val)
   refStat count label =
     el "div" [class_ "health-metric"] (el "strong" [] (ttext count) <> el "span" [] (text label))
+
+secretsPage
+  :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> Database -> [LiveLease]
+  -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> Maybe Text
+  -> Maybe (Status, SecretFormFailure) -> IO Response
+secretsPage repos csrfToken repo context database leases refs markdown revisionRef repositoryId request maybeNotice failure = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
+  allSecrets <- loadWebSecrets database
+  let currentEpoch = trustStateEpoch (trustContextState context)
+      needle = mfilter (not . Text.null) (Text.strip <$> queryText "q" request)
+      matches WebSecretSummary {..} = case needle of
+        Nothing -> True
+        Just val ->
+          Text.toLower val `Text.isInfixOf` Text.toLower (wssName <> " " <> wssDescription)
+      secrets = filter matches allSecrets
+      pageStatus = maybe status200 fst failure
+      formFailure = snd <$> failure
+      initialName = maybe "" secretFailureName formFailure
+      initialDesc = maybe "" secretFailureDescription formFailure
+      noticeHtml = case maybeNotice of
+        Just "saved" -> el "p" [class_ "notice-banner"] (text "Encrypted secret saved to Gremlin refs.")
+        Just "removed" -> el "p" [class_ "notice-banner"] (text "Secret removed from Gremlin.")
+        _ -> mempty
+      errBanner = maybeHtml formFailure (\f ->
+        el "p" [class_ "form-error", role_ "alert"] (text (secretFailureMessage f)))
+      renderSecret WebSecretSummary {..} =
+        el "article"
+          [ class_ "secret-card"
+          , id_ ("secret-" <> urlComponent wssName)
+          , data_ "live-key" ("secret:" <> wssName)
+          ]
+          ( el "div" [class_ "secret-card-top"]
+              ( el "div" [class_ "secret-card-id"]
+                  ( el "code" [class_ "secret-name"] (text wssName) <>
+                    el "span" [class_ "status status-backlog", title_ "Encryption key epoch"] (text ("Epoch " <> tshow wssEpoch))
+                  ) <>
+                el "div" [class_ "secret-card-actions"]
+                  ( el "button"
+                      [ type_ "button"
+                      , class_ "btn-secondary secret-reveal-btn"
+                      , data_ "secret-name" wssName
+                      , data_ "csrf" csrfToken
+                      ]
+                      (text "Reveal") <>
+                    el "button"
+                      [ type_ "button"
+                      , class_ "btn-secondary secret-copy-btn"
+                      , data_ "secret-name" wssName
+                      , data_ "csrf" csrfToken
+                      ]
+                      (text "Copy") <>
+                    el "details" [class_ "secret-remove-disclosure", data_ "live-key" ("secret-rm:" <> wssName)]
+                      ( el "summary" [class_ "secret-remove-trigger"] (text "Remove…") <>
+                        el "form" [method_ "post", action_ "/secrets/remove", class_ "secret-remove-form"]
+                          ( hiddenField "csrf" csrfToken <>
+                            hiddenField "name" wssName <>
+                            el "button" [type_ "submit", class_ "claim-release-btn"] (text "Confirm remove")
+                          )
+                      )
+                  )
+              ) <>
+            whenHtml (not (Text.null wssDescription))
+              (el "p" [class_ "secret-desc"] (text wssDescription)) <>
+            el "div"
+              [ class_ "secret-reveal-slot"
+              , data_ "live-key" ("secret-slot:" <> wssName)
+              , boolAttr "hidden" True
+              ]
+              mempty
+          )
+      content =
+        el "div" [class_ "workspace-heading workspace-heading-row"]
+          ( el "div" []
+              ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+                el "h1" [] (text "Secrets")
+              ) <>
+            el "a" [class_ "btn-primary", href_ "#add-secret"] (text "+ Add secret")
+          ) <>
+        noticeHtml <>
+        errBanner <>
+        el "aside" [class_ "file-notice file-notice-info", role_ "note"]
+          ( text "Secrets are encrypted at rest with XChaCha20-Poly1305 (epoch " <> ttext currentEpoch <>
+            text ") in Gremlin’s signed event log and never included in rendered HTML. Values decrypt only when you click Reveal or Copy, or via " <>
+            el "code" [] (text "gremlin secret get <name>") <> text "."
+          ) <>
+        whenHtml (not (null allSecrets))
+          (listFilter repositoryId "/secrets" [] needle "Filter secrets by name or description") <>
+        (if null secrets
+          then if isJust needle
+            then emptyState False "No matching secrets"
+              (text "No secret matches that filter. " <> el "a" [href_ "/secrets"] (text "Clear filter"))
+            else emptyState False "No secrets stored yet"
+              (text "Store encrypted credentials below or with " <> el "code" [] (text "gremlin secret set NAME") <> text ".")
+          else el "div" [class_ "secret-list"] (foldMap renderSecret secrets)) <>
+        el "section" [class_ "paper create-issue-panel secret-form-panel", id_ "add-secret"]
+          ( el "h2" [] (text "Add or update secret") <>
+            el "form" [method_ "post", action_ "/secrets", class_ "create-issue-form", data_ "live-key" "secret-set-form"]
+              ( hiddenField "csrf" csrfToken <>
+                el "div" [class_ "form-row"]
+                  ( el "div" [class_ "form-field"]
+                      ( el "label" [for_ "secret-name-input"] (text "Name") <>
+                        voidEl "input"
+                          [ id_ "secret-name-input"
+                          , type_ "text"
+                          , name_ "name"
+                          , boolAttr "required" True
+                          , attr "maxlength" "160"
+                          , attr "autocomplete" "off"
+                          , attr "spellcheck" "false"
+                          , value_ initialName
+                          , placeholder_ "e.g. OPENAI_API_KEY"
+                          ]
+                      ) <>
+                    el "div" [class_ "form-field"]
+                      ( el "label" [for_ "secret-desc-input"] (text "Description (optional)") <>
+                        voidEl "input"
+                          [ id_ "secret-desc-input"
+                          , type_ "text"
+                          , name_ "description"
+                          , attr "maxlength" "500"
+                          , value_ initialDesc
+                          , placeholder_ "What this credential is used for"
+                          ]
+                      )
+                  ) <>
+                el "div" [class_ "form-field"]
+                  ( el "label" [for_ "secret-value-input"] (text "Secret value") <>
+                    el "textarea"
+                      [ id_ "secret-value-input"
+                      , name_ "value"
+                      , boolAttr "required" True
+                      , attr "rows" "3"
+                      , attr "autocomplete" "off"
+                      , attr "spellcheck" "false"
+                      , placeholder_ "Paste secret value (encrypted before writing to Git refs)…"
+                      ]
+                      mempty
+                  ) <>
+                el "div" [class_ "form-actions"]
+                  (el "button" [type_ "submit", class_ "btn-primary"] (text "Save encrypted secret"))
+              )
+          )
+  pure (html pageStatus (page revision repositoryId "Secrets" repos repo workspace (NavSecrets allSecrets currentEpoch) content))
+
+commitsPage
+  :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text]
+  -> IORef Revisions -> Text -> Request -> IO Response
+commitsPage repos repo database leases refs markdown revisionRef repositoryId request = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
+  branches <- listLocalBranches repo
+  mentionedShas <- loadWebMentionedCommitShas database
+  let rawBranch = mfilter (not . Text.null) (Text.strip <$> queryText "branch" request)
+      validBranch = rawBranch >>= \b -> if isJust (lookup b branches) then Just b else Nothing
+      mentionedOnly = queryText "mentioned" request == Just "1"
+      needle = mfilter (not . Text.null) (Text.strip <$> queryText "q" request)
+      requestedPage = fromMaybe 1 (queryText "page" request >>= readPositivePage)
+      pageSize = 50 :: Int
+  allCommits <- listRepoCommits repo validBranch 250
+  let isMentioned sha =
+        let lowerSha = Text.toLower sha
+        in Set.member lowerSha mentionedShas || any (`Text.isPrefixOf` lowerSha) (Set.toList mentionedShas)
+      matchesCommit GitCommitListItem {..} =
+        (not mentionedOnly || isMentioned gciFullSha) &&
+        case needle of
+          Nothing -> True
+          Just q ->
+            let lq = Text.toLower q
+            in lq `Text.isInfixOf` Text.toLower (gciFullSha <> " " <> gciSubject <> " " <> gciAuthor)
+      filteredCommits = filter matchesCommit allCommits
+      total = length filteredCommits
+      pages = max 1 ((total + pageSize - 1) `div` pageSize)
+      curPage = min requestedPage pages
+      shown = take pageSize (drop ((curPage - 1) * pageSize) filteredCommits)
+      commitHref :: Maybe Text -> Bool -> Maybe Text -> Int -> Text
+      commitHref b m q p = "/commits" <> queryHref
+        ([("branch", br) | Just br <- [b]] <>
+         [("mentioned", "1") | m] <>
+         [("q", qv) | Just qv <- [q]] <>
+         [("page", tshow p) | p > 1])
+      hiddenFields =
+        [("branch", br) | Just br <- [validBranch]] <>
+        [("mentioned", "1") | mentionedOnly]
+      headingText = case validBranch of
+        Just br -> "Commits on " <> br
+        Nothing -> "Commits"
+      renderCommit GitCommitListItem {..} =
+        let mentioned = isMentioned gciFullSha
+        in el "article" [class_ "commit-row", data_ "live-key" ("commit:" <> gciFullSha)]
+             ( el "div" [class_ "commit-row-main"]
+                 ( el "span" [class_ "id-with-copy commit-sha-wrap"]
+                     ( el "a" [class_ "commit-ref-link", href_ ("/commit/" <> gciFullSha)]
+                         (el "code" [] (text (Text.take 8 gciFullSha))) <>
+                       copyButton gciFullSha "Copy full commit SHA"
+                     ) <>
+                   el "a" [class_ "commit-subject", href_ ("/commit/" <> gciFullSha)] (text gciSubject) <>
+                   whenHtml mentioned (el "span" [class_ "card-chip chip-impact"] (text "Mentioned"))
+                 ) <>
+               el "div" [class_ "commit-row-meta"]
+                 ( el "span" [] (text gciAuthor) <>
+                   text " · " <>
+                   timeElement displayDate gciDate
+                 )
+             )
+      paginationHtml = whenHtml (total > pageSize) $
+        el "nav" [class_ "pagination result-summary", aria_ "label" "Commit pages"] $
+          whenHtml (curPage > 1) (el "a" [href_ (commitHref validBranch mentionedOnly needle (curPage - 1))] (text "← Previous")) <>
+          text " " <> el "span" [] (text ("Page " <> tshow curPage <> " of " <> tshow pages)) <> text " " <>
+          whenHtml (curPage < pages) (el "a" [href_ (commitHref validBranch mentionedOnly needle (curPage + 1))] (text "Next →"))
+      content =
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text headingText)
+          ) <>
+        el "div" [class_ "filter-toolbar"]
+          ( listFilter repositoryId "/commits" hiddenFields needle "Filter commits by message, author, or SHA" ) <>
+        el "div" [class_ "quick-filters", aria_ "label" "Commit filters"]
+          ( el "a"
+              ([class_ ("quick-chip" <> if not mentionedOnly then " selected" else "")] <>
+               whenAttr (not mentionedOnly) (aria_ "current" "true") <>
+               [href_ (commitHref validBranch False needle 1)])
+              (text "All commits") <>
+            el "a"
+              ([class_ ("quick-chip" <> if mentionedOnly then " selected" else "")] <>
+               whenAttr mentionedOnly (aria_ "current" "true") <>
+               [href_ (commitHref validBranch True needle 1)])
+              (text "Mentioned in Gremlin") <>
+            maybeHtml validBranch (\br ->
+              el "a" [class_ "quick-chip selected", href_ (commitHref Nothing mentionedOnly needle 1), title_ "Clear branch filter"]
+                (text ("Branch: " <> br <> " ×")))
+          ) <>
+        whenHtml (isJust needle || mentionedOnly || isJust validBranch)
+          ( el "p" [class_ "result-summary"]
+              ( text (tshow total <> if total == 1 then " commit" else " commits") <>
+                text " · " <> el "a" [href_ "/commits"] (text "Clear filters")
+              )
+          ) <>
+        (if null shown
+          then if isJust needle || mentionedOnly
+            then emptyState False "No matching commits"
+              (text "Try clearing filters to view recent source commits. " <> el "a" [href_ "/commits"] (text "Reset"))
+            else emptyState False "No source commits yet"
+              (text "Regular Git commits in this repository will appear here (internal Gremlin event commits are hidden).")
+          else el "div" [class_ "commit-list"] (foldMap renderCommit shown)) <>
+        paginationHtml
+  pure (html status200 (page revision repositoryId headingText repos repo workspace (NavCommits validBranch mentionedOnly branches) content))
+
+conversationsPage
+  :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text]
+  -> IORef Revisions -> Text -> Request -> IO Response
+conversationsPage repos repo database leases refs markdown revisionRef repositoryId request = do
+  revision <- pageRevision revisionRef (Just repositoryId)
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
+  convStats <- loadConversationStats Nothing repositoryId
+  allConvs <- if workspaceConversationsEnabled workspace
+    then listRepoConversations Nothing repositoryId
+    else pure []
+  let activeSource = mfilter (not . Text.null) (Text.strip <$> queryText "source" request)
+      activeFilter = mfilter (`elem` ["running", "pinned", "mentioned"]) (Text.strip <$> queryText "filter" request)
+      needle = mfilter (not . Text.null) (Text.strip <$> queryText "q" request)
+      matchesConv ConversationSummary {..} =
+        maybe True (== csSource) activeSource &&
+        (case activeFilter of
+          Just "running" -> csStatus == "running"
+          Just "pinned" -> csPinned
+          Just "mentioned" -> csMentionCount > 0
+          _ -> True) &&
+        case needle of
+          Nothing -> True
+          Just q ->
+            let lq = Text.toLower q
+                hay = Text.toLower (csTitle <> " " <> csConvId <> " " <> fromMaybe "" csGitBranch <> " " <> fromMaybe "" csModel)
+            in lq `Text.isInfixOf` hay
+      shown = filter matchesConv allConvs
+      convListHref src flt q = "/conversations" <> queryHref
+        ([("source", s) | Just s <- [src]] <>
+         [("filter", f) | Just f <- [flt]] <>
+         [("q", qv) | Just qv <- [q]])
+      hiddenFields =
+        [("source", s) | Just s <- [activeSource]] <>
+        [("filter", f) | Just f <- [activeFilter]]
+      renderConv ConversationSummary {..} =
+        let srcLabel = conversationSourceLabel csSource
+            srcCls = "conv-badge conv-src-" <> csSource
+            href = "/conversation/" <> urlComponent csSource <> "/" <> urlComponent csConvId
+            itemCls = "conv-card" <> if csArchived then " backlink-archived" else ""
+            metaParts = catMaybes
+              [ fmap (\b -> el "code" [] (text b)) csGitBranch
+              , fmap (\m -> el "code" [] (text m)) csModel
+              , if csMentionCount > 0
+                  then Just (el "span" [class_ "card-chip chip-impact"] (text (tshow csMentionCount <> if csMentionCount == 1 then " mention" else " mentions")))
+                  else Nothing
+              , if csSubagentCount > 0
+                  then Just (el "span" [class_ "card-chip chip-comments"] (text (tshow csSubagentCount <> if csSubagentCount == 1 then " subagent" else " subagents")))
+                  else Nothing
+              , fmap (timeElement displayDate) (csLastMessagedAt `orElse` csCreatedAt)
+              ]
+        in el "article" [class_ itemCls, data_ "live-key" ("conv:" <> csSource <> ":" <> csConvId)]
+             ( el "div" [class_ "conv-card-top"]
+                 ( el "div" [class_ "conv-card-title-row"]
+                     ( el "span" [class_ srcCls] (text srcLabel) <>
+                       whenHtml (csStatus == "running")
+                         (el "span" [class_ "card-chip chip-claim"] (el "span" [class_ "claim-dot"] mempty <> text "Running")) <>
+                       whenHtml csPinned (el "span" [class_ "status status-impact"] (text "Pinned")) <>
+                       whenHtml csArchived (el "span" [class_ "status status-archived"] (text "Archived")) <>
+                       el "a" [class_ "conv-card-link", href_ href] (el "strong" [] (text csTitle))
+                     ) <>
+                   el "div" [class_ "conv-card-actions"]
+                     ( foldMap (\(lbl, deepUrl) ->
+                         el "a" [class_ "open-app-btn", href_ deepUrl, title_ ("Open in " <> lbl)]
+                           (text ("Open in " <> lbl <> " ↗"))) csAppLinks <>
+                       maybeHtml csResumeCommand (\cmd -> copyButton cmd ("Copy resume command: " <> cmd))
+                     )
+                 ) <>
+               whenHtml (not (null metaParts))
+                 (el "div" [class_ "conv-card-meta"] (intercalateHtml (text " · ") metaParts))
+             )
+      filterChip key label =
+        let active = activeFilter == Just key
+            href = convListHref activeSource (if active then Nothing else Just key) needle
+        in el "a" ([class_ ("quick-chip" <> if active then " selected" else "")] <> whenAttr active (aria_ "current" "true") <> [href_ href])
+             (text label)
+      content =
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text "Agent conversations")
+          ) <>
+        if not (workspaceConversationsEnabled workspace)
+          then emptyState False "Conversation indexing is disabled"
+            ( text "Enable local conversation indexing for this repository in " <>
+              el "a" [href_ "/repo#indexing"] (text "Settings → Local indexing") <>
+              text " to browse Antigravity, Codex, Claude, and T3 Code transcripts here."
+            )
+          else
+            listFilter repositoryId "/conversations" hiddenFields needle "Filter conversations by title, branch, model, or ID" <>
+            el "div" [class_ "quick-filters", aria_ "label" "Conversation filters"]
+              ( filterChip "running" "Running" <>
+                filterChip "pinned" "Pinned" <>
+                filterChip "mentioned" "With mentions" <>
+                maybeHtml activeSource (\s ->
+                  el "a" [class_ "quick-chip selected", href_ (convListHref Nothing activeFilter needle), title_ "Clear tool filter"]
+                    (text (conversationSourceLabel s <> " ×")))
+              ) <>
+            whenHtml (isJust needle || isJust activeSource || isJust activeFilter)
+              ( el "p" [class_ "result-summary"]
+                  ( text (tshow (length shown) <> if length shown == 1 then " matching conversation" else " matching conversations") <>
+                    text " · " <> el "a" [href_ "/conversations"] (text "Clear filters")
+                  )
+              ) <>
+            (if null shown
+              then if isJust needle || isJust activeSource || isJust activeFilter
+                then emptyState False "No matching conversations"
+                  (text "Try clearing your filters. " <> el "a" [href_ "/conversations"] (text "Clear filters"))
+                else emptyState False "No indexed conversations yet"
+                  ( text "Local coding-agent transcripts that touch this repository are indexed in the background. You can trigger a refresh from " <>
+                    el "a" [href_ "/repo#indexing"] (text "Settings → Local indexing") <> text "."
+                  )
+              else el "div" [class_ "conv-list"] (foldMap renderConv shown))
+  pure (html status200 (page revision repositoryId "Agent conversations" repos repo workspace (NavConversations activeSource activeFilter convStats) content))
 
 -- Render inline `code` spans inside system diagnostic copy.
 renderDiagnosticText :: Text -> Html
@@ -1689,7 +2100,7 @@ documentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLeas
 documentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId identifier = do
   revision <- pageRevision revisionRef (Just repositoryId)
   maybeDoc <- loadWebDocById database identifier
-  workspace0 <- loadWorkspace database leases refs markdown noFilters
+  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let docTexts = maybe [] (pure . wdContent) maybeDoc
   workspace <- withResolvedCommits repo workspace0 docTexts
   (backlinks, fileMentions, convMentions) <- case maybeDoc of
@@ -1710,7 +2121,7 @@ documentPage repos csrfToken repo database leases refs markdown revisionRef repo
     Just WebDocRecord {..} | reviewsEnabled ->
       loadMarginReviewsJson database ReviewTargetDoc wdId
     _ -> pure []
-  let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
+  let render status title = html status . page revision repositoryId title repos repo workspace (NavDocDetail identifier)
   pure $ case maybeDoc of
     Just WebDocRecord {wdId = docId, wdPath = path, wdTitle = title, wdContent = content, wdUpdatedAt = updated, wdRevision = docRevision} ->
       let displayTitle = if Text.null title then lastPathPart path else title
@@ -1778,8 +2189,10 @@ documentPage repos csrfToken repo database leases refs markdown revisionRef repo
 repositoryDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Response
 repositoryDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId requestedPath requestedRef requestedWorktree = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace0 <- loadWorkspace database leases refs markdown noFilters
-  let renderWith ws status title = html status . page revision repositoryId title repos repo ws NavDocuments
+  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
+  let normalizedRequest = requestedPath >>= normalizePortablePath
+      navLoc = maybe (NavDocuments Nothing) NavFileDetail normalizedRequest
+      renderWith ws status title = html status . page revision repositoryId title repos repo ws navLoc
       missing status heading message = renderWith workspace0 status heading $
         breadcrumb "/docs" "Documents" <> emptyState False heading message
       renderMarkdownDoc writable eyebrow path bannerHtml content = do
@@ -1855,7 +2268,6 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                 ) <>
               el "aside" [class_ "outline-rail", data_ "gremlin-outline" "true", aria_ "label" "On this page", boolAttr "hidden" True] mempty
             )
-      normalizedRequest = requestedPath >>= normalizePortablePath
   case normalizedRequest of
     Nothing -> pure (missing status404 "File not found"
       (text "No valid repository Markdown path was requested."))
@@ -2110,12 +2522,13 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
 commitPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
 commitPage repos repo database leases refs markdown revisionRef repositoryId rawSha = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace0 <- loadWorkspace database leases refs markdown noFilters
+  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
+  branches <- listLocalBranches repo
   let sha = Text.toLower (Text.strip rawSha)
       validSha = Text.length sha >= 7 && Text.length sha <= 40 && Text.all isHexDigit sha
-      renderWith ws status title = html status . page revision repositoryId title repos repo ws NavRecord
+      renderWith ws status title = html status . page revision repositoryId title repos repo ws (NavCommitDetail sha branches)
       notFound = renderWith workspace0 status404 "Commit not found" $
-        breadcrumb "/" "Open work" <>
+        breadcrumb "/commits" "Commits" <>
         emptyState False "Commit not found"
           (text "No source commit matching " <> el "code" [] (text rawSha) <> text " exists in this repository.")
   if not validSha
@@ -2182,7 +2595,7 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                                 )
                             )
                     pure $ renderWith workspace status200 (Text.take 10 fullSha <> " · " <> subject) $
-                      breadcrumb "/" "Open work" <>
+                      breadcrumb "/commits" "Commits" <>
                       el "header" [class_ "record-header"]
                         ( el "div" [class_ "record-title"]
                             ( el "p" [class_ "eyebrow"] (text "Git commit") <>
@@ -2235,15 +2648,18 @@ renderDiffHtml = intercalateHtml (text "\n") . map styleLine . Text.lines
 documentsPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 documentsPage repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases refs markdown noFilters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   let needle = filterQuery (requestFilters request)
+      activeScope = mfilter (`elem` ["memory", "repo"]) (Text.strip <$> queryText "scope" request)
       matches doc = case needle of
         Nothing -> True
         Just value ->
           Text.toLower value `Text.isInfixOf` Text.toLower (wdsPath doc <> " " <> wdsTitle doc)
       memory = filter matches (workspaceDocuments workspace)
       files = filter matches (repositoryMarkdownRows (workspaceRepositoryMarkdown workspace))
-      total = length memory + length files
+      showMemory = activeScope /= Just "repo"
+      showRepo = activeScope /= Just "memory"
+      total = (if showMemory then length memory else 0) + (if showRepo then length files else 0)
       section heading note rows route =
         let expandDefault = isJust needle || length rows <= 40
             controls = whenHtml (length rows > 1) $
@@ -2260,7 +2676,13 @@ documentsPage repos repo database leases refs markdown revisionRef repositoryId 
                el "p" [class_ "section-note"] (text note) <>
                documentTree expandDefault route rows
              )
-      title = "Documents" <> maybe "" (\value -> " matching “" <> value <> "”") needle
+      baseTitle = case activeScope of
+        Just "memory" -> "Project memory"
+        Just "repo" -> "Repository Markdown"
+        _ -> "Documents"
+      title = baseTitle <> maybe "" (\value -> " matching “" <> value <> "”") needle
+      hiddenFields = [("scope", s) | Just s <- [activeScope]]
+      clearHref = maybe "/docs" (\s -> "/docs?scope=" <> urlComponent s) activeScope
       content =
         el "div" [class_ "workspace-heading workspace-heading-row"]
           ( el "div" []
@@ -2269,24 +2691,24 @@ documentsPage repos repo database leases refs markdown revisionRef repositoryId 
               ) <>
             el "a" [class_ "btn-primary new-doc-btn", href_ "/docs/new"] (text "+ New doc")
           ) <>
-        listFilter repositoryId "/docs" [] needle "Filter by title or path" <>
+        listFilter repositoryId "/docs" hiddenFields needle "Filter by title or path" <>
         maybeHtml needle (const $
           el "p" [class_ "result-summary"]
             ( text (tshow total <> if total == 1 then " matching document" else " matching documents") <>
-              text " · " <> el "a" [href_ "/docs"] (text "Clear filter")
+              text " · " <> el "a" [href_ clearHref] (text "Clear filter")
             )) <>
         (if isJust needle && total == 0
           then emptyState False "No matching documents"
-            (text "Try part of a title or path. " <> el "a" [href_ "/docs"] (text "Clear filter"))
-          else section "Project memory" "Markdown documents stored in Gremlin." memory "/doc/" <>
-            section "Repository Markdown" "Tracked and unignored Markdown files in this checkout."
-              files "/file?path=")
-  pure (html status200 (page revision repositoryId title repos repo workspace NavDocuments content))
+            (text "Try part of a title or path. " <> el "a" [href_ clearHref] (text "Clear filter"))
+          else whenHtml showMemory (section "Project memory" "Markdown documents stored in Gremlin." memory "/doc/") <>
+            whenHtml showRepo (section "Repository Markdown" "Tracked and unignored Markdown files in this checkout."
+              files "/file?path="))
+  pure (html status200 (page revision repositoryId title repos repo workspace (NavDocuments activeScope) content))
 
 notFoundPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
 notFoundPage repos repo database leases refs markdown revisionRef repositoryId = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace <- loadWorkspace database leases refs markdown noFilters
+  workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   pure $ html status404 $ page revision repositoryId "Page not found" repos repo workspace NavRecord $
     breadcrumb "/" "Open work" <>
     emptyState False "Page not found" (text "This address is not part of the Gremlin workspace.")
@@ -2307,6 +2729,10 @@ data Workspace = Workspace
   , workspaceTotalIssues :: !Int
   , workspaceArchivedIssues :: !Int
   , workspaceBacklogIssues :: !Int
+  , workspaceSecretCount :: !Int
+  , workspaceHasCommits :: !Bool
+  , workspaceConversationsEnabled :: !Bool
+  , workspaceConversationCount :: !Int
   , workspaceConfig :: !RepoConfig
   , workspaceHealthGraph :: !HealthGraph
   , workspaceHealthReport :: !HealthReport
@@ -2316,10 +2742,16 @@ data Workspace = Workspace
   }
 
 -- Navigation counts honor the dashboard's filters so they match its listing.
-loadWorkspace :: Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
-loadWorkspace database leases refs repositoryMarkdown filters = do
+loadWorkspace :: Repository -> Text -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
+loadWorkspace repo repositoryId database leases refs repositoryMarkdown filters = do
   WebWorkspaceBase {..} <- loadWebWorkspaceBase database
   cfg <- loadRepoConfig database
+  hasCommits <- repoHasCommits repo
+  convCfg <- loadConversationConfig
+  let convsEnabled = isRepoConversationsEnabled convCfg repositoryId
+  convCount <- if convsEnabled
+    then cisTotalConversations <$> loadConversationStats Nothing repositoryId
+    else pure 0
   let totalLeaseRefs = length (filter (("refs/gremlin/leases/" `Text.isPrefixOf`) . fst) refs)
   graph <- loadHealthGraphWithLeases database leases totalLeaseRefs
   let report = analyzeHealth cfg graph
@@ -2404,6 +2836,10 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
     , workspaceTotalIssues = totalCount
     , workspaceArchivedIssues = archivedCount
     , workspaceBacklogIssues = backlogCount
+    , workspaceSecretCount = wwbSecretCount
+    , workspaceHasCommits = hasCommits
+    , workspaceConversationsEnabled = convsEnabled
+    , workspaceConversationCount = convCount
     , workspaceConfig = cfg
     , workspaceHealthGraph = graph
     , workspaceHealthReport = report
@@ -2575,10 +3011,11 @@ conversationPage
   -> IORef Revisions -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Bool -> IO Response
 conversationPage repos repo database leases refs markdown revisionRef repositoryId rawRoute maybeTType maybeTId maybeLaunched showAll = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  workspace0 <- loadWorkspace database leases refs markdown noFilters
-  let renderWith ws status title = html status . page revision repositoryId title repos repo ws NavRecord
-      (srcPart, restPart) = Text.breakOn "/" rawRoute
+  workspace0 <- loadWorkspace repo repositoryId database leases refs markdown noFilters
+  convStats <- loadConversationStats Nothing repositoryId
+  let (srcPart, restPart) = Text.breakOn "/" rawRoute
       convIdPart = Text.drop 1 restPart
+      renderWith ws status title = html status . page revision repositoryId title repos repo ws (NavConversationDetail convIdPart convStats)
       maybeTarget = case (maybeTType, maybeTId) of
         (Just tt, Just tid) | not (Text.null tt) && not (Text.null tid) -> Just (tt, tid)
         _ -> Nothing
@@ -2586,7 +3023,7 @@ conversationPage repos repo database leases refs markdown revisionRef repository
         Just ("issue", iid) -> breadcrumb ("/issue/" <> urlComponent iid) ("Issue " <> Text.take 8 iid)
         Just ("doc", did) -> breadcrumb ("/doc/" <> urlComponent did) ("Document " <> Text.take 8 did)
         Just ("commit", sha) -> breadcrumb ("/commit/" <> urlComponent sha) ("Commit " <> Text.take 10 sha)
-        _ -> breadcrumb "/" "Open work"
+        _ -> breadcrumb "/conversations" "Agent conversations"
   if Text.null srcPart || Text.null convIdPart
     then pure $ renderWith workspace0 status404 "Conversation not found" $
       backBreadcrumb <> emptyState False "Conversation not found" (text "No valid conversation route was requested.")
@@ -2800,7 +3237,8 @@ page revision repositoryId title repos repo workspace location content =
           voidEl "input" [type_ "checkbox", id_ "nav-toggle", class_ "nav-toggle", aria_ "hidden" "true", attr "tabindex" "-1"] <>
           topbar repos repo <>
           el "div" [class_ "app-layout"]
-            ( sidebar workspace location <>
+            ( navRail workspace location <>
+              sidebar workspace location <>
               el "main" [id_ "main", class_ "workspace"] content
             ) <>
           keyboardHelpDialog <>
@@ -2900,32 +3338,146 @@ repositorySwitcher repos current =
          )
 
 
+railIcon :: Html -> Html
+railIcon inner =
+  el "svg"
+    [ attr "viewBox" "0 0 20 20"
+    , attr "width" "18"
+    , attr "height" "18"
+    , attr "fill" "none"
+    , attr "stroke" "currentColor"
+    , attr "stroke-width" "1.65"
+    , attr "stroke-linecap" "round"
+    , attr "stroke-linejoin" "round"
+    , aria_ "hidden" "true"
+    ]
+    inner
+
+iconIssues, iconDocuments, iconSecrets, iconCommits, iconConversations, iconSettings :: Html
+iconIssues = railIcon $
+  el "circle" [attr "cx" "10", attr "cy" "10", attr "r" "7.25"] mempty <>
+  el "circle" [attr "cx" "10", attr "cy" "10", attr "r" "2.2", attr "fill" "currentColor", attr "stroke" "none"] mempty
+iconDocuments = railIcon $
+  el "path" [attr "d" "M5.5 2.75h6.5l3.5 3.5v11a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-13.5a1 1 0 0 1 1-1z"] mempty <>
+  el "path" [attr "d" "M12 2.75v3.5h3.5"] mempty <>
+  el "path" [attr "d" "M7.5 10h5"] mempty <>
+  el "path" [attr "d" "M7.5 13h5"] mempty
+iconSecrets = railIcon $
+  el "rect" [attr "x" "4.25", attr "y" "9", attr "width" "11.5", attr "height" "8.25", attr "rx" "1.8"] mempty <>
+  el "path" [attr "d" "M6.75 9V6.5a3.25 3.25 0 0 1 6.5 0V9"] mempty <>
+  el "circle" [attr "cx" "10", attr "cy" "13.1", attr "r" "1.1", attr "fill" "currentColor", attr "stroke" "none"] mempty
+iconCommits = railIcon $
+  el "circle" [attr "cx" "10", attr "cy" "10", attr "r" "3.1"] mempty <>
+  el "path" [attr "d" "M2.25 10h4.65"] mempty <>
+  el "path" [attr "d" "M13.1 10h4.65"] mempty
+iconConversations = railIcon $
+  el "path" [attr "d" "M4.25 4.25h11.5a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5H9l-3.75 3v-3H4.25a1.5 1.5 0 0 1-1.5-1.5v-7a1.5 1.5 0 0 1 1.5-1.5z"] mempty <>
+  el "path" [attr "d" "M6.75 8h6.5"] mempty <>
+  el "path" [attr "d" "M6.75 10.75h4"] mempty
+iconSettings = railIcon $
+  el "circle" [attr "cx" "10", attr "cy" "10", attr "r" "2.7"] mempty <>
+  el "path" [attr "d" "M10 2.5v1.9M10 15.6v1.9M2.5 10h1.9M15.6 10h1.9M4.7 4.7l1.35 1.35M13.95 13.95l1.35 1.35M15.3 4.7l-1.35 1.35M6.05 13.95l-1.35 1.35"] mempty
+
+navRail :: Workspace -> NavLocation -> Html
+navRail workspace location =
+  el "nav" [class_ "nav-rail", id_ "nav-rail", aria_ "label" "Workspace sections"]
+    ( el "div" [class_ "rail-group"]
+        ( railBtn PillarIssues "/" "Issues" issuesTooltip iconIssues issueAlertDot <>
+          railBtn PillarDocuments "/docs" "Documents" docsTooltip iconDocuments mempty <>
+          railBtn PillarSecrets "/secrets" "Secrets" secretsTooltip iconSecrets mempty
+        ) <>
+      whenHtml (showCommits || showConvs)
+        ( el "div" [class_ "rail-divider", role_ "separator"] mempty <>
+          el "div" [class_ "rail-group", aria_ "label" "Indexed context"]
+            ( whenHtml showCommits (railBtn PillarCommits "/commits" "Commits" "Commits (Git history)" iconCommits mempty) <>
+              whenHtml showConvs (railBtn PillarConversations "/conversations" "Conversations" convsTooltip iconConversations mempty)
+            )
+        ) <>
+      el "div" [class_ "rail-group rail-bottom"]
+        ( railBtn PillarSettings "/repo" "Settings" "Settings & trust" iconSettings mempty )
+    )
+ where
+  activePillar = navPillar location
+  summary = reportSummary (workspaceHealthReport workspace)
+  decisionCount = summaryDecisionsWaitingOnUser summary
+  totalDocs = length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace)
+  showCommits = workspaceHasCommits workspace || activePillar == PillarCommits
+  showConvs = workspaceConversationsEnabled workspace || activePillar == PillarConversations
+  issuesTooltip = "Issues (" <> tshow (workspaceOpenIssues workspace) <> " open" <>
+    (if decisionCount > 0 then ", " <> tshow decisionCount <> " waiting" else "") <> ")"
+  docsTooltip = "Documents (" <> tshow totalDocs <> ")"
+  secretsTooltip = "Secrets (" <> tshow (workspaceSecretCount workspace) <> ")"
+  convsTooltip = "Agent conversations (" <> tshow (workspaceConversationCount workspace) <> ")"
+  issueAlertDot
+    | summaryErrors summary > 0 = el "span" [class_ "rail-dot rail-dot-error", aria_ "hidden" "true"] mempty
+    | decisionCount > 0 || summaryWarnings summary > 0 = el "span" [class_ "rail-dot rail-dot-warn", aria_ "hidden" "true"] mempty
+    | otherwise = mempty
+  railBtn pillar href label tip icon dot =
+    let isActive = activePillar == pillar
+    in el "a"
+         ( [class_ "rail-btn", href_ href, title_ tip, aria_ "label" tip] <>
+           whenAttr isActive (aria_ "current" "page")
+         )
+         ( icon <>
+           dot <>
+           el "span" [class_ "rail-label"] (text label)
+         )
+
 sidebar :: Workspace -> NavLocation -> Html
 sidebar workspace location =
-  el "aside" [class_ "sidebar", id_ "sidebar", aria_ "label" "Repository navigation"]
-    ( el "nav" [class_ "primary-nav", aria_ "label" "Views"]
-        ( navLink (NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (tshow (workspaceOpenIssues workspace)) "" <>
-          navLink NavDecisions "/decisions" "Decisions" (tshow decisionCount) (if decisionCount > 0 then " nav-badge-warn" else "") <>
-          navLink (NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (tshow (workspaceBacklogIssues workspace)) "" <>
-          navLink (NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (tshow (workspaceTotalIssues workspace)) "" <>
-          navLink (NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (tshow (workspaceArchivedIssues workspace)) "" <>
-          navLink NavHealth "/health" "Health" healthBadgeText healthBadgeClass <>
-          navLink NavDocuments "/docs" "Documents"
-            (tshow (length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace))) "" <>
-          navLink NavRepo "/repo" "Repo & trust" "" ""
+  el "aside" [class_ "sidebar", id_ "sidebar", aria_ "label" "Repository navigation"] $
+    case navPillar location of
+      PillarIssues -> issuesSidebar workspace location
+      PillarDocuments -> documentsSidebar workspace location
+      PillarSecrets -> secretsSidebar location
+      PillarCommits -> commitsSidebar location
+      PillarConversations -> conversationsSidebar workspace location
+      PillarSettings -> settingsSidebar location
+
+sidebarHeader :: Text -> Maybe (Text, Text) -> Html
+sidebarHeader heading maybeAction =
+  el "div" [class_ "sidebar-header"]
+    ( el "span" [class_ "sidebar-pillar-title"] (text heading) <>
+      maybeHtml maybeAction (\(href, tip) ->
+        el "a" [class_ "sidebar-action-btn", href_ href, title_ tip, aria_ "label" tip] (text "+"))
+    )
+
+sidebarLink :: Bool -> Text -> Text -> Text -> Text -> Html
+sidebarLink isCurrent href label badgeText badgeClass =
+  el "a" ([class_ "nav-link", href_ href] <> whenAttr isCurrent (aria_ "current" "page"))
+    ( el "span" [] (text label) <>
+      whenHtml (not (Text.null badgeText))
+        (el "b" (whenAttr (not (Text.null (Text.strip badgeClass))) (class_ (Text.strip badgeClass))) (text badgeText))
+    )
+
+issuesSidebar :: Workspace -> NavLocation -> Html
+issuesSidebar workspace location =
+  sidebarHeader "Issues" (Just ("/new", "New issue")) <>
+  el "nav" [class_ "primary-nav", aria_ "label" "Views"]
+    ( sidebarLink (location == NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (tshow (workspaceOpenIssues workspace)) "" <>
+      sidebarLink (location == NavDecisions) "/decisions" "Decisions" (tshow decisionCount)
+        (if decisionCount > 0 then "nav-badge-warn" else "nav-badge-zero") <>
+      sidebarLink (location == NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (tshow (workspaceBacklogIssues workspace))
+        (if workspaceBacklogIssues workspace == 0 then "nav-badge-zero" else "") <>
+      sidebarLink (location == NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (tshow (workspaceTotalIssues workspace)) "" <>
+      sidebarLink (location == NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (tshow (workspaceArchivedIssues workspace))
+        (if workspaceArchivedIssues workspace == 0 then "nav-badge-zero" else "") <>
+      sidebarLink (location == NavHealth) "/health" "Health" healthBadgeText healthBadgeClass
+    ) <>
+  (if null (workspaceClaims workspace)
+    then el "div" [class_ "side-section side-quiet-row"]
+           (el "h2" [] (text "Active claims") <> el "span" [class_ "nav-badge-zero"] (text "0"))
+    else el "section" [class_ "side-section claims"]
+           ( el "div" [class_ "side-heading"]
+               (el "h2" [] (text "Active claims") <> el "span" [] (ttext (length (workspaceClaims workspace)))) <>
+             compactClaims workspace
+           )) <>
+  el "section" [class_ "side-section"]
+    ( el "div" [class_ "side-heading"]
+        ( el "h2" [] (text "Open work by tag") <>
+          maybeHtml (filterTag filters) (const (el "a" [href_ (issuesHref OpenIssues filters {filterTag = Nothing})] (text "clear")))
         ) <>
-      el "section" [class_ "side-section claims"]
-        ( el "div" [class_ "side-heading"]
-            (el "h2" [] (text "Active claims") <> el "span" [] (ttext (length (workspaceClaims workspace)))) <>
-          compactClaims workspace
-        ) <>
-      el "section" [class_ "side-section"]
-        ( el "div" [class_ "side-heading"]
-            ( el "h2" [] (text "Open work by tag") <>
-              maybeHtml (filterTag filters) (const (el "a" [href_ (issuesHref OpenIssues filters {filterTag = Nothing})] (text "clear")))
-            ) <>
-          tagCloud OpenIssues filters (workspaceTagCounts workspace)
-        )
+      tagCloud OpenIssues filters (workspaceTagCounts workspace)
     )
  where
   filters = workspaceFilters workspace
@@ -2934,14 +3486,143 @@ sidebar workspace location =
   healthIssuesCount = summaryErrors summary + summaryWarnings summary
   healthBadgeText = if healthIssuesCount == 0 then "✓" else tshow healthIssuesCount
   healthBadgeClass
-    | summaryErrors summary > 0 = " nav-badge-error"
-    | summaryWarnings summary > 0 = " nav-badge-warn"
-    | otherwise = " nav-badge-ok"
-  navLink target href label badgeText badgeClass =
-    el "a" ([class_ "nav-link", href_ href] <> whenAttr (location == target) (aria_ "current" "page"))
-      ( el "span" [] (text label) <>
-        whenHtml (not (Text.null badgeText)) (el "b" [class_ (Text.strip badgeClass)] (text badgeText))
-      )
+    | summaryErrors summary > 0 = "nav-badge-error"
+    | summaryWarnings summary > 0 = "nav-badge-warn"
+    | otherwise = "nav-badge-ok"
+
+documentsSidebar :: Workspace -> NavLocation -> Html
+documentsSidebar workspace location =
+  let memDocs = workspaceDocuments workspace
+      repoFiles = repositoryMarkdownRows (workspaceRepositoryMarkdown workspace)
+      totalDocs = length memDocs + length repoFiles
+      activeDocId = case location of
+        NavDocDetail did -> Just did
+        _ -> Nothing
+      activeFilePath = case location of
+        NavFileDetail fp -> Just fp
+        _ -> Nothing
+  in sidebarHeader "Documents" (Just ("/docs/new", "New document")) <>
+     el "nav" [class_ "primary-nav", aria_ "label" "Document views"]
+       ( sidebarLink (location == NavDocuments Nothing) "/docs" "All documents" (tshow totalDocs) "" <>
+         sidebarLink (location == NavDocuments (Just "memory")) "/docs?scope=memory" "Project memory" (tshow (length memDocs))
+           (if null memDocs then "nav-badge-zero" else "") <>
+         sidebarLink (location == NavDocuments (Just "repo")) "/docs?scope=repo" "Repository .md" (tshow (length repoFiles))
+           (if null repoFiles then "nav-badge-zero" else "")
+       ) <>
+     whenHtml (not (null memDocs))
+       ( el "section" [class_ "side-section side-tree-section"]
+           ( el "div" [class_ "side-heading"]
+               (el "h2" [] (text "Project memory") <> el "span" [] (ttext (length memDocs))) <>
+             sidebarDocTree "/doc/" activeDocId (length memDocs <= 20) memDocs
+           )
+       ) <>
+     whenHtml (not (null repoFiles))
+       ( el "section" [class_ "side-section side-tree-section"]
+           ( el "div" [class_ "side-heading"]
+               (el "h2" [] (text "Repository files") <> el "span" [] (ttext (length repoFiles))) <>
+             sidebarDocTree "/file?path=" activeFilePath (length repoFiles <= 20) repoFiles
+           )
+       )
+
+secretsSidebar :: NavLocation -> Html
+secretsSidebar location =
+  let (secrets, epoch) = case location of
+        NavSecrets ss ep -> (ss, ep)
+        _ -> ([], 0)
+  in sidebarHeader "Secrets" (Just ("#add-secret", "Add secret")) <>
+     el "div" [class_ "side-meta-card"]
+       ( el "span" [] (text "XChaCha20-Poly1305") <>
+         el "strong" [] (text ("Epoch " <> tshow epoch <> " · " <> tshow (length secrets) <> " stored"))
+       ) <>
+     (if null secrets
+       then el "p" [class_ "empty compact"] (text "No secrets yet.")
+       else el "nav" [class_ "primary-nav side-secret-nav", aria_ "label" "Secret names"]
+              (foldMap (\WebSecretSummary {..} ->
+                el "a" [class_ "nav-link", href_ ("#secret-" <> urlComponent wssName)]
+                  (el "code" [] (text wssName))) secrets)) <>
+     el "div" [class_ "side-section"]
+       ( el "div" [class_ "side-heading"] (el "h2" [] (text "CLI access")) <>
+         el "p" [class_ "side-cli-tip"] (el "code" [] (text "gremlin secret get NAME"))
+       )
+
+commitsSidebar :: NavLocation -> Html
+commitsSidebar location =
+  let (activeBranch, _, branches) = case location of
+        NavCommits br m bs -> (br, m, bs)
+        NavCommitDetail _ bs -> (Nothing, False, bs)
+        _ -> (Nothing, False, [])
+      isAll = case location of
+        NavCommits Nothing False _ -> True
+        _ -> False
+      isMentioned = case location of
+        NavCommits _ True _ -> True
+        _ -> False
+  in sidebarHeader "Commits" Nothing <>
+     el "nav" [class_ "primary-nav", aria_ "label" "Commit views"]
+       ( sidebarLink isAll "/commits" "Recent commits" "" "" <>
+         sidebarLink isMentioned "/commits?mentioned=1" "Mentioned in Gremlin" "" ""
+       ) <>
+     whenHtml (not (null branches))
+       ( el "section" [class_ "side-section"]
+           ( el "div" [class_ "side-heading"]
+               (el "h2" [] (text "Local branches") <> el "span" [] (ttext (length branches))) <>
+             el "nav" [class_ "primary-nav side-branch-nav", aria_ "label" "Local branches"]
+               (foldMap (\(br, sha) ->
+                 sidebarLink (activeBranch == Just br) ("/commits?branch=" <> urlComponent br) br (Text.take 7 sha) "side-sha-badge")
+                 (take 15 branches))
+           )
+       )
+
+conversationsSidebar :: Workspace -> NavLocation -> Html
+conversationsSidebar workspace location =
+  let (activeSource, activeFilter, stats) = case location of
+        NavConversations src flt st -> (src, flt, st)
+        NavConversationDetail _ st -> (Nothing, Nothing, st)
+        _ -> (Nothing, Nothing, ConversationIndexStats 0 0 [])
+      isAll = case location of
+        NavConversations Nothing Nothing _ -> True
+        _ -> False
+  in sidebarHeader "Conversations" Nothing <>
+     el "nav" [class_ "primary-nav", aria_ "label" "Conversation views"]
+       ( sidebarLink isAll "/conversations" "All conversations" (tshow (cisTotalConversations stats))
+           (if cisTotalConversations stats == 0 then "nav-badge-zero" else "") <>
+         sidebarLink (activeFilter == Just "running") "/conversations?filter=running" "Running" "" "" <>
+         sidebarLink (activeFilter == Just "pinned") "/conversations?filter=pinned" "Pinned" "" "" <>
+         sidebarLink (activeFilter == Just "mentioned") "/conversations?filter=mentioned" "With mentions" (tshow (cisTotalMentions stats))
+           (if cisTotalMentions stats == 0 then "nav-badge-zero" else "")
+       ) <>
+     whenHtml (not (null (cisBySource stats)))
+       ( el "section" [class_ "side-section"]
+           ( el "div" [class_ "side-heading"] (el "h2" [] (text "By tool")) <>
+             el "nav" [class_ "primary-nav", aria_ "label" "Filter by tool"]
+               (foldMap (\(src, cnt) ->
+                 sidebarLink (activeSource == Just src) ("/conversations?source=" <> urlComponent src)
+                   (conversationSourceLabel src) (tshow cnt) "")
+                 (cisBySource stats))
+           )
+       ) <>
+     el "div" [class_ "side-section"]
+       ( el "a" [class_ "side-subtle-link", href_ "/repo#indexing"]
+           (text (if workspaceConversationsEnabled workspace then "Indexing settings →" else "Enable indexing →"))
+       )
+
+settingsSidebar :: NavLocation -> Html
+settingsSidebar location =
+  let (visLabel, epoch, memberCount) = case location of
+        NavSettings v e m -> (v, e, m)
+        _ -> ("Private", 0, 0)
+  in sidebarHeader "Settings" Nothing <>
+     el "div" [class_ "side-meta-card"]
+       ( el "span" [] (text (visLabel <> " repository")) <>
+         el "strong" [] (text ("Epoch " <> tshow epoch <> " · " <> tshow memberCount <> if memberCount == 1 then " identity" else " identities"))
+       ) <>
+     el "nav" [class_ "primary-nav", aria_ "label" "Settings sections"]
+       ( sidebarLink False "/repo#trust" "Trust & protocol" "" "" <>
+         sidebarLink False "/repo#indexing" "Local indexing" "" "" <>
+         sidebarLink False "/repo#refs" "Git ref inventory" "" "" <>
+         sidebarLink False "/repo#identities" "Trusted identities" (tshow memberCount) "" <>
+         sidebarLink False "/repo#config" "Repository config" "" ""
+       )
 
 issueGroups :: Workspace -> Bool -> Map.Map Text [Text] -> [WebIssueRow] -> Html
 issueGroups workspace showHeading byIssue rows =
@@ -3375,6 +4056,39 @@ renderTree expandDefault route = renderAt ""
       if Text.null title || title == name
         then el "span" [] (text name)
         else el "span" [] (text title) <> el "code" [] (text name)
+
+treeContainsId :: Maybe Text -> DocumentTree -> Bool
+treeContainsId Nothing _ = False
+treeContainsId (Just target) (DocumentTree leaf children) =
+  maybe False (\(DocumentLeaf ident _) -> ident == target) leaf ||
+  any (treeContainsId (Just target)) (Map.elems children)
+
+sidebarDocTree :: Text -> Maybe Text -> Bool -> [WebDocSummary] -> Html
+sidebarDocTree _ _ _ [] = mempty
+sidebarDocTree route activeId expandDefault rows =
+  el "nav" [class_ "sidebar-doc-tree", aria_ "label" "Document explorer"] $
+    renderAt "" (foldl insertRow (DocumentTree Nothing Map.empty) rows)
+ where
+  insertRow tree WebDocSummary {..} =
+    insertDocument (pathParts wdsPath) (DocumentLeaf wdsId wdsTitle) tree
+  renderAt prefix (DocumentTree _ children) =
+    el "ul" [] (foldMap (uncurry (renderNode prefix)) (Map.toAscList children))
+  renderNode prefix name node@(DocumentTree leaf nested)
+    | Map.null nested =
+        el "li" [class_ "side-file"] (maybe (text name) (leafLink name) leaf)
+    | otherwise =
+        let shouldOpen = expandDefault || treeContainsId activeId node
+        in el "li" [class_ "side-folder", data_ "live-key" ("side-folder:" <> route <> prefix <> name)] $
+             el "details" [boolAttr "open" shouldOpen]
+               ( el "summary" [] (el "span" [] (text name) <> el "b" [] (ttext (treeDocCount node))) <>
+                 maybeHtml leaf (\value -> el "div" [class_ "side-folder-index"] (leafLink name value)) <>
+                 renderAt (prefix <> name <> "/") (DocumentTree Nothing nested)
+               )
+  leafLink name (DocumentLeaf identifier title) =
+    let isActive = activeId == Just identifier
+        displayName = if Text.null title || title == name then name else title
+    in el "a" ([href_ (route <> urlComponent identifier), title_ name] <> whenAttr isActive (aria_ "current" "page"))
+         (text displayName)
 
 
 renderWorkspaceMarkdownAt :: Int -> Workspace -> Maybe Text -> Text -> Html

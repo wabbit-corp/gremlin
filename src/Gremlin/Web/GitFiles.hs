@@ -8,6 +8,10 @@ module Gremlin.Web.GitFiles
   , withLiveStateDatabase
   , FormFailure (..)
   , DocFormFailure (..)
+  , SecretFormFailure (..)
+  , GitCommitListItem (..)
+  , repoHasCommits
+  , listRepoCommits
   , LinkedWorktree (..)
   , GitFileHistory (..)
   , GitRefKind (..)
@@ -83,7 +87,7 @@ import Gremlin.Lease (LeaseCache, LiveLease, activeLeasesCached)
 import Gremlin.PathSafety (isRepoMarkdownPath, safeRepoMarkdown, safeRepoMarkdownInRoot)
 import Gremlin.Projection (ensureProjection)
 import Gremlin.Projection.Schema (initializeSchema)
-import Gremlin.Repository (Repository (..), gitBytes, gitText, gitTextInput, listRefTips)
+import Gremlin.Repository (Repository (..), gitBytes, gitText, gitTextInput, isInternalEventCommit, listRefTips)
 import Gremlin.Trust
   ( TrustContext
   , deriveDatabaseKey
@@ -138,6 +142,20 @@ data DocFormFailure = DocFormFailure
   , docFailureContent :: !Text
   , docFailureMessage :: !Text
   }
+
+data SecretFormFailure = SecretFormFailure
+  { secretFailureName :: !Text
+  , secretFailureDescription :: !Text
+  , secretFailureMessage :: !Text
+  }
+
+data GitCommitListItem = GitCommitListItem
+  { gciFullSha :: !Text
+  , gciAuthor :: !Text
+  , gciDate :: !Text
+  , gciSubject :: !Text
+  }
+  deriving stock (Eq, Show)
 
 
 data WatchedRepo = WatchedRepo
@@ -410,6 +428,30 @@ listLocalBranches repo = do
       , [branch, sha] <- [Text.splitOn "\t" line]
       , not (Text.null branch)
       ]
+
+repoHasCommits :: Repository -> IO Bool
+repoHasCommits repo = do
+  res <- tryGitOrIO (gitText repo ["rev-parse", "--verify", "--quiet", "HEAD"])
+  pure (either (const False) (not . Text.null . Text.strip) res)
+
+listRepoCommits :: Repository -> Maybe Text -> Int -> IO [GitCommitListItem]
+listRepoCommits repo maybeBranch limit = do
+  let refArg = case maybeBranch of
+        Just branch | not (Text.null branch) -> ["refs/heads/" <> Text.unpack branch]
+        _ -> ["HEAD"]
+      fetchLimit = max 1 (min 500 (limit * 2))
+  res <- tryGitOrIO $ gitText repo
+    (["log", "-n", show fetchLimit, "--format=%H%x09%an%x09%ae%x09%aI%x09%s"] <> refArg)
+  pure $ case res of
+    Left _ -> []
+    Right out ->
+      take limit
+        [ GitCommitListItem sha author date subject
+        | line <- Text.lines out
+        , [sha, author, email, date, subject] <- [Text.splitOn "\t" line]
+        , Text.length sha == 40
+        , not (isInternalEventCommit email subject)
+        ]
 
 findPathInLocalBranches :: Repository -> Text -> IO [(Text, Text)]
 findPathInLocalBranches repo normPath = do

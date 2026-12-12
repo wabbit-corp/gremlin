@@ -76,6 +76,9 @@ data RepoRoute
   | PostRepoIndexing
   | PostRepoReindex
   | PostCreateDoc
+  | PostSecretSet
+  | PostSecretRemove
+  | PostApiSecretReveal
   | PostApiDocSave !Text
   | PostApiFileSave
   | PostApiFileUploadImage
@@ -92,6 +95,9 @@ data RepoRoute
   | GetDecisions
   | GetHealth
   | GetRepo
+  | GetSecrets
+  | GetCommits
+  | GetConversations
   | GetDocs
   | GetFile
   | GetApiPreview
@@ -149,6 +155,9 @@ parseRepoRoute method segs
       ["repo", "indexing"] -> PostRepoIndexing
       ["repo", "reindex"] -> PostRepoReindex
       ["docs"] -> PostCreateDoc
+      ["secrets"] -> PostSecretSet
+      ["secrets", "remove"] -> PostSecretRemove
+      ["api", "secret", "reveal"] -> PostApiSecretReveal
       ["api", "doc", did] | not (Text.null did) -> PostApiDocSave did
       ["api", "file"] -> PostApiFileSave
       ["api", "file", "upload-image"] -> PostApiFileUploadImage
@@ -168,6 +177,10 @@ parseRepoRoute method segs
       ["decisions"] -> GetDecisions
       ["health"] -> GetHealth
       ["repo"] -> GetRepo
+      ["settings"] -> GetRepo
+      ["secrets"] -> GetSecrets
+      ["commits"] -> GetCommits
+      ["conversations"] -> GetConversations
       ["docs"] -> GetDocs
       ["file"] -> GetFile
       ["api", "preview"] -> GetApiPreview

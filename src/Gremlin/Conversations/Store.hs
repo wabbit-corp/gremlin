@@ -22,6 +22,8 @@ module Gremlin.Conversations.Store
   , loadConversationDetailFocused
   , loadConversationDetailFocusedWithConfig
   , loadConversationStats
+  , listRepoConversations
+  , listRepoConversationsWithConfig
   , clearRepoConversationIndex
   , findFirstLineContaining
   , forgetConversation
@@ -790,6 +792,73 @@ loadConversationStats maybeIdxPath repoId = do
             [[c]] -> fromIntegral (sqlInt c)
             _ -> 0
       pure (ConversationIndexStats totalConvs totalMentions bySrc)
+
+listRepoConversations :: Maybe FilePath -> Text -> IO [ConversationSummary]
+listRepoConversations maybeIdxPath repoId = do
+  cfg <- loadConversationConfig
+  listRepoConversationsWithConfig cfg maybeIdxPath repoId
+
+listRepoConversationsWithConfig :: ConversationConfig -> Maybe FilePath -> Text -> IO [ConversationSummary]
+listRepoConversationsWithConfig cfg maybeIdxPath repoId = do
+  let sources = enabledConversationSources cfg repoId
+  dbPath <- maybe conversationsIndexPath pure maybeIdxPath
+  exists <- doesFileExist dbPath
+  if null sources || not exists
+    then pure []
+    else withCurrentConversationIndex dbPath [] $ \idxDb -> do
+      rows <- query idxDb
+        ("SELECT c.source,c.conv_id,c.title,c.status,c.archived,c.pinned," <>
+         "c.created_at,c.last_messaged_at,c.git_branch,c.model," <>
+         "COALESCE((SELECT SUM(m.mention_count) FROM conversation_mentions m " <>
+         "  WHERE m.repo_id=c.repo_id AND m.source=c.source AND " <>
+         "  (m.conv_id=c.conv_id OR m.conv_id IN (SELECT sc.conv_id FROM conversations sc WHERE sc.repo_id=c.repo_id AND sc.source=c.source AND sc.parent_conv_id=c.conv_id AND sc.is_subagent=1))), 0)," <>
+         "(SELECT COUNT(*) FROM conversations sc WHERE sc.repo_id=c.repo_id AND sc.source=c.source AND sc.spawn_parent_conv_id=c.conv_id AND sc.is_subagent=1 AND sc.status<>'deleted') " <>
+         "FROM conversations c " <>
+         "WHERE c.repo_id=? AND c.status<>'deleted' AND c.is_subagent=0 " <>
+         "AND c.source IN (" <> Text.intercalate "," (map (const "?") sources) <> ") " <>
+         "ORDER BY c.archived ASC, CASE WHEN c.status='running' THEN 0 ELSE 1 END, c.pinned DESC, COALESCE(c.last_messaged_at, c.created_at, '') DESC LIMIT 200")
+        (map SqlText (repoId : sources))
+      envRows <- query idxDb "SELECT value FROM meta WHERE key='t3_environment_id' LIMIT 1" []
+      let mT3EnvId = case envRows of
+            [[SqlText eid]] -> nonEmptyText eid
+            _ -> Nothing
+      linkRows <- query idxDb
+        ("SELECT conv_id,provider_source,provider_conv_id FROM conversations " <>
+         "WHERE repo_id=? AND source='t3' AND provider_source IS NOT NULL AND provider_conv_id IS NOT NULL AND status<>'deleted'")
+        [SqlText repoId]
+      let t3ToProv = Map.fromList
+            [ (t3Cid, (pSrc, pCid))
+            | [SqlText t3Cid, SqlText pSrc, SqlText pCid] <- linkRows
+            , not (Text.null pSrc) && not (Text.null pCid)
+            ]
+          provToT3 = Map.fromList
+            [ ((pSrc, pCid), t3Cid)
+            | (t3Cid, (pSrc, pCid)) <- Map.toList t3ToProv
+            ]
+          toSummary [SqlText src, SqlText cid, SqlText title, SqlText st, arch, pin, cr, lm, br, mdl, mentions, subagents] =
+            let (mProv, mT3) = case src of
+                  "t3" -> (Map.lookup cid t3ToProv, Just cid)
+                  _ -> (Nothing, Map.lookup (src, cid) provToT3)
+                links = appLinksFor mT3EnvId src cid mProv mT3
+                resume = resumeCmdFor src cid `orElseMaybe` (mProv >>= uncurry resumeCmdFor)
+            in Just ConversationSummary
+                 { csSource = src
+                 , csConvId = cid
+                 , csTitle = title
+                 , csStatus = st
+                 , csArchived = sqlInt arch /= 0
+                 , csPinned = sqlInt pin /= 0
+                 , csCreatedAt = nonEmptySqlText cr
+                 , csLastMessagedAt = nonEmptySqlText lm
+                 , csGitBranch = nonEmptySqlText br
+                 , csModel = nonEmptySqlText mdl
+                 , csMentionCount = fromIntegral (sqlInt mentions)
+                 , csSubagentCount = fromIntegral (sqlInt subagents)
+                 , csAppLinks = links
+                 , csResumeCommand = resume
+                 }
+          toSummary _ = Nothing
+      pure (catMaybes (map toSummary rows))
 
 clearRepoConversationIndex :: Maybe FilePath -> Text -> IO ()
 clearRepoConversationIndex maybeIdxPath repoId = do

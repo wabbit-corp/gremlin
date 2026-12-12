@@ -10,6 +10,9 @@ module Gremlin.Web.Api
   , loadMarginReviewsJson
   , createIssueWebMutation
   , createDocumentWebMutation
+  , setSecretWebMutation
+  , removeSecretWebMutation
+  , revealSecretApi
   , issueWebMutation
   , getDocumentApi
   , saveDocumentApi
@@ -63,11 +66,19 @@ import Gremlin.Commands
   , cmdReopenReview
   , cmdReplyReview
   , cmdResolveReview
+  , cmdRemoveSecret
   , cmdSaveDoc
   , cmdSaveIssueBody
+  , cmdSetSecret
   )
 import Gremlin.Config (configReviewsEnabled, loadRepoConfig)
-import Gremlin.Crypto (randomBytes, sha256)
+import Gremlin.Crypto
+  ( AssociatedData (..)
+  , aeadDecrypt
+  , mkAeadNonce
+  , randomBytes
+  , sha256
+  )
 import Gremlin.Database (Database)
 import Gremlin.Event
   ( DocAddPayload (..)
@@ -79,7 +90,7 @@ import Gremlin.Event
   , dataEventId
   , dataEventPayload
   )
-import Gremlin.Identity (encodeBase64Url)
+import Gremlin.Identity (decodeBase64Url, encodeBase64Url)
 import Gremlin.Lease (LiveLease, liveLeaseAgentId, liveLeaseIssue)
 import Gremlin.PathSafety (ensureSafeSubdirectory, isRepoMarkdownPath)
 import Gremlin.Projection (loadVerifiedEvents, newEntityId)
@@ -97,6 +108,7 @@ import Gremlin.Query
   , WebIssuePreviewActive (..)
   , WebSearchIssueRow (..)
   , WebSearchTagHit (..)
+  , WebSecretCipher (..)
   , WebTagPreview (..)
   , loadMarginReviews
   , loadWebBacklinkCandidates
@@ -112,12 +124,13 @@ import Gremlin.Query
   , loadWebSearchDocCandidates
   , loadWebSearchIssueCandidates
   , loadWebSearchTags
+  , loadWebSecretCipher
   , loadWebTagPreview
   , marginReviewToJson
   )
 import Gremlin.Repository (Repository (..), gitText, isInternalEventCommit)
-import Gremlin.Trust (TrustContext)
-import Gremlin.Types (ReviewTargetKind (..), parseReviewTargetKind)
+import Gremlin.Trust (TrustContext, deriveSecretKey, trustContextState, trustStateRepository)
+import Gremlin.Types (ErrorCode (ErrTrust), ReviewTargetKind (..), parseReviewTargetKind, throwGremlinError)
 import Gremlin.Watch (invalidateRepositoryWatch)
 import Gremlin.Web.Daemon (constantTimeEquals)
 import Gremlin.Web.GitFiles
@@ -290,6 +303,17 @@ instance FromJSON ImageUploadRequest where
       <*> obj .: "data_base64"
 
 
+data SecretRevealRequest = SecretRevealRequest
+  { secretRevealCsrf :: !Text
+  , secretRevealName :: !Text
+  }
+
+instance FromJSON SecretRevealRequest where
+  parseJSON = withObject "SecretRevealRequest" $ \obj ->
+    SecretRevealRequest
+      <$> obj .: "csrf"
+      <*> obj .: "name"
+
 createIssueWebMutation :: WatchedRepo -> Text -> Request ->
   IO (Either (Status, FormFailure) Text)
 createIssueWebMutation selected csrfToken request = do
@@ -331,6 +355,84 @@ createIssueWebMutation selected csrfToken request = do
           case applied of
             Left (st, errMsg) -> failure st errMsg
             Right (identifier, _) -> pure (Right identifier)
+
+setSecretWebMutation :: WatchedRepo -> Text -> Request -> IO (Either (Status, SecretFormFailure) Text)
+setSecretWebMutation selected csrfToken request = do
+  formRes <- decodeBoundedFormLimit (256 * 1024) request
+  case formRes of
+    Left st -> pure (Left (st, SecretFormFailure "" "" "Secret values are limited to 256 KiB."))
+    Right fields -> do
+      let secretName = Text.strip (fromMaybe "" (formField "name" fields))
+          secretDesc = Text.strip (fromMaybe "" (formField "description" fields))
+          secretVal = fromMaybe "" (formField "value" fields)
+          suppliedCsrf = formField "csrf" fields
+          failure status msg = pure (Left (status, SecretFormFailure secretName secretDesc msg))
+      if not (verifyCsrf csrfToken suppliedCsrf)
+        then failure status403 "This form was out of date. Reload and try again."
+        else do
+          let mDesc = if Text.null secretDesc then Nothing else Just secretDesc
+          applied <- tryDomain (cmdSetSecret webLockTimeoutSeconds (watchedRepository selected)
+            (watchedIdentity selected) Nothing secretName mDesc (Text.encodeUtf8 secretVal))
+          case applied of
+            Left (st, errMsg) -> failure st errMsg
+            Right _ -> pure (Right secretName)
+
+removeSecretWebMutation :: WatchedRepo -> Text -> Request -> IO (Either (Status, SecretFormFailure) Text)
+removeSecretWebMutation selected csrfToken request = do
+  formRes <- decodeBoundedFormLimit 16384 request
+  case formRes of
+    Left st -> pure (Left (st, SecretFormFailure "" "" "Form payload too large."))
+    Right fields -> do
+      let secretName = Text.strip (fromMaybe "" (formField "name" fields))
+          suppliedCsrf = formField "csrf" fields
+          failure status msg = pure (Left (status, SecretFormFailure secretName "" msg))
+      if not (verifyCsrf csrfToken suppliedCsrf)
+        then failure status403 "This form was out of date. Reload and try again."
+        else do
+          applied <- tryDomain (cmdRemoveSecret webLockTimeoutSeconds (watchedRepository selected)
+            (watchedIdentity selected) Nothing secretName)
+          case applied of
+            Left (st, errMsg) -> failure st errMsg
+            Right () -> pure (Right secretName)
+
+revealSecretApi :: TrustContext -> Database -> Text -> Request -> IO Response
+revealSecretApi context database csrfToken request = do
+  decoded <- decodeBoundedJsonLimit 16384 request
+  case decoded of
+    Left (st, msg) -> pure (jsonResponse st (object ["error" .= msg]))
+    Right SecretRevealRequest {..}
+      | not (verifyCsrf csrfToken (Just secretRevealCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date CSRF token; reload and try again." :: Text)]))
+      | otherwise -> do
+          let name = Text.strip secretRevealName
+          maybeCipher <- loadWebSecretCipher database name
+          case maybeCipher of
+            Nothing -> pure (jsonResponse status404 (object ["error" .= ("Unknown secret: " <> name)]))
+            Just WebSecretCipher {..} -> do
+              decrypted <- tryDomain $ do
+                nonce <- either (throwGremlinError ErrTrust . ("Invalid secret nonce: " <>) . Text.pack) pure (decodeBase64Url wscNonce >>= mkAeadNonce)
+                cipherBytes <- either (throwGremlinError ErrTrust . ("Invalid secret ciphertext: " <>) . Text.pack) pure (decodeBase64Url wscCiphertext)
+                key <- deriveSecretKey context wscEpoch
+                let associated = AssociatedData (Text.encodeUtf8 (trustStateRepository (trustContextState context) <> "\NUL" <> wscName))
+                maybePlain <- aeadDecrypt key nonce associated cipherBytes
+                case maybePlain of
+                  Nothing -> throwGremlinError ErrTrust "Secret authentication failed."
+                  Just plainBytes -> pure plainBytes
+              case decrypted of
+                Left (st, errMsg) -> pure (jsonResponse st (object ["error" .= errMsg]))
+                Right plainBytes -> case Text.decodeUtf8' plainBytes of
+                  Right plainText -> pure $ jsonResponse status200 (object
+                    [ "name" .= wscName
+                    , "value" .= plainText
+                    , "epoch" .= wscEpoch
+                    , "encoding" .= ("utf-8" :: Text)
+                    ])
+                  Left _ -> pure $ jsonResponse status200 (object
+                    [ "name" .= wscName
+                    , "value" .= encodeBase64Url plainBytes
+                    , "epoch" .= wscEpoch
+                    , "encoding" .= ("base64url" :: Text)
+                    ])
 
 createDocumentWebMutation :: WatchedRepo -> Text -> Request ->
   IO (Either (Status, DocFormFailure) Text)
