@@ -81,8 +81,11 @@ library gremlin-internal
       Gremlin.Types
       Gremlin.Watch
       Gremlin.Web
+      Gremlin.Web.Api
       Gremlin.Web.Daemon
+      Gremlin.Web.GitFiles
       Gremlin.Web.Markdown
+      Gremlin.Web.Pages
       Gremlin.Web.Routes
       Gremlin.WebAssets
   build-depends:
