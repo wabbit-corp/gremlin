@@ -3026,3 +3026,291 @@ body.is-zen-mode .ged-footer {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Margin Reviews (Anchored Resolvable Review Threads)
+   ========================================================================== */
+
+.cm-margin-review {
+  background: color-mix(in srgb, var(--amber) 22%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--amber) 72%, transparent);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.cm-margin-review.is-active {
+  background: color-mix(in srgb, var(--amber) 36%, transparent);
+  border-bottom-color: var(--amber);
+}
+
+.gsel-btn-review {
+  color: var(--amber);
+  font-weight: 650;
+}
+
+.gsel-btn-review:hover {
+  background: color-mix(in srgb, var(--amber) 16%, transparent);
+}
+
+.gmrev-box {
+  margin-top: 1rem;
+  padding-top: .9rem;
+  border-top: 1px solid var(--rule);
+}
+
+.gmrev-tabs {
+  display: flex;
+  gap: .3rem;
+  margin-top: .45rem;
+}
+
+.gmrev-tab {
+  flex: 1 1 0;
+  padding: .22rem .42rem;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 650 .68rem/1.25 var(--sans);
+  cursor: pointer;
+}
+
+.gmrev-tab.is-active {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--rule));
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+  color: var(--ink);
+}
+
+.gmrev-empty {
+  margin: .5rem 0 0;
+  color: var(--faint);
+  font: .72rem/1.4 var(--sans);
+}
+
+.gmrev-list {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+  margin-top: .55rem;
+}
+
+.gmrev-card {
+  padding: .52rem .6rem;
+  border: 1px solid var(--rule);
+  border-left: 3px solid color-mix(in srgb, var(--amber) 75%, var(--rule));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--paper-deep) 60%, var(--surface));
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+
+.gmrev-card.is-active {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--amber) 18%, transparent);
+}
+
+.gmrev-card.is-resolved {
+  border-left-color: var(--status-ready-ink);
+  opacity: .84;
+}
+
+.gmrev-quote-row {
+  display: flex;
+  align-items: flex-start;
+  gap: .35rem;
+}
+
+.gmrev-quote {
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: italic .7rem/1.35 var(--serif);
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.gmrev-quote:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.gmrev-outdated {
+  flex: none;
+  padding: .06rem .32rem;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--amber) 18%, transparent);
+  color: var(--amber);
+  font: 700 .6rem/1.2 var(--sans);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.gmrev-meta {
+  margin-top: .25rem;
+  color: var(--faint);
+  font: 600 .66rem/1.25 var(--sans);
+}
+
+.gmrev-body {
+  margin: .28rem 0 0;
+  color: var(--ink);
+  font: .75rem/1.42 var(--sans);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.gmrev-replies {
+  margin-top: .45rem;
+  padding-left: .55rem;
+  border-left: 2px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: .38rem;
+}
+
+.gmrev-res-note {
+  margin: .35rem 0 0;
+  padding: .24rem .42rem;
+  border-radius: 5px;
+  background: var(--status-ready-bg);
+  color: var(--status-ready-ink);
+  font: 600 .68rem/1.35 var(--sans);
+}
+
+.gmrev-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem;
+  margin-top: .48rem;
+}
+
+.gmrev-action-btn {
+  padding: .14rem .44rem;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--muted);
+  font: 650 .67rem/1.25 var(--sans);
+  cursor: pointer;
+}
+
+.gmrev-action-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+.gmrev-action-resolve {
+  border-color: color-mix(in srgb, var(--status-ready-ink) 45%, var(--rule));
+  color: var(--status-ready-ink);
+}
+
+.gmrev-action-resolve:hover:not(:disabled) {
+  background: var(--status-ready-bg);
+  border-color: var(--status-ready-ink);
+  color: var(--status-ready-ink);
+}
+
+.gmrev-action-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.gmrev-reply-form {
+  display: flex;
+  gap: .3rem;
+  margin-top: .42rem;
+}
+
+.gmrev-reply-form[hidden] {
+  display: none !important;
+}
+
+.gmrev-reply-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: .22rem .42rem;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+  font: .73rem/1.3 var(--sans);
+}
+
+.gmrev-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 175;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: #08050566;
+  backdrop-filter: blur(3px);
+}
+
+.gmrev-composer {
+  width: min(500px, 100%);
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--card-hover-border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 24px 64px #08050555;
+  font-family: var(--sans);
+}
+
+.gmrev-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+
+.gmrev-composer-head h3 {
+  margin: 0;
+  font: 700 .95rem/1.2 var(--sans);
+}
+
+.gmrev-composer-quote {
+  margin: .65rem 0;
+  padding: .45rem .7rem;
+  border-left: 3px solid var(--amber);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--amber) 10%, var(--paper-deep));
+  color: var(--muted);
+  font: italic .8rem/1.45 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+.gmrev-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: .55rem .65rem;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: var(--paper-deep);
+  color: var(--ink);
+  font: .84rem/1.45 var(--sans);
+  resize: vertical;
+}
+
+.gmrev-textarea:focus {
+  outline: none;
+  border-color: var(--amber);
+}
+
+.gmrev-composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: .45rem;
+  margin-top: .7rem;
+}
+
+.ggraph-mobile-details .gmrev-box {
+  margin-top: .7rem;
+  padding-top: 0;
+  border-top: 0;
+  max-width: 540px;
+}

@@ -56,6 +56,7 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
   let scrollRaf = null;
   let mobileGraphEl = null;
   let unlinkedList = Array.isArray(cfg.unlinkedMentions) ? [...cfg.unlinkedMentions] : [];
+  const reviewsCtrl = callbacks.reviewsCtrl || null;
 
   const hasGraph = Boolean(
     cfg.localGraph &&
@@ -69,11 +70,14 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       mobileGraphEl = null;
     }
     const hasUnlinked = unlinkedList.length > 0;
-    if (!hasGraph && !hasUnlinked) return;
+    const hasReviews = Boolean(reviewsCtrl && reviewsCtrl.enabled);
+    if (!hasGraph && !hasUnlinked && !hasReviews) return;
 
     const details = document.createElement('details');
     details.className = 'detail-section ggraph-mobile-details';
+    if (hasReviews && reviewsCtrl.openCount() > 0) details.open = true;
     const parts = [];
+    if (hasReviews) parts.push(`Margin reviews (${reviewsCtrl.openCount()})`);
     if (hasGraph) parts.push(`Local graph (${cfg.localGraph.neighbors.length})`);
     if (hasUnlinked) parts.push(`Unlinked (${unlinkedList.length})`);
     const sum = document.createElement('summary');
@@ -81,6 +85,10 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
     sum.textContent = parts.join(' · ');
     details.appendChild(sum);
 
+    if (hasReviews) {
+      const mobileReviews = reviewsCtrl.renderPanel(view.state.doc.toString());
+      if (mobileReviews) details.appendChild(mobileReviews);
+    }
     if (hasGraph) {
       const mobileCard = renderLocalGraphCard(cfg.localGraph);
       if (mobileCard) details.appendChild(mobileCard);
@@ -147,7 +155,8 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
     headings = extractHeadingsFromDoc(view.state.doc);
     const showHeadings = headings.length >= 2;
     const hasUnlinked = unlinkedList.length > 0;
-    if (!showHeadings && !hasGraph && !hasUnlinked) {
+    const hasReviews = Boolean(reviewsCtrl && reviewsCtrl.enabled);
+    if (!showHeadings && !hasGraph && !hasUnlinked && !hasReviews) {
       rail.hidden = true;
       rail.innerHTML = '';
       buttons = [];
@@ -207,6 +216,10 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       rail.appendChild(nav);
     }
 
+    if (hasReviews) {
+      const reviewsEl = reviewsCtrl.renderPanel(view.state.doc.toString());
+      if (reviewsEl) rail.appendChild(reviewsEl);
+    }
     if (hasGraph) {
       const graphEl = renderLocalGraphCard(cfg.localGraph);
       if (graphEl) rail.appendChild(graphEl);
@@ -233,8 +246,17 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       if (updateTimer) clearTimeout(updateTimer);
       updateTimer = setTimeout(() => {
         updateTimer = null;
-        if (view.dom.isConnected) render();
+        if (view.dom.isConnected) {
+          render();
+          renderMobilePanels();
+        }
       }, 120);
+    },
+    refreshImmediate: () => {
+      if (view.dom.isConnected) {
+        render();
+        renderMobilePanels();
+      }
     },
     destroy: () => {
       window.removeEventListener('scroll', onScroll);

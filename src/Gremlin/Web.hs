@@ -215,6 +215,57 @@ instance FromJSON UnlinkedLinkRequest where
       <*> obj .: "match_term"
       <*> obj .: "target_ref"
 
+data ReviewOpenRequest = ReviewOpenRequest
+  { reviewOpenCsrf :: !Text
+  , reviewOpenTargetKind :: !Text
+  , reviewOpenTargetId :: !Text
+  , reviewOpenQuote :: !Text
+  , reviewOpenPrefix :: !(Maybe Text)
+  , reviewOpenSuffix :: !(Maybe Text)
+  , reviewOpenBody :: !Text
+  }
+
+instance FromJSON ReviewOpenRequest where
+  parseJSON = withObject "ReviewOpenRequest" $ \obj ->
+    ReviewOpenRequest
+      <$> obj .: "csrf"
+      <*> obj .: "target_kind"
+      <*> obj .: "target_id"
+      <*> obj .: "quote"
+      <*> obj .:? "prefix"
+      <*> obj .:? "suffix"
+      <*> obj .: "body"
+
+data ReviewReplyRequest = ReviewReplyRequest
+  { reviewReplyCsrf :: !Text
+  , reviewReplyBody :: !Text
+  }
+
+instance FromJSON ReviewReplyRequest where
+  parseJSON = withObject "ReviewReplyRequest" $ \obj ->
+    ReviewReplyRequest
+      <$> obj .: "csrf"
+      <*> obj .: "body"
+
+data ReviewResolveRequest = ReviewResolveRequest
+  { reviewResolveCsrf :: !Text
+  , reviewResolveNote :: !(Maybe Text)
+  }
+
+instance FromJSON ReviewResolveRequest where
+  parseJSON = withObject "ReviewResolveRequest" $ \obj ->
+    ReviewResolveRequest
+      <$> obj .: "csrf"
+      <*> obj .:? "resolution_note"
+
+data ReviewReopenRequest = ReviewReopenRequest
+  { reviewReopenCsrf :: !Text
+  }
+
+instance FromJSON ReviewReopenRequest where
+  parseJSON = withObject "ReviewReopenRequest" $ \obj ->
+    ReviewReopenRequest <$> obj .: "csrf"
+
 data IssueCreateApiRequest = IssueCreateApiRequest
   { issueCreateCsrf :: !Text
   , issueCreateTitle :: !Text
@@ -869,6 +920,37 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
       if not (validOrigin request)
         then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
         else linkUnlinkedMentionApi selected csrfToken mutate request >>= respond
+  | requestMethod request == methodPost && rawPathInfo request == "/api/reviews" = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else openMarginReviewApi selected csrfToken mutate request >>= respond
+  | requestMethod request == methodPost &&
+    "/api/reviews/" `BS.isPrefixOf` rawPathInfo request &&
+    "/reply" `BS.isSuffixOf` rawPathInfo request = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else
+          let raw = rawPathInfo request
+              ridBytes = BS.take (BS.length raw - 13 - 6) (BS.drop 13 raw)
+          in replyMarginReviewApi selected csrfToken mutate (Text.decodeUtf8 ridBytes) request >>= respond
+  | requestMethod request == methodPost &&
+    "/api/reviews/" `BS.isPrefixOf` rawPathInfo request &&
+    "/resolve" `BS.isSuffixOf` rawPathInfo request = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else
+          let raw = rawPathInfo request
+              ridBytes = BS.take (BS.length raw - 13 - 8) (BS.drop 13 raw)
+          in resolveMarginReviewApi selected csrfToken mutate (Text.decodeUtf8 ridBytes) request >>= respond
+  | requestMethod request == methodPost &&
+    "/api/reviews/" `BS.isPrefixOf` rawPathInfo request &&
+    "/reopen" `BS.isSuffixOf` rawPathInfo request = do
+      if not (validOrigin request)
+        then respond (jsonResponse status403 (object ["error" .= ("Invalid request origin." :: Text)]))
+        else
+          let raw = rawPathInfo request
+              ridBytes = BS.take (BS.length raw - 13 - 7) (BS.drop 13 raw)
+          in reopenMarginReviewApi selected csrfToken mutate (Text.decodeUtf8 ridBytes) request >>= respond
   | requestMethod request == methodPost &&
     "/api/issue/" `BS.isPrefixOf` rawPathInfo request &&
     "/body" `BS.isSuffixOf` rawPathInfo request = do
@@ -909,6 +991,9 @@ repositoryApplication selected repos csrfToken revisionRef mutate request respon
   | rawPathInfo request == "/api/search" =
       withLiveState selected (\_ _ database _ markdown ->
         searchEndpoint repo database markdown (queryText "q" request)) >>= respond
+  | rawPathInfo request == "/api/reviews" =
+      withLiveState selected (\_ _ database _ _ ->
+        listMarginReviewsApi database (queryText "target_kind" request) (queryText "target_id" request)) >>= respond
   | "/api/doc/" `BS.isPrefixOf` rawPathInfo request &&
     "/history" `BS.isSuffixOf` rawPathInfo request =
       let raw = rawPathInfo request
@@ -1452,6 +1537,241 @@ isSafeUnlinkedTargetRef raw =
           || "/doc/" `Text.isPrefixOf` ref
           || (isJust (normalizePortablePath ref) && isRepoMarkdownPath ref)
         )
+
+queryMarginReviewsJson :: Database -> Text -> Text -> IO [Value]
+queryMarginReviewsJson database targetKind targetId = do
+  rows <- query database
+    ("SELECT id,target_kind,target_id,quote,prefix,suffix,body,actor,agent_id,status,resolution_note,created_at,updated_at,resolved_at,resolved_by " <>
+     "FROM margin_reviews WHERE target_kind=? AND target_id=? ORDER BY created_at ASC, id ASC")
+    [SqlText targetKind, SqlText targetId]
+  mapM toJson rows
+ where
+  maybeTxt (SqlText t) = Just t
+  maybeTxt _ = Nothing
+  toJson [SqlText rid, SqlText tkind, SqlText tid, SqlText quote, SqlText prefix, SqlText suffix,
+          SqlText body, SqlText actor, agentId, SqlText status, resNote, SqlText createdAt,
+          SqlText updatedAt, resolvedAt, resolvedBy] = do
+    replyRows <- query database
+      "SELECT id,body,actor,agent_id,created_at FROM margin_review_replies WHERE review_id=? ORDER BY created_at ASC, id ASC"
+      [SqlText rid]
+    let replies =
+          [ object
+              [ "id" .= rplId
+              , "body" .= rplBody
+              , "actor" .= rplActor
+              , "agent_id" .= maybeTxt rplAgent
+              , "created_at" .= rplCreated
+              ]
+          | [SqlText rplId, SqlText rplBody, SqlText rplActor, rplAgent, SqlText rplCreated] <- replyRows
+          ]
+    pure $ object
+      [ "id" .= rid
+      , "short_id" .= Text.take 8 rid
+      , "target_kind" .= tkind
+      , "target_id" .= tid
+      , "status" .= status
+      , "quote" .= quote
+      , "prefix" .= prefix
+      , "suffix" .= suffix
+      , "body" .= body
+      , "actor" .= actor
+      , "agent_id" .= maybeTxt agentId
+      , "resolution_note" .= maybeTxt resNote
+      , "created_at" .= createdAt
+      , "updated_at" .= updatedAt
+      , "resolved_at" .= maybeTxt resolvedAt
+      , "resolved_by" .= maybeTxt resolvedBy
+      , "replies" .= replies
+      ]
+  toJson _ = pure (object [])
+
+listMarginReviewsApi :: Database -> Maybe Text -> Maybe Text -> IO Response
+listMarginReviewsApi database maybeKind maybeId = do
+  cfg <- loadRepoConfig database
+  if not (configReviewsEnabled cfg)
+    then pure (jsonResponse status403 (object
+      [ "error" .= ("Margin reviews are disabled for this repository." :: Text)
+      , "enabled" .= False
+      ]))
+    else case (maybeKind, maybeId) of
+      (Just tkind, Just tid) | tkind `elem` ["doc", "issue", "file"] && not (Text.null tid) -> do
+        items <- queryMarginReviewsJson database tkind tid
+        pure (jsonResponse status200 (object ["enabled" .= True, "reviews" .= items]))
+      _ -> pure (jsonResponse status400 (object ["error" .= ("Expected target_kind (doc|issue|file) and target_id." :: Text)]))
+
+openMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Request -> IO Response
+openMarginReviewApi selected csrfToken mutate request = do
+  decoded <- decodeJsonBodyLimit (128 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right ReviewOpenRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 reviewOpenCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | reviewOpenTargetKind `notElem` ["doc", "issue", "file"] ->
+          pure (jsonResponse status400 (object ["error" .= ("target_kind must be doc, issue, or file." :: Text)]))
+      | Text.null (Text.strip reviewOpenTargetId) ->
+          pure (jsonResponse status400 (object ["error" .= ("target_id must not be empty." :: Text)]))
+      | Text.null (Text.strip reviewOpenQuote) ->
+          pure (jsonResponse status400 (object ["error" .= ("Selected quote must not be empty." :: Text)]))
+      | Text.null (Text.strip reviewOpenBody) ->
+          pure (jsonResponse status400 (object ["error" .= ("Review comment must not be empty." :: Text)]))
+      | otherwise -> do
+          enabled <- withLiveState selected $ \_ _ database _ _ ->
+            configReviewsEnabled <$> loadRepoConfig database
+          if not enabled
+            then pure (jsonResponse status403 (object ["error" .= ("Margin reviews are disabled for this repository." :: Text)]))
+            else do
+              rid <- newEntityId
+              now <- timestamp
+              let cleanQuote = Text.take 600 reviewOpenQuote
+                  cleanPrefix = Text.takeEnd 120 (fromMaybe "" reviewOpenPrefix)
+                  cleanSuffix = Text.take 120 (fromMaybe "" reviewOpenSuffix)
+                  cleanBody = Text.strip reviewOpenBody
+                  payload = object
+                    [ "operation" .= ("review.open" :: Text)
+                    , "id" .= rid
+                    , "target_kind" .= reviewOpenTargetKind
+                    , "target_id" .= reviewOpenTargetId
+                    , "quote" .= cleanQuote
+                    , "prefix" .= cleanPrefix
+                    , "suffix" .= cleanSuffix
+                    , "body" .= cleanBody
+                    , "created_at" .= now
+                    ]
+              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              case applied of
+                Right () -> do
+                  items <- withLiveState selected $ \_ _ database _ _ ->
+                    queryMarginReviewsJson database reviewOpenTargetKind reviewOpenTargetId
+                  pure (jsonResponse status200 (object
+                    [ "ok" .= True
+                    , "id" .= rid
+                    , "short_id" .= Text.take 8 rid
+                    , "reviews" .= items
+                    ]))
+                Left (problem :: IOException) ->
+                  pure (jsonResponse status409 (object
+                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+
+replyMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
+replyMarginReviewApi selected csrfToken mutate reviewId request = do
+  decoded <- decodeJsonBodyLimit (64 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right ReviewReplyRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 reviewReplyCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | Text.null (Text.strip reviewReplyBody) ->
+          pure (jsonResponse status400 (object ["error" .= ("Reply body must not be empty." :: Text)]))
+      | otherwise -> do
+          found <- withLiveState selected $ \_ _ database _ _ -> do
+            cfg <- loadRepoConfig database
+            if not (configReviewsEnabled cfg)
+              then pure (Left (status403, "Margin reviews are disabled for this repository." :: Text))
+              else do
+                rows <- query database "SELECT target_kind,target_id FROM margin_reviews WHERE id=?" [SqlText reviewId]
+                pure $ case rows of
+                  [[SqlText tkind, SqlText tid]] -> Right (tkind, tid)
+                  _ -> Left (status404, "Margin review not found.")
+          case found of
+            Left (st, err) -> pure (jsonResponse st (object ["error" .= err]))
+            Right (tkind, tid) -> do
+              replyId <- newEntityId
+              now <- timestamp
+              let payload = object
+                    [ "operation" .= ("review.reply" :: Text)
+                    , "id" .= replyId
+                    , "review_id" .= reviewId
+                    , "body" .= Text.strip reviewReplyBody
+                    , "created_at" .= now
+                    ]
+              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              case applied of
+                Right () -> do
+                  items <- withLiveState selected $ \_ _ database _ _ ->
+                    queryMarginReviewsJson database tkind tid
+                  pure (jsonResponse status200 (object ["ok" .= True, "id" .= replyId, "reviews" .= items]))
+                Left (problem :: IOException) ->
+                  pure (jsonResponse status409 (object
+                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+
+resolveMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
+resolveMarginReviewApi selected csrfToken mutate reviewId request = do
+  decoded <- decodeJsonBodyLimit (32 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right ReviewResolveRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 reviewResolveCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> do
+          found <- withLiveState selected $ \_ _ database _ _ -> do
+            cfg <- loadRepoConfig database
+            if not (configReviewsEnabled cfg)
+              then pure (Left (status403, "Margin reviews are disabled for this repository." :: Text))
+              else do
+                rows <- query database "SELECT target_kind,target_id FROM margin_reviews WHERE id=?" [SqlText reviewId]
+                pure $ case rows of
+                  [[SqlText tkind, SqlText tid]] -> Right (tkind, tid)
+                  _ -> Left (status404, "Margin review not found.")
+          case found of
+            Left (st, err) -> pure (jsonResponse st (object ["error" .= err]))
+            Right (tkind, tid) -> do
+              now <- timestamp
+              let cleanNote = case reviewResolveNote of
+                    Just t | not (Text.null (Text.strip t)) -> Just (Text.strip t)
+                    _ -> Nothing
+                  payload = object
+                    [ "operation" .= ("review.resolve" :: Text)
+                    , "id" .= reviewId
+                    , "resolution_note" .= cleanNote
+                    , "resolved_at" .= now
+                    ]
+              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              case applied of
+                Right () -> do
+                  items <- withLiveState selected $ \_ _ database _ _ ->
+                    queryMarginReviewsJson database tkind tid
+                  pure (jsonResponse status200 (object ["ok" .= True, "status" .= ("resolved" :: Text), "reviews" .= items]))
+                Left (problem :: IOException) ->
+                  pure (jsonResponse status409 (object
+                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
+
+reopenMarginReviewApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
+reopenMarginReviewApi selected csrfToken mutate reviewId request = do
+  decoded <- decodeJsonBodyLimit (16 * 1024) request
+  case decoded of
+    Left (status, err) -> pure (jsonResponse status (object ["error" .= err]))
+    Right ReviewReopenRequest {..}
+      | not (constantTimeEquals (Text.encodeUtf8 csrfToken) (Text.encodeUtf8 reviewReopenCsrf)) ->
+          pure (jsonResponse status403 (object ["error" .= ("Out-of-date session token; reload and try again." :: Text)]))
+      | otherwise -> do
+          found <- withLiveState selected $ \_ _ database _ _ -> do
+            cfg <- loadRepoConfig database
+            if not (configReviewsEnabled cfg)
+              then pure (Left (status403, "Margin reviews are disabled for this repository." :: Text))
+              else do
+                rows <- query database "SELECT target_kind,target_id FROM margin_reviews WHERE id=?" [SqlText reviewId]
+                pure $ case rows of
+                  [[SqlText tkind, SqlText tid]] -> Right (tkind, tid)
+                  _ -> Left (status404, "Margin review not found.")
+          case found of
+            Left (st, err) -> pure (jsonResponse st (object ["error" .= err]))
+            Right (tkind, tid) -> do
+              now <- timestamp
+              let payload = object
+                    [ "operation" .= ("review.reopen" :: Text)
+                    , "id" .= reviewId
+                    , "reopened_at" .= now
+                    ]
+              applied <- try (mutate (watchedRepository selected) (watchedIdentity selected) payload)
+              case applied of
+                Right () -> do
+                  items <- withLiveState selected $ \_ _ database _ _ ->
+                    queryMarginReviewsJson database tkind tid
+                  pure (jsonResponse status200 (object ["ok" .= True, "status" .= ("open" :: Text), "reviews" .= items]))
+                Left (problem :: IOException) ->
+                  pure (jsonResponse status409 (object
+                    [ "error" .= Text.pack (if isUserError problem then ioeGetErrorString problem else show problem) ]))
 
 createIssueApi :: WatchedRepo -> Text -> WebMutation -> Text -> Request -> IO Response
 createIssueApi selected csrfToken mutate repositoryId request = do
@@ -3027,6 +3347,11 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
             [ sid | [_, SqlText sid, _, _] <- incoming ]
       in queryUnlinkedMentions database repositoryId ("issue", issueId, title, Nothing, "/issue/" <> issueId) linkedIds
     _ -> pure []
+  let reviewsEnabled = configReviewsEnabled (workspaceConfig workspace)
+  marginReviews <- case rows of
+    [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] | reviewsEnabled ->
+      queryMarginReviewsJson database "issue" issueId
+    _ -> pure []
   let totalBacklinks = length backlinks + length fileMentions + length convMentions
       render status title = html status . page revision repositoryId title repos repo workspace NavRecord
   pure $ case rows of
@@ -3099,6 +3424,11 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
               , "localGraph" .= issueLocalGraph
               , "unlinkedMentions" .= unlinkedMentions
               , "linkUnlinkedUrl" .= ("/api/unlinked/link" <> repoQuery)
+              , "reviewsEnabled" .= reviewsEnabled
+              , "reviews" .= marginReviews
+              , "reviewsUrl" .= ("/api/reviews" <> repoQuery)
+              , "reviewTargetKind" .= ("issue" :: Text)
+              , "reviewTargetId" .= issueId
               ]
             bodyPaper = if archived
               then "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article>"
@@ -3746,6 +4076,11 @@ documentPage repos csrfToken repo database leases refs markdown revisionRef repo
             [ case b of IssueBacklink iid _ _ _ _ _ _ -> iid; DocBacklink did _ _ _ _ _ -> did | b <- backlinks ]
       in queryUnlinkedMentions database repositoryId ("doc", docId, displayTitle, Just path, path) linkedIds
     _ -> pure []
+  let reviewsEnabled = configReviewsEnabled (workspaceConfig workspace)
+  marginReviews <- case rows of
+    [[SqlText docId, _, _, _, _, _]] | reviewsEnabled ->
+      queryMarginReviewsJson database "doc" docId
+    _ -> pure []
   let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
   pure $ case rows of
     [[SqlText docId, SqlText path, SqlText title, SqlText content, SqlText updated, SqlText docRevision]] ->
@@ -3776,6 +4111,11 @@ documentPage repos csrfToken repo database leases refs markdown revisionRef repo
             , "localGraph" .= docLocalGraph
             , "unlinkedMentions" .= unlinkedMentions
             , "linkUnlinkedUrl" .= ("/api/unlinked/link" <> repoQuery)
+            , "reviewsEnabled" .= reviewsEnabled
+            , "reviews" .= marginReviews
+            , "reviewsUrl" .= ("/api/reviews" <> repoQuery)
+            , "reviewTargetKind" .= ("doc" :: Text)
+            , "reviewTargetId" .= docId
             ]
       in render status200 displayTitle $
           "<div class='doc-layout'><div class='doc-main'>" <>
@@ -3814,6 +4154,10 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
             digest <- encodeBase64Url <$> sha256 (Text.encodeUtf8 content)
             unlinkedMentions <- queryUnlinkedMentions database repositoryId
               ("file", path, displayTitle, Just path, path) Set.empty
+            let reviewsEnabled = configReviewsEnabled (workspaceConfig workspace)
+            marginReviews <- if reviewsEnabled
+              then queryMarginReviewsJson database "file" path
+              else pure []
             let repoQuery = urlComponent repositoryId
                 fileLocalGraph = localGraphJson repositoryId ("file", path, displayTitle)
                   (bodyOutboundGraphEdges workspace content)
@@ -3842,6 +4186,11 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                   , "localGraph" .= fileLocalGraph
                   , "unlinkedMentions" .= unlinkedMentions
                   , "linkUnlinkedUrl" .= ("/api/unlinked/link?repo=" <> repoQuery)
+                  , "reviewsEnabled" .= reviewsEnabled
+                  , "reviews" .= marginReviews
+                  , "reviewsUrl" .= ("/api/reviews?repo=" <> repoQuery)
+                  , "reviewTargetKind" .= ("file" :: Text)
+                  , "reviewTargetId" .= path
                   ]
             pure $ "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-file-" <>
               escape path <> "'>" <> editorBootstrapScript fileEditorCfg <>

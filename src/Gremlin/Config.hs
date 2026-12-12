@@ -49,6 +49,7 @@ data RepoConfig = RepoConfig
   , configDuplicateOfAliases :: ![Text]
   , configRelatedToAliases :: ![Text]
   , configReferencesAliases :: ![Text]
+  , configReviewsEnabled :: !Bool
   }
   deriving stock (Eq, Show)
 
@@ -74,6 +75,7 @@ defaultRepoConfig = RepoConfig
   , configDuplicateOfAliases = ["duplicate-of", "duplicate_of"]
   , configRelatedToAliases = ["related-to", "related_to"]
   , configReferencesAliases = ["references"]
+  , configReviewsEnabled = False
   }
 
 allConfigKeys :: [Text]
@@ -88,6 +90,7 @@ allConfigKeys =
   , "relations.duplicate_of_aliases"
   , "relations.related_to_aliases"
   , "relations.references_aliases"
+  , "reviews.enabled"
   ]
 
 currentKeyVersion :: Text -> Either Text Int
@@ -138,6 +141,8 @@ parseConfigCliValue key raw = case key of
     case readMaybe (Text.unpack (Text.strip raw)) :: Maybe Int of
       Just value | value >= 0 -> Right (Aeson.toJSON value)
       _ -> Left "health.lease_ref_warning_threshold must be a non-negative integer"
+  "reviews.enabled" ->
+    Aeson.toJSON <$> parseBoolCli raw
   aliasKey | aliasKey `elem` relationAliasKeys ->
     Aeson.toJSON <$> parseAliasListCli aliasKey raw
   _ -> Left ("unknown config key: " <> key)
@@ -178,6 +183,8 @@ validateConfigEventValue key version value = case (key, version) of
     if number >= 0
       then Right (Aeson.toJSON number)
       else Left "health.lease_ref_warning_threshold must be a non-negative integer"
+  ("reviews.enabled", 1) ->
+    Aeson.toJSON <$> expectBool key value
   (aliasKey, 1) | aliasKey `elem` relationAliasKeys -> do
     items <- expectTextList aliasKey value
     Aeson.toJSON <$> validateAliasList aliasKey items
@@ -221,6 +228,9 @@ applyConfigSetting key version value cfg = do
     ("relations.references_aliases", 1) -> do
       items <- expectTextList key normalized
       Right cfg {configReferencesAliases = items}
+    ("reviews.enabled", 1) -> do
+      enabled <- expectBool key normalized
+      Right cfg {configReviewsEnabled = enabled}
     _ -> Left ("config key '" <> key <> "' (version " <> Text.pack (show version) <>
       ") requires a newer version of Gremlin")
 
@@ -316,6 +326,7 @@ configKeyEffectiveJson cfg = \case
   "relations.duplicate_of_aliases" -> Aeson.toJSON (configDuplicateOfAliases cfg)
   "relations.related_to_aliases" -> Aeson.toJSON (configRelatedToAliases cfg)
   "relations.references_aliases" -> Aeson.toJSON (configReferencesAliases cfg)
+  "reviews.enabled" -> Aeson.toJSON (configReviewsEnabled cfg)
   _ -> Null
 
 relationAliasKeys :: [Text]
@@ -325,6 +336,7 @@ relationAliasKeys =
   , "relations.duplicate_of_aliases"
   , "relations.related_to_aliases"
   , "relations.references_aliases"
+  , "reviews.enabled"
   ]
 
 validateUserWaitStatus :: Text -> Either Text Text
@@ -361,3 +373,19 @@ expectTextList :: Text -> Value -> Either Text [Text]
 expectTextList key value = case AesonTypes.parseEither Aeson.parseJSON value of
   Right items -> Right items
   Left _ -> Left (key <> " must be an array of strings")
+
+parseBoolCli :: Text -> Either Text Bool
+parseBoolCli raw = case Text.toLower (Text.strip raw) of
+  "true" -> Right True
+  "1" -> Right True
+  "yes" -> Right True
+  "on" -> Right True
+  "false" -> Right False
+  "0" -> Right False
+  "no" -> Right False
+  "off" -> Right False
+  _ -> Left "reviews.enabled must be true or false"
+
+expectBool :: Text -> Value -> Either Text Bool
+expectBool _ (Bool flag) = Right flag
+expectBool key _ = Left (key <> " must be a boolean")

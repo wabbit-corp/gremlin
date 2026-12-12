@@ -260,7 +260,7 @@
   }
   function retainDraft(node) {
     if (node.nodeType === Node.ELEMENT_NODE &&
-        node.matches('.gslash-menu, .gwiki-menu, .gsel-bubble, .ged-zen-bar, .gfn-tooltip, .ghist-backdrop, .gdraft-backdrop, .gtbl-menu')) {
+        node.matches('.gslash-menu, .gwiki-menu, .gsel-bubble, .ged-zen-bar, .gfn-tooltip, .ghist-backdrop, .gdraft-backdrop, .gdraft-modal, .gmrev-modal, .gtbl-menu')) {
       return true;
     }
     if (node.nodeType !== Node.ELEMENT_NODE || !node.matches('form, .issue-actions, .reject-disclosure') ||

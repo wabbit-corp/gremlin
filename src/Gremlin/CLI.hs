@@ -54,6 +54,7 @@ gremlinCommand = mustCommand "gremlin" "Encrypted repository-local issue trackin
     , issueCommand
     , tagCommand
     , docCommand
+    , reviewCommand
     , secretCommand
     , leaf "export" "Export non-secret records."
         (Export <$> defaultChoice "format" "Export format." "markdown"
@@ -257,6 +258,32 @@ docCommand = leafAliases "doc" "Manage the virtual document tree." (Doc <$> subc
   target = positionalText "target" "Relation target."
   relation = positionalText "relation"
     "Relation kind (defaults: blocks, blocked-by, depends-on, duplicate-of, related-to, references; configurable via `gremlin config`)."
+
+reviewCommand :: Command IO GremlinCommand
+reviewCommand = leafAliases "review" "Manage anchored margin reviews on documents, files, and issues (enable via `gremlin config set reviews.enabled true`)." (Review <$> subcommands
+  [ leaf "list" "List margin reviews (defaults to open reviews unless --status or --all is given)."
+      (ReviewList
+        <$> optionalText "target" "Filter to a document ID/path, issue ID, or repository Markdown path."
+        <*> orNone (namedChoice "status" "Filter by review status." [("open", "open"), ("resolved", "resolved")])
+        <*> switch "all" "Include both open and resolved reviews.")
+  , leaf "show" "Show one margin review and all its replies."
+      (ReviewShow <$> reviewId)
+  , leaf "open" "Open an anchored margin review on a quoted passage."
+      (ReviewOpen
+        <$> positionalText "target" "Target document ID/path, issue ID, or repository Markdown path."
+        <*> namedText "quote" "Exact quoted passage to anchor the review."
+        <*> optionalText "prefix" "Optional leading text before the quote for disambiguation."
+        <*> optionalText "suffix" "Optional trailing text after the quote for disambiguation."
+        <*> namedText "body" "Review comment text.")
+  , leaf "reply" "Add a reply to an existing margin review."
+      (ReviewReply <$> reviewId <*> namedText "body" "Reply text.")
+  , leaf "resolve" "Resolve a margin review."
+      (ReviewResolve <$> reviewId <*> optionalText "note" "Optional resolution note.")
+  , leaf "reopen" "Reopen a resolved margin review."
+      (ReviewReopen <$> reviewId)
+  ]) [commandAlias "reviews" False Nothing]
+ where
+  reviewId = positionalText "review" "Margin review ID or unique prefix."
 
 secretCommand :: Command IO GremlinCommand
 secretCommand = leaf "secret" "Manage encrypted secret values." (Secret <$> subcommands

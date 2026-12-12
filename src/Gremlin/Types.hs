@@ -7,6 +7,7 @@ module Gremlin.Types
   , IssueCommand (..)
   , TagCommand (..)
   , DocCommand (..)
+  , ReviewCommand (..)
   , SecretCommand (..)
   , AdminCommand (..)
   , CacheCommand (..)
@@ -67,6 +68,7 @@ data GremlinCommand
   | Issue !IssueCommand
   | Tag !TagCommand
   | Doc !DocCommand
+  | Review !ReviewCommand
   | Secret !SecretCommand
   | Export !OutputFormat !(Maybe FilePath)
   | Backup !BackupCommand
@@ -136,6 +138,15 @@ data DocCommand
   | DocRemove !Text
   | DocTag !Bool !Text ![Text]
   | DocLink !Bool !Text !Text !Text
+  deriving stock (Eq, Show, Generic)
+
+data ReviewCommand
+  = ReviewList !(Maybe Text) !(Maybe Text) !Bool
+  | ReviewShow !Text
+  | ReviewOpen !Text !Text !(Maybe Text) !(Maybe Text) !Text
+  | ReviewReply !Text !Text
+  | ReviewResolve !Text !(Maybe Text)
+  | ReviewReopen !Text
   deriving stock (Eq, Show, Generic)
 
 data SecretCommand

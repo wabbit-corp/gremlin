@@ -330,6 +330,7 @@ dispatchCommand env = \case
   Issue issueCommand -> runIssue env issueCommand
   Tag tagCommand -> runTag env tagCommand
   Doc docCommand -> runDoc env docCommand
+  Review reviewCommand -> runReview env reviewCommand
   Secret secretCommand -> runSecret env secretCommand
   Export format output -> runExport env format output
   Backup backup -> runBackup env backup
@@ -366,6 +367,7 @@ commandMutates = \case
     TagList {} -> False
     _ -> True
   Doc command -> docCommandMutates command
+  Review command -> reviewCommandMutates command
   Secret command -> case command of
     SecretSet {} -> True
     SecretRemove {} -> True
@@ -395,6 +397,12 @@ docCommandMutates :: DocCommand -> Bool
 docCommandMutates = \case
   DocList {} -> False
   DocShow {} -> False
+  _ -> True
+
+reviewCommandMutates :: ReviewCommand -> Bool
+reviewCommandMutates = \case
+  ReviewList {} -> False
+  ReviewShow {} -> False
   _ -> True
 
 runInit :: AppEnv -> Bool -> Bool -> IO ()
@@ -1296,6 +1304,177 @@ docSimple env reference operation fields = withMutationIdentity env $ \repo iden
     (["operation" .= operation, "id" .= identifier, "base_revision" .= baseRevision,
       "updated_at" .= now] <> fields))
   emit env (object ["id" .= identifier, "updated" .= True])
+
+requireReviewsEnabled :: Database -> IO ()
+requireReviewsEnabled database = do
+  cfg <- loadRepoConfig database
+  unless (configReviewsEnabled cfg) $
+    ioError (userError "margin reviews are disabled for this repository; run `gremlin config set reviews.enabled true` to enable them")
+
+resolveReviewTarget :: Repository -> Database -> Text -> IO (Text, Text)
+resolveReviewTarget repo database rawRef = do
+  let ref = Text.strip rawRef
+  docExact <- query database "SELECT id FROM documents WHERE id=? OR path=? OR path=?"
+    [SqlText ref, SqlText ref, SqlText ("gremlin:" <> ref)]
+  case docExact of
+    [[SqlText did]] -> pure ("doc", did)
+    _ -> do
+      docPrefix <- query database "SELECT id FROM documents WHERE id LIKE ?" [SqlText (ref <> "%")]
+      case docPrefix of
+        [[SqlText did]] -> pure ("doc", did)
+        _ -> do
+          issueExact <- query database "SELECT id FROM issues WHERE removed_at IS NULL AND (id=? OR id LIKE ?)"
+            [SqlText ref, SqlText (ref <> "%")]
+          case issueExact of
+            [[SqlText iid]] -> pure ("issue", iid)
+            _ -> do
+              fileExists <- doesFileExist (repositoryRoot repo </> Text.unpack ref)
+              if fileExists && not (".." `Text.isInfixOf` ref) && not ("/" `Text.isPrefixOf` ref)
+                then pure ("file", ref)
+                else ioError (userError ("unknown review target (expected doc ID/path, issue ID, or repository file path): " <> Text.unpack ref))
+
+resolveReviewId :: Database -> Text -> IO Text
+resolveReviewId database ref = do
+  exact <- query database "SELECT id FROM margin_reviews WHERE id=?" [SqlText ref]
+  case exact of
+    [[SqlText rid]] -> pure rid
+    _ -> do
+      rows <- query database "SELECT id FROM margin_reviews WHERE id LIKE ? ORDER BY id" [SqlText (ref <> "%")]
+      case rows of
+        [[SqlText rid]] -> pure rid
+        [] -> ioError (userError ("unknown margin review: " <> Text.unpack ref))
+        _ -> ioError (userError ("ambiguous margin review prefix: " <> Text.unpack ref))
+
+loadReviewJson :: Database -> [SqlValue] -> IO Value
+loadReviewJson database row = case row of
+  [SqlText rid, SqlText tkind, SqlText tid, SqlText quote, SqlText prefix, SqlText suffix,
+   SqlText body, SqlText actor, agentId, SqlText status, resNote, SqlText createdAt,
+   SqlText updatedAt, resolvedAt, resolvedBy] -> do
+    replyRows <- query database
+      "SELECT id,body,actor,agent_id,created_at FROM margin_review_replies WHERE review_id=? ORDER BY created_at,id"
+      [SqlText rid]
+    let replies =
+          [ object
+              [ "id" .= rplId
+              , "body" .= rplBody
+              , "actor" .= rplActor
+              , "agent_id" .= sqlMaybeText rplAgent
+              , "created_at" .= rplCreated
+              ]
+          | [SqlText rplId, SqlText rplBody, SqlText rplActor, rplAgent, SqlText rplCreated] <- replyRows
+          ]
+    pure $ object
+      [ "id" .= rid
+      , "short_id" .= Text.take 8 rid
+      , "target_kind" .= tkind
+      , "target_id" .= tid
+      , "status" .= status
+      , "quote" .= quote
+      , "prefix" .= prefix
+      , "suffix" .= suffix
+      , "body" .= body
+      , "actor" .= actor
+      , "agent_id" .= sqlMaybeText agentId
+      , "resolution_note" .= sqlMaybeText resNote
+      , "created_at" .= createdAt
+      , "updated_at" .= updatedAt
+      , "resolved_at" .= sqlMaybeText resolvedAt
+      , "resolved_by" .= sqlMaybeText resolvedBy
+      , "replies" .= replies
+      ]
+  _ -> ioError (userError "invalid margin_reviews row")
+ where
+  sqlMaybeText (SqlText t) = Just t
+  sqlMaybeText _ = Nothing
+
+runReview :: AppEnv -> ReviewCommand -> IO ()
+runReview env command = case command of
+  ReviewList maybeTarget maybeStatus includeAll -> withContext env $ \repo _ context database -> do
+    refresh repo context database
+    requireReviewsEnabled database
+    targetClause <- case maybeTarget of
+      Nothing -> pure ("", [])
+      Just rawTarget -> do
+        (tkind, tid) <- resolveReviewTarget repo database rawTarget
+        pure (" AND target_kind=? AND target_id=?", [SqlText tkind, SqlText tid])
+    let statusClause = case (includeAll, maybeStatus) of
+          (True, _) -> ("", [])
+          (False, Just st) -> (" AND status=?", [SqlText st])
+          (False, Nothing) -> (" AND status='open'", [])
+    rows <- query database
+      ("SELECT id,target_kind,target_id,quote,prefix,suffix,body,actor,agent_id,status,resolution_note,created_at,updated_at,resolved_at,resolved_by " <>
+       "FROM margin_reviews WHERE 1=1" <> fst targetClause <> fst statusClause <> " ORDER BY created_at ASC, id ASC")
+      (snd targetClause <> snd statusClause)
+    items <- mapM (loadReviewJson database) rows
+    emit env (Aeson.toJSON items)
+  ReviewShow reference -> withContext env $ \repo _ context database -> do
+    refresh repo context database
+    requireReviewsEnabled database
+    rid <- resolveReviewId database reference
+    rows <- query database
+      "SELECT id,target_kind,target_id,quote,prefix,suffix,body,actor,agent_id,status,resolution_note,created_at,updated_at,resolved_at,resolved_by FROM margin_reviews WHERE id=?"
+      [SqlText rid]
+    case rows of
+      [row] -> loadReviewJson database row >>= emit env
+      _ -> ioError (userError ("unknown margin review: " <> Text.unpack reference))
+  ReviewOpen rawTarget quote maybePrefix maybeSuffix body -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    requireReviewsEnabled database
+    when (Text.null (Text.strip quote)) (ioError (userError "review quote must not be empty"))
+    when (Text.null (Text.strip body)) (ioError (userError "review body must not be empty"))
+    (tkind, tid) <- resolveReviewTarget repo database rawTarget
+    rid <- newEntityId
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      [ "operation" .= ("review.open" :: Text)
+      , "id" .= rid
+      , "target_kind" .= tkind
+      , "target_id" .= tid
+      , "quote" .= quote
+      , "prefix" .= fromMaybe "" maybePrefix
+      , "suffix" .= fromMaybe "" maybeSuffix
+      , "body" .= body
+      , "created_at" .= now
+      ])
+    emit env (object ["id" .= rid, "short_id" .= Text.take 8 rid, "target_kind" .= tkind, "target_id" .= tid, "status" .= ("open" :: Text)])
+  ReviewReply reference body -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    requireReviewsEnabled database
+    when (Text.null (Text.strip body)) (ioError (userError "reply body must not be empty"))
+    rid <- resolveReviewId database reference
+    replyId <- newEntityId
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      [ "operation" .= ("review.reply" :: Text)
+      , "id" .= replyId
+      , "review_id" .= rid
+      , "body" .= body
+      , "created_at" .= now
+      ])
+    emit env (object ["id" .= replyId, "review_id" .= rid, "replied" .= True])
+  ReviewResolve reference note -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    requireReviewsEnabled database
+    rid <- resolveReviewId database reference
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      [ "operation" .= ("review.resolve" :: Text)
+      , "id" .= rid
+      , "resolution_note" .= note
+      , "resolved_at" .= now
+      ])
+    emit env (object ["id" .= rid, "status" .= ("resolved" :: Text), "resolved" .= True])
+  ReviewReopen reference -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    requireReviewsEnabled database
+    rid <- resolveReviewId database reference
+    now <- timestamp
+    _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
+      [ "operation" .= ("review.reopen" :: Text)
+      , "id" .= rid
+      , "reopened_at" .= now
+      ])
+    emit env (object ["id" .= rid, "status" .= ("open" :: Text), "reopened" .= True])
 
 runSecret :: AppEnv -> SecretCommand -> IO ()
 runSecret env command = case command of

@@ -421,6 +421,64 @@ test('editor APIs, 409 conflicts, safe repo writes, doc creation, and assets', {
 
     const afterSrc = await (await get(`/api/doc/${unlinkedSrcDoc.id}?repo=${encodeURIComponent(repoId)}`)).json();
     assert.match(afterSrc.content, /\[Architecture\]\(gremlin:\/notes\/arch\.md\)/);
+
+    // 12. Margin reviews are disabled by default (reviews.enabled = false), and work end-to-end when enabled!
+    assert.equal(targetCfg.reviewsEnabled, false, 'Margin reviews must be disabled by default');
+    const disabledRevRes = await get(
+      `/api/reviews?target_kind=doc&target_id=${encodeURIComponent(createdDoc.id)}&repo=${encodeURIComponent(repoId)}`
+    );
+    assert.equal(disabledRevRes.status, 403);
+
+    await run(['config', 'set', 'reviews.enabled', 'true'], false);
+
+    const openRev = await postJson(`/api/reviews?repo=${encodeURIComponent(repoId)}`, {
+      csrf,
+      target_kind: 'doc',
+      target_id: createdDoc.id,
+      quote: 'Math: $E = mc^2$',
+      prefix: '# Architecture\n\n',
+      suffix: '\n\n```html',
+      body: 'Please also explain units for $E$ and $m$.',
+    });
+    assert.equal(openRev.status, 200);
+    const openRevJson = await openRev.json();
+    assert.equal(openRevJson.ok, true);
+    assert.ok(openRevJson.id);
+    assert.equal(openRevJson.reviews.length, 1);
+
+    // AI coding agent reads open margin reviews via CLI JSON
+    const cliReviews = await run(['review', 'list', '--target', createdDoc.id]);
+    assert.equal(cliReviews.length, 1);
+    assert.equal(cliReviews[0].id, openRevJson.id);
+    assert.equal(cliReviews[0].status, 'open');
+
+    // Reply via Web API
+    const replyRev = await postJson(
+      `/api/reviews/${openRevJson.id}/reply?repo=${encodeURIComponent(repoId)}`,
+      { csrf, body: 'Good catch — adding SI units now.' }
+    );
+    assert.equal(replyRev.status, 200);
+    const replyRevJson = await replyRev.json();
+    assert.equal(replyRevJson.reviews[0].replies.length, 1);
+
+    // Agent resolves via CLI
+    const resolvedCli = await run([
+      'review',
+      'resolve',
+      openRevJson.short_id,
+      '--note',
+      'Clarified SI units in section 1',
+    ]);
+    assert.equal(resolvedCli.status, 'resolved');
+
+    // Reopen via Web API
+    const reopenRev = await postJson(
+      `/api/reviews/${openRevJson.id}/reopen?repo=${encodeURIComponent(repoId)}`,
+      { csrf }
+    );
+    assert.equal(reopenRev.status, 200);
+    const reopenRevJson = await reopenRev.json();
+    assert.equal(reopenRevJson.reviews[0].status, 'open');
   } finally {
     if (started) {
       await run(['serve', '--stop'], false).catch(() => {});

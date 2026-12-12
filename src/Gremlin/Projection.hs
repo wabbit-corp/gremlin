@@ -674,6 +674,52 @@ applyOperation context database suppressedDocumentAdditives suppressedIssueMutat
       else execute database "DELETE FROM references_index WHERE source_type='doc' AND source_id=? AND kind=? AND target=?"
         [SqlText identifier, SqlText kind, SqlText target]
       reindexReference "doc" identifier kind target add
+   "review.open" -> do
+    identifier <- required "id"
+    targetKind <- required "target_kind"
+    targetId <- required "target_id"
+    quote <- required "quote"
+    prefix <- optionalDefault "prefix" ""
+    suffix <- optionalDefault "suffix" ""
+    body <- required "body"
+    created <- required "created_at"
+    agentId <- optional "agent_id"
+    unless ((targetKind :: Text) `elem` ["doc", "issue", "file"]) $
+      ioError (userError "review.open target_kind must be doc, issue, or file")
+    execute database
+      "INSERT OR REPLACE INTO margin_reviews(id,target_kind,target_id,quote,prefix,suffix,body,actor,agent_id,status,resolution_note,revision,created_at,updated_at,resolved_at,resolved_by) VALUES (?,?,?,?,?,?,?,?,?,'open',NULL,?,?,?,NULL,NULL)"
+      [SqlText identifier, SqlText targetKind, SqlText targetId, SqlText quote, SqlText prefix,
+       SqlText suffix, SqlText body, SqlText (dataEventActor event), maybe SqlNull SqlText agentId,
+       SqlText (dataEventId event), SqlText created, SqlText created]
+   "review.reply" -> do
+    replyId <- required "id"
+    reviewId <- required "review_id"
+    body <- required "body"
+    created <- required "created_at"
+    agentId <- optional "agent_id"
+    existing <- query database "SELECT 1 FROM margin_reviews WHERE id=?" [SqlText reviewId]
+    unless (null existing) $ do
+      execute database
+        "INSERT OR REPLACE INTO margin_review_replies(id,review_id,body,actor,agent_id,created_at) VALUES (?,?,?,?,?,?)"
+        [SqlText replyId, SqlText reviewId, SqlText body, SqlText (dataEventActor event),
+         maybe SqlNull SqlText agentId, SqlText created]
+      execute database
+        "UPDATE margin_reviews SET updated_at=? WHERE id=?"
+        [SqlText created, SqlText reviewId]
+   "review.resolve" -> do
+    reviewId <- required "id"
+    note <- optional "resolution_note"
+    resolvedAt <- required "resolved_at"
+    execute database
+      "UPDATE margin_reviews SET status='resolved',resolution_note=?,revision=?,updated_at=?,resolved_at=?,resolved_by=? WHERE id=?"
+      [maybe SqlNull SqlText note, SqlText (dataEventId event), SqlText resolvedAt, SqlText resolvedAt,
+       SqlText (dataEventActor event), SqlText reviewId]
+   "review.reopen" -> do
+    reviewId <- required "id"
+    reopenedAt <- required "reopened_at"
+    execute database
+      "UPDATE margin_reviews SET status='open',resolution_note=NULL,revision=?,updated_at=?,resolved_at=NULL,resolved_by=NULL WHERE id=?"
+      [SqlText (dataEventId event), SqlText reopenedAt, SqlText reviewId]
    "secret.set" -> do
     name <- required "name"
     description <- optional "description"
@@ -1024,6 +1070,10 @@ operationFields = Map.fromList
   , (("doc.remove", 1), common ["id", "base_revision", "updated_at"])
   , (("doc.tag", 1), common ["id", "add", "tags", "base_revision", "updated_at"])
   , (("doc.link", 1), common ["id", "add", "kind", "target", "base_revision", "updated_at"])
+  , (("review.open", 1), common ["id", "target_kind", "target_id", "quote", "prefix", "suffix", "body", "created_at"])
+  , (("review.reply", 1), common ["id", "review_id", "body", "created_at"])
+  , (("review.resolve", 1), common ["id", "resolution_note", "resolved_at"])
+  , (("review.reopen", 1), common ["id", "reopened_at"])
   , (("secret.set", 1), common ["name", "description", "epoch", "nonce", "ciphertext", "cipher_suite"])
   , (("secret.remove", 1), common ["name"])
   , (("tag.rename", 1), common ["tag", "replacement", "issue_ids", "document_ids", "updated_at"])

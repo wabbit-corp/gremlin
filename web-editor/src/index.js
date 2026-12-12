@@ -40,6 +40,7 @@ import {
 import { createWikilinkExtension } from './wikilink-autocomplete.js';
 import { createSlashMenuExtension } from './slash-menu.js';
 import { createSelectionBubbleController } from './selection-bubble.js';
+import { createMarginReviewsController } from './margin-reviews.js';
 import { openHistoryDrawer } from './history-drawer.js';
 import { createOutlineRailController } from './outline-rail.js';
 
@@ -926,12 +927,28 @@ function createEditorController(host, cfg) {
     openHistoryDrawer({ cfg, view, onToast: showToast });
   });
 
+  let outlineCtrl = { update: () => {}, refreshImmediate: () => {}, destroy: () => {} };
+  let reviewsCtrl = null;
   const bubbleCtrl = createSelectionBubbleController({
     cfg,
     toggleWrap,
     onToast: showToast,
     onDraftBadgeChange: (hasDraft) => {
       draftIssueBtn.hidden = !hasDraft || !cfg.createIssueUrl;
+    },
+    onReviewSelection: (v, from, to) => {
+      reviewsCtrl?.openComposer(v, from, to);
+    },
+  });
+
+  reviewsCtrl = createMarginReviewsController({
+    cfg,
+    onToast: showToast,
+    onEscalateToIssue: (seed) => {
+      bubbleCtrl.openDraftWithSeed(seed);
+    },
+    onReviewsChange: () => {
+      outlineCtrl.refreshImmediate?.();
     },
   });
 
@@ -1048,8 +1065,6 @@ function createEditorController(host, cfg) {
     },
   ]);
 
-  let outlineCtrl = { update: () => {}, destroy: () => {} };
-
   const state = EditorState.create({
     doc: initialDoc,
     extensions: [
@@ -1073,6 +1088,7 @@ function createEditorController(host, cfg) {
       ...createWikilinkExtension({ cfg }),
       ...createSlashMenuExtension(),
       bubbleCtrl.extension,
+      ...reviewsCtrl.extensions,
       ...conflictExtensions,
       previewCompartment.of(liveExtension),
       EditorView.updateListener.of((update) => {
@@ -1099,8 +1115,10 @@ function createEditorController(host, cfg) {
     parent: editorMount,
   });
 
+  reviewsCtrl.attachView(view);
+
   if (!isFormBacked) {
-    outlineCtrl = createOutlineRailController(host, view, cfg, { onToast: showToast });
+    outlineCtrl = createOutlineRailController(host, view, cfg, { onToast: showToast, reviewsCtrl });
   }
 
   // Re-render theme-sensitive diagrams (Mermaid) when user toggles Light <-> Dark theme.
@@ -1197,6 +1215,7 @@ function createEditorController(host, cfg) {
   };
   const onSseChange = () => {
     void syncFromServer();
+    void reviewsCtrl.syncFromServer();
   };
   window.addEventListener('gremlin:editor-incoming', onEditorIncoming);
   window.addEventListener('gremlin:sse-change', onSseChange);
@@ -1232,6 +1251,7 @@ function createEditorController(host, cfg) {
       window.removeEventListener('gremlin:sse-change', onSseChange);
       themeObserver.disconnect();
       outlineCtrl.destroy();
+      reviewsCtrl.destroy();
       if (resizeObserver) resizeObserver.disconnect();
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       if (draftTimer) clearTimeout(draftTimer);

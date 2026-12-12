@@ -10,6 +10,7 @@ import { resolveCodeLanguage, editorHighlightStyle } from '../src/code-highlight
 import { parseYamlFrontmatter, serializeYamlFrontmatter } from '../src/frontmatter-widget.js';
 import { scanFootnotes, parseCodeFenceInfo } from '../src/live-preview.js';
 import { findSlashTrigger, filterSlashCommands } from '../src/slash-menu.js';
+import { anchorReviewInDoc } from '../src/margin-reviews.js';
 
 test('countDocumentTasks counts tasks accurately and skips fenced code', () => {
   const doc = Text.of([
@@ -152,4 +153,20 @@ test('findSlashTrigger & filterSlashCommands detect /queries outside code fences
   // Inside inline code -> must NOT trigger
   const s3 = EditorState.create({ doc: 'Run `/bin', selection: { anchor: 9 } });
   assert.equal(findSlashTrigger(s3), null);
+});
+
+test('anchorReviewInDoc disambiguates duplicate quotes via prefix/suffix and detects outdated passages', () => {
+  const doc = 'Alpha foo bar.\nBeta foo baz.\nGamma wrapped\nline here.';
+  const second = anchorReviewInDoc(doc, { quote: 'foo', prefix: 'Beta ', suffix: ' baz.' });
+  assert.equal(second.outdated, false);
+  assert.equal(doc.slice(second.from, second.to), 'foo');
+  assert.equal(second.from, doc.indexOf('Beta foo') + 5);
+
+  const wrapped = anchorReviewInDoc(doc, { quote: 'wrapped line here' });
+  assert.equal(wrapped.outdated, false);
+  assert.equal(doc.slice(wrapped.from, wrapped.to), 'wrapped\nline here');
+
+  const gone = anchorReviewInDoc(doc, { quote: 'completely deleted sentence' });
+  assert.equal(gone.outdated, true);
+  assert.equal(gone.from, null);
 });

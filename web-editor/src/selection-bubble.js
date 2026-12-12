@@ -49,7 +49,13 @@ function suggestTitleFromSelection(selected) {
  * draft drawer — NEVER mutating Gremlin until the user explicitly clicks
  * `Save issue & insert link`.
  */
-export function createSelectionBubbleController({ cfg, toggleWrap, onToast, onDraftBadgeChange }) {
+export function createSelectionBubbleController({
+  cfg,
+  toggleWrap,
+  onToast,
+  onDraftBadgeChange,
+  onReviewSelection,
+}) {
   let activeView = null;
   let pointerDown = false;
   let linkMode = false;
@@ -390,11 +396,30 @@ export function createSelectionBubbleController({ cfg, toggleWrap, onToast, onDr
       })
     );
 
-    if (cfg.createIssueUrl) {
+    const showReview = Boolean(cfg.reviewsEnabled && onReviewSelection);
+    if (showReview || cfg.createIssueUrl) {
       const sep = document.createElement('span');
       sep.className = 'gsel-sep';
-      bubble.append(
-        sep,
+      bubble.appendChild(sep);
+    }
+
+    if (showReview) {
+      bubble.appendChild(
+        mk(
+          'Review',
+          'Add an anchored margin review comment on this passage',
+          () => {
+            const { from, to } = view.state.selection.main;
+            hideBubble();
+            onReviewSelection(view, from, to);
+          },
+          'gsel-btn-review'
+        )
+      );
+    }
+
+    if (cfg.createIssueUrl) {
+      bubble.appendChild(
         mk(
           '→ Issue',
           'Draft a new Gremlin issue from this selection (kept as draft until saved)',
@@ -519,6 +544,7 @@ export function createSelectionBubbleController({ cfg, toggleWrap, onToast, onDr
   return {
     extension: plugin,
     openExistingDraft: () => openDraftDrawer(null, null),
+    openDraftWithSeed: (seed) => openDraftDrawer(seed, null),
     hasDraft: () => Boolean(loadIssueDraft(cfg)),
   };
 }
