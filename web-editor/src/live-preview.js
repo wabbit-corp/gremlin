@@ -244,9 +244,18 @@ function activeLineNumbers(state) {
   return lines;
 }
 
+function endsWithUnescapedCloseBracket(str) {
+  if (!str.endsWith('\\]')) return false;
+  let backslashes = 0;
+  for (let i = str.length - 2; i >= 0 && str[i] === '\\'; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
 /**
- * Scans display math blocks (`$$...$$`, single-line or multi-line), skipping
- * excluded ranges (fenced code blocks and active conflicts).
+ * Scans display math blocks (`$$...$$` and `\[...\]`, single-line or multi-line),
+ * skipping excluded ranges (fenced code blocks and active conflicts).
  */
 export function scanDisplayMathBlocks(doc, excluded) {
   const isExcluded = (from, to) => excluded.some((r) => from < r.to && to > r.from);
@@ -262,54 +271,122 @@ export function scanDisplayMathBlocks(doc, excluded) {
     const trimmed = line.text.trim();
     if (!open) {
       // Single-line display math: `$$ E = mc^2 $$`
-      const single = trimmed.match(/^\$\$(.+?)\$\$$/);
-      if (single && !trimmed.startsWith('$$$')) {
+      const singleDollar = trimmed.match(/^\$\$(.+?)\$\$$/);
+      if (singleDollar && !trimmed.startsWith('$$$')) {
         blocks.push({
           from: line.from,
           to: line.to,
           startLine: ln,
           endLine: ln,
-          tex: single[1].trim(),
+          tex: singleDollar[1].trim(),
         });
         continue;
       }
-      // Opening fence of multi-line display math: `$$` (optionally with leading formula text)
+      // Single-line LaTeX display math: `\[ E = mc^2 \]`
+      if (trimmed.startsWith('\\[') && trimmed.length > 4 && endsWithUnescapedCloseBracket(trimmed)) {
+        const inner = trimmed.slice(2, -2).trim();
+        if (inner) {
+          blocks.push({
+            from: line.from,
+            to: line.to,
+            startLine: ln,
+            endLine: ln,
+            tex: inner,
+          });
+          continue;
+        }
+      }
+      // Opening fence of multi-line display math: `$$` or `\[` (optionally with leading formula text)
       if (/^\$\$/.test(trimmed) && !/^\$\$\$/.test(trimmed)) {
         open = {
+          kind: 'dollar',
+          from: line.from,
+          startLine: ln,
+          lines: [trimmed.slice(2)],
+        };
+      } else if (trimmed.startsWith('\\[')) {
+        open = {
+          kind: 'bracket',
           from: line.from,
           startLine: ln,
           lines: [trimmed.slice(2)],
         };
       }
+    } else if (open.kind === 'dollar' && /\$\$$/.test(trimmed)) {
+      const before = trimmed.slice(0, -2);
+      if (before) open.lines.push(before);
+      blocks.push({
+        from: open.from,
+        to: line.to,
+        startLine: open.startLine,
+        endLine: ln,
+        tex: open.lines.join('\n').trim(),
+      });
+      open = null;
+    } else if (open.kind === 'bracket' && endsWithUnescapedCloseBracket(trimmed)) {
+      const before = trimmed.slice(0, -2);
+      if (before) open.lines.push(before);
+      blocks.push({
+        from: open.from,
+        to: line.to,
+        startLine: open.startLine,
+        endLine: ln,
+        tex: open.lines.join('\n').trim(),
+      });
+      open = null;
     } else {
-      if (/\$\$$/.test(trimmed)) {
-        const before = trimmed.slice(0, -2);
-        if (before) open.lines.push(before);
-        blocks.push({
-          from: open.from,
-          to: line.to,
-          startLine: open.startLine,
-          endLine: ln,
-          tex: open.lines.join('\n').trim(),
-        });
-        open = null;
-      } else {
-        open.lines.push(line.text);
-      }
+      open.lines.push(line.text);
     }
   }
 
   return blocks;
 }
 
+/**
+ * Scans inline math spans supporting both `$...$` and LaTeX `\(...\)` delimiters.
+ */
+export function scanInlineMathSpans(text) {
+  const candidates = [];
+  let m;
+
+  // `$...$` (ignoring escaped `\$`, `$$`, and `$100` prices)
+  const dollarRe = /(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g;
+  while ((m = dollarRe.exec(text)) !== null) {
+    const start = m.index + m[1].length;
+    const end = start + m[2].length + 2;
+    candidates.push({ start, end, openLen: 1, closeLen: 1, tex: m[2] });
+  }
+
+  // LaTeX `\(...\)` (ignoring escaped `\\(` and empty `\(\)`)
+  const parenRe = /(^|[^\\])((?:\\\\)*)\\\(((?:[^\\\n]|\\[^)])+?)\\\)/g;
+  while ((m = parenRe.exec(text)) !== null) {
+    const start = m.index + m[1].length + m[2].length;
+    const end = start + m[3].length + 4;
+    const tex = m[3].trim();
+    if (!tex) continue;
+    candidates.push({ start, end, openLen: 2, closeLen: 2, tex });
+  }
+
+  candidates.sort((a, b) => a.start - b.start || a.end - b.end);
+  const spans = [];
+  let cursor = 0;
+  for (const c of candidates) {
+    if (c.start < cursor) continue;
+    spans.push(c);
+    cursor = c.end;
+  }
+  return spans;
+}
+
 class KatexWidget extends WidgetType {
-  constructor(tex, displayMode, sourceFrom, isPreview = false, katex = null) {
+  constructor(tex, displayMode, sourceFrom, isPreview = false, katex = null, openLen = displayMode ? 2 : 1) {
     super();
     this.tex = tex;
     this.displayMode = displayMode;
     this.sourceFrom = sourceFrom;
     this.isPreview = isPreview;
     this.katex = katex;
+    this.openLen = openLen;
   }
 
   eq(other) {
@@ -364,7 +441,7 @@ class KatexWidget extends WidgetType {
         } catch {
           // fallback to sourceFrom
         }
-        const target = Math.min(basePos + (this.displayMode ? 2 : 1), view.state.doc.length);
+        const target = Math.min(basePos + this.openLen, view.state.doc.length);
         view.dispatch({ selection: { anchor: target } });
         view.focus();
       });
@@ -1095,24 +1172,22 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
     }
   }
 
-  // 2. Inline KaTeX `$...$` (not inside code, ignoring escaped `\$` and `$100` prices)
-  const mathRe = /(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g;
-  while ((m = mathRe.exec(text)) !== null) {
-    const dollarStart = base + m.index + m[1].length;
-    const dollarEnd = dollarStart + m[2].length + 2;
-    if (overlapsOccupied(dollarStart, dollarEnd)) continue;
-    reserve(dollarStart, dollarEnd);
-    const tex = m[2];
-    if (!selectionTouches(state.selection, dollarStart, dollarEnd)) {
+  // 2. Inline KaTeX (`$...$` and LaTeX `\(...\)`, outside code spans)
+  for (const span of scanInlineMathSpans(text)) {
+    const mathStart = base + span.start;
+    const mathEnd = base + span.end;
+    if (overlapsOccupied(mathStart, mathEnd)) continue;
+    reserve(mathStart, mathEnd);
+    if (!selectionTouches(state.selection, mathStart, mathEnd)) {
       decos.push(
         Decoration.replace({
-          widget: new KatexWidget(tex, false, dollarStart, false, katex),
-        }).range(dollarStart, dollarEnd)
+          widget: new KatexWidget(span.tex, false, mathStart, false, katex, span.openLen),
+        }).range(mathStart, mathEnd)
       );
     } else {
-      decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(dollarStart, dollarStart + 1));
-      decos.push(Decoration.mark({ class: 'cm-live-math-src' }).range(dollarStart + 1, dollarEnd - 1));
-      decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(dollarEnd - 1, dollarEnd));
+      decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(mathStart, mathStart + span.openLen));
+      decos.push(Decoration.mark({ class: 'cm-live-math-src' }).range(mathStart + span.openLen, mathEnd - span.closeLen));
+      decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(mathEnd - span.closeLen, mathEnd));
     }
   }
 

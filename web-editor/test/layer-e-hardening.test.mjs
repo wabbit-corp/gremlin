@@ -14,6 +14,7 @@ import {
 } from '../src/markdown-structure.js';
 import { normalizeCodeLang, fullInfoCodeParserExtension } from '../src/code-highlight.js';
 import { renderCellInlineHtml } from '../src/table-widget.js';
+import { scanDisplayMathBlocks, scanInlineMathSpans } from '../src/live-preview.js';
 import { extractHeadingsFromDoc } from '../src/outline-rail.js';
 import { findSlashTrigger } from '../src/slash-menu.js';
 import { merge3, diffLines, hasConflictSentinels } from '../src/merge3.js';
@@ -43,6 +44,53 @@ test('renderCellInlineHtml preserves underscores in link hrefs and strips javasc
   const xss = renderCellInlineHtml('[click](javascript:alert(1))', null);
   assert.match(xss, /href="#"/);
   assert.doesNotMatch(xss, /javascript:/i);
+});
+
+test('math scanners and table cells support both $...$/$$...$$ and LaTeX \\(...\\)/\\[...\\]', () => {
+  const doc = Text.of([
+    'More precisely, let \\(D\\) be a domain with $f(x) = x^2$.',
+    '',
+    '\\[',
+    'r_S : D \\longrightarrow \\text{Text}',
+    '\\]',
+    '',
+    '\\[ a + b \\]',
+    '',
+    '$$',
+    'E = mc^2',
+    '$$',
+    '',
+    '```latex',
+    '\\[',
+    'ignored_in_code',
+    '\\]',
+    '```',
+  ]);
+  const codeFenceStart = doc.line(13).from;
+  const codeFenceEnd = doc.line(17).to;
+  const displayBlocks = scanDisplayMathBlocks(doc, [{ from: codeFenceStart, to: codeFenceEnd }]);
+  assert.equal(displayBlocks.length, 3);
+  assert.equal(displayBlocks[0].tex, 'r_S : D \\longrightarrow \\text{Text}');
+  assert.equal(displayBlocks[0].startLine, 3);
+  assert.equal(displayBlocks[0].endLine, 5);
+  assert.equal(displayBlocks[1].tex, 'a + b');
+  assert.equal(displayBlocks[2].tex, 'E = mc^2');
+
+  const spans = scanInlineMathSpans('Let \\(D\\) be a domain, $f(x)$ a map, \\\\(not math\\\\), and \\$100 price.');
+  assert.deepEqual(
+    spans.map((s) => ({ tex: s.tex, openLen: s.openLen })),
+    [
+      { tex: 'D', openLen: 2 },
+      { tex: 'f(x)', openLen: 1 },
+    ]
+  );
+
+  const fakeKatex = { renderToString: (tex) => `<k>${tex}</k>` };
+  const cellHtml = renderCellInlineHtml('Domain \\(D\\) and $x < y$ with `\\(code\\)`<br>next line', fakeKatex);
+  assert.match(cellHtml, /<span class="cm-live-math-inline"><k>D<\/k><\/span>/);
+  assert.match(cellHtml, /<span class="cm-live-math-inline"><k>x < y<\/k><\/span>/);
+  assert.match(cellHtml, /<code>\\\(code\\\)<\/code>/);
+  assert.match(cellHtml, /<br>next line/);
 });
 
 test('normalizeCodeLang, parseCodeFenceInfo, and fullInfoCodeParserExtension highlight fences even when title precedes language', () => {

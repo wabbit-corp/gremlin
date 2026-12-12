@@ -289,18 +289,24 @@ export function renderCellInlineHtml(rawText, katex) {
   s = s.replace(/<br\s*\/?>/gi, () => stash('<br>'));
 
   if (katex) {
-    s = s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (m, pre, tex) => {
+    const renderKatexInline = (rawMatch, prefix, tex) => {
+      const cleaned = tex.trim();
+      if (!cleaned) return rawMatch;
       try {
-        const rendered = katex.renderToString(tex.trim(), {
+        const rendered = katex.renderToString(cleaned, {
           displayMode: false,
           throwOnError: false,
           strict: false,
         });
-        return `${pre}${stash(`<span class="cm-live-math-inline">${rendered}</span>`)}`;
+        return `${prefix}${stash(`<span class="cm-live-math-inline">${rendered}</span>`)}`;
       } catch {
-        return m;
+        return rawMatch;
       }
-    });
+    };
+    s = s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, renderKatexInline);
+    s = s.replace(/(^|[^\\])((?:\\\\)*)\\\(((?:[^\\\n]|\\[^)])+?)\\\)/g, (m, pre, bs, tex) =>
+      renderKatexInline(m, `${pre}${bs}`, tex)
+    );
   }
 
   s = escapeHtml(s);
