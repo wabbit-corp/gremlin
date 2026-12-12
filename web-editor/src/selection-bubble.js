@@ -1,12 +1,19 @@
 import { ViewPlugin } from '@codemirror/view';
+import { isSafeUrl } from './markdown-structure.js';
 
 function draftIssueKey(cfg) {
+  return `gremlin:draft-issue:v2:${JSON.stringify([cfg.repoId || 'default'])}`;
+}
+
+function legacyDraftIssueKey(cfg) {
   return `gremlin:draft-issue:v1:${cfg.repoId || 'default'}`;
 }
 
 function loadIssueDraft(cfg) {
   try {
-    const raw = window.localStorage.getItem(draftIssueKey(cfg));
+    const raw =
+      window.localStorage.getItem(draftIssueKey(cfg)) ||
+      window.localStorage.getItem(legacyDraftIssueKey(cfg));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed.title === 'string' ? parsed : null;
@@ -18,14 +25,17 @@ function loadIssueDraft(cfg) {
 function saveIssueDraft(cfg, draft) {
   try {
     window.localStorage.setItem(draftIssueKey(cfg), JSON.stringify(draft));
+    window.localStorage.removeItem(legacyDraftIssueKey(cfg));
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
 function clearIssueDraft(cfg) {
   try {
     window.localStorage.removeItem(draftIssueKey(cfg));
+    window.localStorage.removeItem(legacyDraftIssueKey(cfg));
   } catch {
     // ignore
   }
@@ -78,6 +88,7 @@ export function createSelectionBubbleController({
     if (bubbleEl) return bubbleEl;
     const el = document.createElement('div');
     el.className = 'gsel-bubble';
+    el.dataset.gremlinPortal = 'true';
     el.setAttribute('role', 'toolbar');
     el.setAttribute('aria-label', 'Selection formatting');
     el.hidden = true;
@@ -111,6 +122,8 @@ export function createSelectionBubbleController({
 
     const backdrop = document.createElement('div');
     backdrop.className = 'gdraft-modal';
+    backdrop.dataset.gremlinPortal = 'true';
+    backdrop.dataset.gremlinOverlay = 'true';
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-label', 'Draft new issue');
@@ -190,7 +203,7 @@ export function createSelectionBubbleController({
     errBox.hidden = true;
 
     const persistDraft = () => {
-      saveIssueDraft(cfg, {
+      const ok = saveIssueDraft(cfg, {
         title: titleInput.value,
         status: statusSelect.value,
         tags: tagsInput.value,
@@ -198,6 +211,7 @@ export function createSelectionBubbleController({
         updatedAt: new Date().toISOString(),
       });
       notifyBadge();
+      return ok;
     };
     titleInput.addEventListener('input', persistDraft);
     statusSelect.addEventListener('change', persistDraft);
@@ -238,8 +252,15 @@ export function createSelectionBubbleController({
 
     closeBtn.addEventListener('click', closeModal);
     keepDraftBtn.addEventListener('click', () => {
-      persistDraft();
-      if (onToast) onToast('Issue kept in local draft — not written to Gremlin yet.', { tone: 'info' });
+      const saved = persistDraft();
+      if (onToast) {
+        onToast(
+          saved
+            ? 'Issue kept in local draft — not written to Gremlin yet.'
+            : 'Browser storage is full — draft could not be cached locally.',
+          { tone: saved ? 'info' : 'warn' }
+        );
+      }
       closeModal();
     });
     discardDraftBtn.addEventListener('click', () => {
@@ -349,6 +370,12 @@ export function createSelectionBubbleController({
         e.preventDefault();
         const url = input.value.trim();
         if (url) {
+          if (!isSafeUrl(url)) {
+            onToast?.('Rejected unsafe link URL scheme. Use https://, http://, mailto:, gremlin:/, or a relative path.', {
+              tone: 'warn',
+            });
+            return;
+          }
           const { from, to } = view.state.selection.main;
           const selected = view.state.doc.sliceString(from, to);
           const insert = `[${selected}](${url})`;
@@ -490,6 +517,7 @@ export function createSelectionBubbleController({
   const plugin = ViewPlugin.fromClass(
     class {
       constructor(view) {
+        this.view = view;
         activeView = view;
         this.onPointerDown = (e) => {
           if (bubbleEl && bubbleEl.contains(e.target)) return;

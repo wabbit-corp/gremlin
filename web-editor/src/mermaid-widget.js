@@ -88,27 +88,43 @@ function getMermaidThemeConfig() {
   };
 }
 
-// Keep a small SVG cache keyed by `${theme}|${code}` so re-renders during
-// cursor movement are instantaneous with zero flicker or layout jump.
+// Keep a small SVG cache keyed by `${theme}|${code}` storing `{ renderId, svg }`
+// so each mounted widget instance can namespace SVG element IDs uniquely without
+// colliding when identical diagrams appear twice on the same page.
 const svgCache = new Map();
+let mermaidRenderQueue = Promise.resolve();
+let instanceCounter = 0;
 
-async function renderMermaidSvg(code) {
-  const themeKey = isDarkTheme() ? 'dark' : 'light';
+function namespaceMermaidSvg(entry, instanceId) {
+  if (!entry || !entry.svg || !entry.renderId) return '';
+  return entry.svg.split(entry.renderId).join(instanceId);
+}
+
+function enqueueMermaidRender(code, themeKey) {
   const cacheKey = `${themeKey}|${code}`;
   if (svgCache.has(cacheKey)) {
-    return svgCache.get(cacheKey);
+    return Promise.resolve(svgCache.get(cacheKey));
   }
-  const mermaid = await loadMermaid();
-  mermaid.initialize(getMermaidThemeConfig());
-  mermaidCounter += 1;
-  const renderId = `gremlin-mmd-${mermaidCounter}`;
-  const { svg } = await mermaid.render(renderId, code);
-  if (svgCache.size > 40) {
-    const oldest = svgCache.keys().next().value;
-    svgCache.delete(oldest);
-  }
-  svgCache.set(cacheKey, svg);
-  return svg;
+  const run = async () => {
+    if (svgCache.has(cacheKey)) {
+      return svgCache.get(cacheKey);
+    }
+    const mermaid = await loadMermaid();
+    mermaid.initialize(getMermaidThemeConfig());
+    mermaidCounter += 1;
+    const renderId = `gremlin-mmd-${mermaidCounter}`;
+    const { svg } = await mermaid.render(renderId, code);
+    const entry = { renderId, svg };
+    if (svgCache.size > 40) {
+      const oldest = svgCache.keys().next().value;
+      svgCache.delete(oldest);
+    }
+    svgCache.set(cacheKey, entry);
+    return entry;
+  };
+  const task = mermaidRenderQueue.then(run, run);
+  mermaidRenderQueue = task.catch(() => {});
+  return task;
 }
 
 export class MermaidBlockWidget extends WidgetType {
@@ -125,8 +141,7 @@ export class MermaidBlockWidget extends WidgetType {
       other instanceof MermaidBlockWidget &&
       other.code === this.code &&
       other.isPreview === this.isPreview &&
-      other.themeKey === this.themeKey &&
-      other.sourceFrom === this.sourceFrom
+      other.themeKey === this.themeKey
     );
   }
 
@@ -148,9 +163,11 @@ export class MermaidBlockWidget extends WidgetType {
 
     const trimmed = this.code.trim();
     const cacheKey = `${this.themeKey}|${trimmed}`;
+    instanceCounter += 1;
+    const instanceId = `gremlin-mmd-inst-${instanceCounter}`;
 
-    const applySvg = (svg) => {
-      stage.innerHTML = svg;
+    const applyEntry = (entry) => {
+      stage.innerHTML = namespaceMermaidSvg(entry, instanceId);
       card.classList.remove('is-loading', 'is-error');
       if (view.dom.isConnected) view.requestMeasure();
     };
@@ -158,14 +175,14 @@ export class MermaidBlockWidget extends WidgetType {
     if (!trimmed) {
       stage.innerHTML = '<span class="cm-live-mermaid-msg">Empty Mermaid diagram</span>';
     } else if (svgCache.has(cacheKey)) {
-      applySvg(svgCache.get(cacheKey));
+      applyEntry(svgCache.get(cacheKey));
     } else {
       card.classList.add('is-loading');
       stage.innerHTML = '<span class="cm-live-mermaid-msg">Rendering diagram…</span>';
-      renderMermaidSvg(trimmed)
-        .then((svg) => {
+      enqueueMermaidRender(trimmed, this.themeKey)
+        .then((entry) => {
           if (!wrap.isConnected) return;
-          applySvg(svg);
+          applyEntry(entry);
         })
         .catch((err) => {
           if (!wrap.isConnected) return;

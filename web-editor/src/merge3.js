@@ -105,21 +105,24 @@ export function diffLines(a, b) {
   return hunks;
 }
 
+const MAX_MYERS_EDIT_DISTANCE = 2000;
+
 /**
  * Computes edit operations (0 = equal, -1 = delete from a, +1 = insert from b)
  * using Myers O(ND) algorithm. Falls back to whole-slice replacement if edit
- * distance exceeds an extreme safeguard cap.
+ * distance exceeds MAX_MYERS_EDIT_DISTANCE so large rewrites stay O(n + m).
  */
 function myersOps(a, b) {
   const n = a.length;
   const m = b.length;
   const max = n + m;
-  const offset = max;
-  const v = new Int32Array(2 * max + 1);
+  const cap = Math.min(max, MAX_MYERS_EDIT_DISTANCE);
+  const offset = cap;
+  const v = new Int32Array(2 * cap + 1);
   const trace = [];
 
   let foundD = -1;
-  for (let d = 0; d <= max; d += 1) {
+  for (let d = 0; d <= cap; d += 1) {
     trace.push(v.slice());
     for (let k = -d; k <= d; k += 2) {
       let x;
@@ -140,6 +143,14 @@ function myersOps(a, b) {
       }
     }
     if (foundD >= 0) break;
+  }
+
+  if (foundD < 0) {
+    // Safeguard fallback: treat the differing middle slice as a single replace hunk.
+    const fallback = new Array(n + m);
+    for (let i = 0; i < n; i += 1) fallback[i] = -1;
+    for (let j = 0; j < m; j += 1) fallback[n + j] = 1;
+    return fallback;
   }
 
   // Backtrack to construct edit operations.
@@ -500,6 +511,14 @@ export function formatConflictSentinel(id, localText, incomingText) {
     ensureTrailingNewline(incomingText) +
     `>>>>>>> INCOMING (#${id})\n`
   );
+}
+
+/**
+ * On-spine check detecting unresolved Gremlin conflict sentinel blocks in text.
+ */
+export function hasConflictSentinels(text) {
+  const s = String(text || '');
+  return /^<<<<<<< YOURS \(#\d+\)$/m.test(s) || /^>>>>>>> INCOMING \(#\d+\)$/m.test(s);
 }
 
 /**

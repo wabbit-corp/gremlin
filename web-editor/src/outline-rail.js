@@ -1,41 +1,34 @@
 import { EditorView } from '@codemirror/view';
 import { renderLocalGraphCard, renderUnlinkedMentionsCard } from './local-graph.js';
+import { findYamlFrontmatterRange, scanFencedCodeBlocks } from './markdown-structure.js';
 
 /**
  * Extracts ATX headings (`#`..`####`) from a CodeMirror `Text` document,
- * skipping fenced code blocks cleanly.
+ * skipping leading YAML frontmatter and fenced code blocks cleanly.
  */
 export function extractHeadingsFromDoc(doc) {
   const headings = [];
-  let inFence = null;
+  const fm = findYamlFrontmatterRange(doc);
+  const fences = scanFencedCodeBlocks(doc, fm);
+  const startLn = fm ? fm.endLine + 1 : 1;
 
-  for (let ln = 1; ln <= doc.lines; ln += 1) {
+  for (let ln = startLn; ln <= doc.lines; ln += 1) {
+    if (fences.some((b) => ln >= b.startLine && ln <= b.endLine)) continue;
     const line = doc.line(ln);
-    const text = line.text;
-    if (!inFence) {
-      const fm = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (fm) {
-        inFence = { char: fm[1][0], len: fm[1].length };
-        continue;
+    const hm = line.text.match(/^(#{1,4})\s+(.+?)\s*#*\s*$/);
+    if (hm) {
+      const cleanTitle = hm[2]
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/[*_`~]/g, '')
+        .trim();
+      if (cleanTitle) {
+        headings.push({
+          level: hm[1].length,
+          text: cleanTitle,
+          lineNumber: ln,
+          from: line.from,
+        });
       }
-      const hm = text.match(/^(#{1,4})\s+(.+?)\s*#*\s*$/);
-      if (hm) {
-        const cleanTitle = hm[2]
-          .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-          .replace(/[*_`~]/g, '')
-          .trim();
-        if (cleanTitle) {
-          headings.push({
-            level: hm[1].length,
-            text: cleanTitle,
-            lineNumber: ln,
-            from: line.from,
-          });
-        }
-      }
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${inFence.char}{${inFence.len},}\\s*$`);
-      if (closeRe.test(text)) inFence = null;
     }
   }
   return headings;
@@ -55,14 +48,12 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
   let updateTimer = null;
   let scrollRaf = null;
   let mobileGraphEl = null;
+  let localGraph = cfg.localGraph || null;
   let unlinkedList = Array.isArray(cfg.unlinkedMentions) ? [...cfg.unlinkedMentions] : [];
   const reviewsCtrl = callbacks.reviewsCtrl || null;
 
-  const hasGraph = Boolean(
-    cfg.localGraph &&
-      Array.isArray(cfg.localGraph.neighbors) &&
-      cfg.localGraph.neighbors.length > 0
-  );
+  const hasGraph = () =>
+    Boolean(localGraph && Array.isArray(localGraph.neighbors) && localGraph.neighbors.length > 0);
 
   const renderMobilePanels = () => {
     if (mobileGraphEl) {
@@ -71,14 +62,14 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
     }
     const hasUnlinked = unlinkedList.length > 0;
     const hasReviews = Boolean(reviewsCtrl && reviewsCtrl.enabled);
-    if (!hasGraph && !hasUnlinked && !hasReviews) return;
+    if (!hasGraph() && !hasUnlinked && !hasReviews) return;
 
     const details = document.createElement('details');
     details.className = 'detail-section ggraph-mobile-details';
     if (hasReviews && reviewsCtrl.openCount() > 0) details.open = true;
     const parts = [];
     if (hasReviews) parts.push(`Margin reviews (${reviewsCtrl.openCount()})`);
-    if (hasGraph) parts.push(`Local graph (${cfg.localGraph.neighbors.length})`);
+    if (hasGraph()) parts.push(`Local graph (${localGraph.neighbors.length})`);
     if (hasUnlinked) parts.push(`Unlinked (${unlinkedList.length})`);
     const sum = document.createElement('summary');
     sum.className = 'ggraph-mobile-summary';
@@ -89,8 +80,8 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       const mobileReviews = reviewsCtrl.renderPanel(view.state.doc.toString());
       if (mobileReviews) details.appendChild(mobileReviews);
     }
-    if (hasGraph) {
-      const mobileCard = renderLocalGraphCard(cfg.localGraph);
+    if (hasGraph()) {
+      const mobileCard = renderLocalGraphCard(localGraph);
       if (mobileCard) details.appendChild(mobileCard);
     }
     if (hasUnlinked) {
@@ -156,7 +147,7 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
     const showHeadings = headings.length >= 2;
     const hasUnlinked = unlinkedList.length > 0;
     const hasReviews = Boolean(reviewsCtrl && reviewsCtrl.enabled);
-    if (!showHeadings && !hasGraph && !hasUnlinked && !hasReviews) {
+    if (!showHeadings && !hasGraph() && !hasUnlinked && !hasReviews) {
       rail.hidden = true;
       rail.innerHTML = '';
       buttons = [];
@@ -220,8 +211,8 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       const reviewsEl = reviewsCtrl.renderPanel(view.state.doc.toString());
       if (reviewsEl) rail.appendChild(reviewsEl);
     }
-    if (hasGraph) {
-      const graphEl = renderLocalGraphCard(cfg.localGraph);
+    if (hasGraph()) {
+      const graphEl = renderLocalGraphCard(localGraph);
       if (graphEl) rail.appendChild(graphEl);
     }
     if (hasUnlinked) {
@@ -254,6 +245,22 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
     },
     refreshImmediate: () => {
       if (view.dom.isConnected) {
+        render();
+        renderMobilePanels();
+      }
+    },
+    updateExternalMetadata: (nextCfg) => {
+      if (!nextCfg) return;
+      let changed = false;
+      if (nextCfg.localGraph !== undefined) {
+        localGraph = nextCfg.localGraph;
+        changed = true;
+      }
+      if (Array.isArray(nextCfg.unlinkedMentions)) {
+        unlinkedList = [...nextCfg.unlinkedMentions];
+        changed = true;
+      }
+      if (changed && view.dom.isConnected) {
         render();
         renderMobilePanels();
       }

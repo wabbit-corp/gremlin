@@ -8,6 +8,8 @@
 
 import { HighlightStyle, StreamLanguage } from '@codemirror/language';
 import { tags as t } from '@lezer/highlight';
+import { parseCode } from '@lezer/markdown';
+import { parseCodeFenceInfo } from './markdown-structure.js';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { rust } from '@codemirror/lang-rust';
@@ -200,19 +202,40 @@ const LANGUAGE_FACTORIES = {
 
 export function normalizeCodeLang(raw) {
   if (!raw) return '';
-  const first = String(raw).trim().split(/[\s,{]/)[0].toLowerCase();
-  return Object.prototype.hasOwnProperty.call(LANGUAGE_FACTORIES, first) ? first : '';
+  const parsed = parseCodeFenceInfo(raw);
+  const lang = parsed.lang.toLowerCase();
+  if (lang && Object.prototype.hasOwnProperty.call(LANGUAGE_FACTORIES, lang)) {
+    return lang;
+  }
+  // Fallback: infer language from `title="Foo.hs"` extension when no explicit lang token is given.
+  if (parsed.title) {
+    const extMatch = parsed.title.toLowerCase().match(/\.([a-z0-9+]+)$/);
+    if (extMatch && Object.prototype.hasOwnProperty.call(LANGUAGE_FACTORIES, extMatch[1])) {
+      return extMatch[1];
+    }
+  }
+  return '';
 }
 
 /**
- * Synchronous resolver passed to `@codemirror/lang-markdown`'s `codeLanguages`
- * option so fenced code blocks parse & highlight immediately on frame 1 in both
- * Live Preview and Source modes.
+ * Synchronous resolver for fenced code languages.
  */
 export function resolveCodeLanguage(info) {
   const key = normalizeCodeLang(info);
   if (!key) return null;
   return cached(key, LANGUAGE_FACTORIES[key]);
+}
+
+/**
+ * `@lezer/markdown` `parseCode` extension that receives the FULL `CodeInfo`
+ * string (unlike `@codemirror/lang-markdown`'s built-in `codeLanguages` option,
+ * which strips everything after the first whitespace and broke
+ * ```` ```title="Merge.hs" haskell {2-3} ````).
+ */
+export function fullInfoCodeParserExtension() {
+  return parseCode({
+    codeParser: (info) => resolveCodeLanguage(info)?.parser ?? null,
+  });
 }
 
 /**

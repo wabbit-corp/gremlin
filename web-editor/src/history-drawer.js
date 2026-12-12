@@ -87,6 +87,8 @@ export function openHistoryDrawer({ cfg, view, onToast }) {
 
   const backdrop = document.createElement('div');
   backdrop.className = 'ghist-modal';
+  backdrop.dataset.gremlinPortal = 'true';
+  backdrop.dataset.gremlinOverlay = 'true';
   backdrop.setAttribute('role', 'dialog');
   backdrop.setAttribute('aria-modal', 'true');
   backdrop.setAttribute('aria-label', 'Revision history');
@@ -130,11 +132,13 @@ export function openHistoryDrawer({ cfg, view, onToast }) {
   document.body.appendChild(backdrop);
 
   const blobCache = new Map();
+  const fetchCtrl = new AbortController();
   let revisions = [];
   let selectedIdx = 0;
   let viewMode = 'diff'; // 'diff' | 'snapshot'
 
   const closeModal = () => {
+    fetchCtrl.abort();
     backdrop.remove();
     view.focus();
   };
@@ -157,6 +161,7 @@ export function openHistoryDrawer({ cfg, view, onToast }) {
     const res = await fetch(`${cfg.fileRevisionUrl}${sep}sha=${encodeURIComponent(rev.revision)}`, {
       headers: { Accept: 'application/json' },
       credentials: 'same-origin',
+      signal: fetchCtrl.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
@@ -210,7 +215,7 @@ export function openHistoryDrawer({ cfg, view, onToast }) {
 
     try {
       const snap = await loadRevisionContent(rev);
-      if (revisions[selectedIdx] !== rev) return;
+      if (!backdrop.isConnected || revisions[selectedIdx] !== rev) return;
       const currentDoc = view.state.doc.toString();
       restoreBtn.disabled = snap === currentDoc;
       restoreBtn.title =
@@ -243,7 +248,12 @@ export function openHistoryDrawer({ cfg, view, onToast }) {
         contentHost.appendChild(pre);
       }
     } catch (err) {
-      contentHost.innerHTML = `<p class="ghist-empty">Could not load revision: ${err?.message || 'error'}</p>`;
+      if (err?.name === 'AbortError' || !backdrop.isConnected) return;
+      contentHost.replaceChildren();
+      const errEl = document.createElement('p');
+      errEl.className = 'ghist-empty';
+      errEl.textContent = `Could not load revision: ${err?.message || 'error'}`;
+      contentHost.appendChild(errEl);
     }
   };
 
@@ -311,15 +321,22 @@ export function openHistoryDrawer({ cfg, view, onToast }) {
   fetch(cfg.historyUrl, {
     headers: { Accept: 'application/json', 'Cache-Control': 'no-store' },
     credentials: 'same-origin',
+    signal: fetchCtrl.signal,
   })
     .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
     .then((data) => {
+      if (!backdrop.isConnected) return;
       revisions = Array.isArray(data.revisions) ? data.revisions : [];
       selectedIdx = 0;
       renderList();
       void renderDetail();
     })
     .catch((err) => {
-      sidebar.innerHTML = `<p class="ghist-empty">Failed to load history: ${err?.message || 'error'}</p>`;
+      if (err?.name === 'AbortError' || !backdrop.isConnected) return;
+      sidebar.replaceChildren();
+      const errEl = document.createElement('p');
+      errEl.className = 'ghist-empty';
+      errEl.textContent = `Failed to load history: ${err?.message || 'error'}`;
+      sidebar.appendChild(errEl);
     });
 }

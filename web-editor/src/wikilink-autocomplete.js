@@ -34,6 +34,7 @@ export function createWikilinkExtension({ cfg }) {
     triggerFrom: 0,
     query: '',
     items: [],
+    errorMsg: null,
     activeIndex: 0,
     fetchTimer: null,
     fetchCtrl: null,
@@ -45,6 +46,8 @@ export function createWikilinkExtension({ cfg }) {
     if (state.popupEl) return state.popupEl;
     const el = document.createElement('div');
     el.className = 'gwiki-popup';
+    el.dataset.gremlinPortal = 'true';
+    el.dataset.gremlinOverlay = 'true';
     el.setAttribute('role', 'listbox');
     el.setAttribute('aria-label', 'Link reference suggestions');
     el.hidden = true;
@@ -64,6 +67,7 @@ export function createWikilinkExtension({ cfg }) {
     }
     state.open = false;
     state.items = [];
+    state.errorMsg = null;
     state.activeIndex = 0;
     if (state.popupEl) {
       state.popupEl.hidden = true;
@@ -128,6 +132,15 @@ export function createWikilinkExtension({ cfg }) {
       ? `Link reference matching “${state.query}”`
       : 'Link an issue, document, or file…';
     popup.appendChild(header);
+
+    if (state.errorMsg) {
+      const errEl = document.createElement('div');
+      errEl.className = 'gwiki-empty';
+      errEl.textContent = state.errorMsg;
+      popup.appendChild(errEl);
+      positionPopup(view);
+      return;
+    }
 
     if (loading && state.items.length === 0) {
       const empty = document.createElement('div');
@@ -197,15 +210,25 @@ export function createWikilinkExtension({ cfg }) {
         credentials: 'same-origin',
         signal: state.fetchCtrl.signal,
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (!state.open || state.query !== query) return;
+        state.items = [];
+        state.errorMsg = `Could not search workspace (HTTP ${res.status}).`;
+        renderPopup(view, false);
+        return;
+      }
       const data = await res.json();
       if (!state.open || state.query !== query) return;
+      state.errorMsg = null;
       const raw = Array.isArray(data.results) ? data.results : [];
       state.items = raw.filter((r) => ['issue', 'doc', 'file', 'commit'].includes(r.kind)).slice(0, 10);
       state.activeIndex = Math.min(state.activeIndex, Math.max(0, state.items.length - 1));
       renderPopup(view, false);
-    } catch {
-      // Ignore aborts / transient failures.
+    } catch (err) {
+      if (err?.name === 'AbortError' || !state.open || state.query !== query) return;
+      state.items = [];
+      state.errorMsg = 'Workspace search is currently unavailable.';
+      renderPopup(view, false);
     }
   };
 
@@ -232,6 +255,7 @@ export function createWikilinkExtension({ cfg }) {
     state.view = view;
 
     if (queryChanged) {
+      state.errorMsg = null;
       renderPopup(view, true);
       if (state.fetchTimer) clearTimeout(state.fetchTimer);
       state.fetchTimer = setTimeout(() => {

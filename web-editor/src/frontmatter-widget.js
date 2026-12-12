@@ -122,6 +122,8 @@ export function serializeYamlFrontmatter(entries) {
   return lines.join('\n');
 }
 
+const frontmatterDomState = new WeakMap();
+
 export class FrontmatterWidget extends WidgetType {
   constructor(frontmatter, onToggleRaw) {
     super();
@@ -137,11 +139,8 @@ export class FrontmatterWidget extends WidgetType {
   }
 
   updateDOM(dom) {
-    if (dom.dataset.selfSyncing === 'true') {
-      dom.dataset.selfSyncing = 'false';
-      return true;
-    }
-    return false;
+    const st = frontmatterDomState.get(dom);
+    return Boolean(st && st.getLastRaw() === this.frontmatter.raw);
   }
 
   toDOM(view) {
@@ -195,13 +194,16 @@ export class FrontmatterWidget extends WidgetType {
       if (next === lastRaw) return;
       const docText = view.state.doc.toString();
       if (!docText.startsWith(lastRaw)) return;
-      wrap.dataset.selfSyncing = 'true';
       const oldLen = lastRaw.length;
       lastRaw = next;
       view.dispatch({
         changes: { from: 0, to: oldLen, insert: next },
       });
     };
+
+    frontmatterDomState.set(wrap, {
+      getLastRaw: () => lastRaw,
+    });
 
     const renderBody = () => {
       toggleBtn.textContent = `${collapsed ? '›' : '⌄'} Properties (${model.length})`;
@@ -344,6 +346,10 @@ export class FrontmatterWidget extends WidgetType {
 
     renderBody();
     return wrap;
+  }
+
+  destroy(dom) {
+    if (dom) frontmatterDomState.delete(dom);
   }
 
   ignoreEvent() {

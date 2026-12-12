@@ -4,6 +4,14 @@ import { conflictStateField } from './conflict-ui.js';
 import { findGfmTables, TableWidget } from './table-widget.js';
 import { parseYamlFrontmatter, FrontmatterWidget } from './frontmatter-widget.js';
 import { MermaidBlockWidget } from './mermaid-widget.js';
+import {
+  isHorizontalRule,
+  isSafeUrl,
+  parseCodeFenceInfo,
+  scanFencedCodeBlocks,
+} from './markdown-structure.js';
+
+export { parseCodeFenceInfo, scanFencedCodeBlocks };
 
 export const setRawTableEffect = StateEffect.define();
 export const setRawFrontmatterEffect = StateEffect.define();
@@ -237,110 +245,6 @@ function activeLineNumbers(state) {
 }
 
 /**
- * Parses extended fenced code info strings such as:
- *   `haskell title="Merge.hs" {2,4-6} linenums`
- *   `ts title='sync.ts' {3} showLineNumbers`
- */
-export function parseCodeFenceInfo(rawInfo) {
-  const info = String(rawInfo || '').trim();
-  const highlightLines = new Set();
-  let title = '';
-  let showLineNumbers = false;
-
-  // Extract `title="..."` / `title='...'` / `title=foo.hs`
-  let rest = info.replace(/\btitle=(?:"([^"]+)"|'([^']+)'|([^\s{]+))/i, (_, dq, sq, bare) => {
-    title = (dq || sq || bare || '').trim();
-    return ' ';
-  });
-
-  // Extract line highlights `{2,4-6}`
-  rest = rest.replace(/\{([0-9,\-\s]+)\}/g, (_, spec) => {
-    for (const part of spec.split(',')) {
-      const trimmed = part.trim();
-      if (!trimmed) continue;
-      const range = trimmed.match(/^(\d+)\s*-\s*(\d+)$/);
-      if (range) {
-        const a = Math.max(1, Number(range[1]));
-        const b = Math.min(a + 500, Number(range[2]));
-        for (let n = a; n <= b; n += 1) highlightLines.add(n);
-      } else if (/^\d+$/.test(trimmed)) {
-        const n = Number(trimmed);
-        if (n >= 1) highlightLines.add(n);
-      }
-    }
-    return ' ';
-  });
-
-  // Extract line-number flags (`linenums`, `showLineNumbers`, `numbers`)
-  rest = rest.replace(/\b(linenums|showLineNumbers|line-numbers|numbers)\b/gi, () => {
-    showLineNumbers = true;
-    return ' ';
-  });
-
-  if (highlightLines.size > 0) {
-    showLineNumbers = true;
-  }
-
-  const lang = (rest.trim().split(/\s+/)[0] || '').replace(/[^a-zA-Z0-9_+#.-]/g, '');
-  return { lang, title, highlightLines, showLineNumbers };
-}
-
-/**
- * Scans fenced code blocks (``` or ~~~) in document text.
- */
-export function scanFencedCodeBlocks(doc) {
-  const blocks = [];
-  let open = null;
-
-  for (let ln = 1; ln <= doc.lines; ln += 1) {
-    const line = doc.line(ln);
-    const text = line.text;
-    if (!open) {
-      const m = text.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
-      if (m) {
-        const fence = m[1];
-        const info = m[2].trim();
-        // Backtick info strings cannot contain backticks in CommonMark.
-        if (fence[0] === '`' && info.includes('`')) continue;
-        const parsed = parseCodeFenceInfo(info);
-        open = {
-          char: fence[0],
-          len: fence.length,
-          lang: parsed.lang,
-          title: parsed.title,
-          highlightLines: parsed.highlightLines,
-          showLineNumbers: parsed.showLineNumbers,
-          startLine: ln,
-          from: line.from,
-          openLineEnd: line.to,
-        };
-      }
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${open.char}{${open.len},}\\s*$`);
-      if (closeRe.test(text)) {
-        blocks.push({
-          ...open,
-          endLine: ln,
-          to: line.to,
-          closeLineFrom: line.from,
-        });
-        open = null;
-      }
-    }
-  }
-  if (open) {
-    const last = doc.line(doc.lines);
-    blocks.push({
-      ...open,
-      endLine: doc.lines,
-      to: last.to,
-      closeLineFrom: null,
-    });
-  }
-  return blocks;
-}
-
-/**
  * Scans display math blocks (`$$...$$`, single-line or multi-line), skipping
  * excluded ranges (fenced code blocks and active conflicts).
  */
@@ -413,8 +317,7 @@ class KatexWidget extends WidgetType {
       other instanceof KatexWidget &&
       other.tex === this.tex &&
       other.displayMode === this.displayMode &&
-      other.isPreview === this.isPreview &&
-      other.sourceFrom === this.sourceFrom
+      other.isPreview === this.isPreview
     );
   }
 
@@ -482,11 +385,7 @@ class CheckboxWidget extends WidgetType {
   }
 
   eq(other) {
-    return (
-      other instanceof CheckboxWidget &&
-      other.checked === this.checked &&
-      other.bracketFrom === this.bracketFrom
-    );
+    return other instanceof CheckboxWidget && other.checked === this.checked;
   }
 
   toDOM(view) {
@@ -582,6 +481,7 @@ function showFootnoteTooltip(anchorEl, id, text) {
   if (!footnoteTipEl) {
     footnoteTipEl = document.createElement('div');
     footnoteTipEl.className = 'gfn-tooltip';
+    footnoteTipEl.dataset.gremlinPortal = 'true';
     footnoteTipEl.setAttribute('role', 'tooltip');
     document.body.appendChild(footnoteTipEl);
   }
@@ -626,8 +526,7 @@ class FootnoteRefWidget extends WidgetType {
     return (
       other instanceof FootnoteRefWidget &&
       other.id === this.id &&
-      other.defText === this.defText &&
-      other.defFrom === this.defFrom
+      other.defText === this.defText
     );
   }
 
@@ -648,8 +547,19 @@ class FootnoteRefWidget extends WidgetType {
       e.preventDefault();
       e.stopPropagation();
       hideFootnoteTooltip();
-      if (this.defFrom !== null) {
-        const target = Math.min(this.defFrom, view.state.doc.length);
+      let target = null;
+      const prefix = `[^${this.id}]:`;
+      for (let ln = 1; ln <= view.state.doc.lines; ln += 1) {
+        const line = view.state.doc.line(ln);
+        if (line.text.startsWith(prefix)) {
+          target = line.from;
+          break;
+        }
+      }
+      if (target === null && this.defFrom !== null) {
+        target = Math.min(this.defFrom, view.state.doc.length);
+      }
+      if (target !== null) {
         view.dispatch({
           selection: { anchor: target },
           effects: EditorView.scrollIntoView(target, { y: 'center' }),
@@ -764,7 +674,7 @@ class CalloutHeaderWidget extends WidgetType {
       other.callout.kind === this.callout.kind &&
       other.callout.title === this.callout.title &&
       other.callout.collapsible === this.callout.collapsible &&
-      other.callout.startLine === this.callout.startLine &&
+      other.callout.defaultCollapsed === this.callout.defaultCollapsed &&
       other.isCollapsed === this.isCollapsed &&
       other.isBlock === this.isBlock
     );
@@ -776,6 +686,18 @@ class CalloutHeaderWidget extends WidgetType {
     wrap.className = this.isBlock
       ? `cm-live-callout-collapsed cm-live-callout-${c.kind}`
       : `cm-live-callout-head cm-live-callout-head-${c.kind}`;
+
+    const resolveStartLine = () => {
+      try {
+        const domPos = view.posAtDOM(wrap);
+        if (typeof domPos === 'number' && domPos >= 0) {
+          return view.state.doc.lineAt(Math.min(domPos, view.state.doc.length)).number;
+        }
+      } catch {
+        // fallback to captured startLine
+      }
+      return c.startLine;
+    };
 
     const icon = document.createElement('span');
     icon.className = 'cm-live-callout-icon';
@@ -804,7 +726,7 @@ class CalloutHeaderWidget extends WidgetType {
         e.stopPropagation();
         view.dispatch({
           effects: toggleCalloutEffect.of({
-            startLine: c.startLine,
+            startLine: resolveStartLine(),
             defaultCollapsed: c.defaultCollapsed,
           }),
         });
@@ -819,7 +741,7 @@ class CalloutHeaderWidget extends WidgetType {
         e.stopPropagation();
         view.dispatch({
           effects: toggleCalloutEffect.of({
-            startLine: c.startLine,
+            startLine: resolveStartLine(),
             defaultCollapsed: c.defaultCollapsed,
           }),
         });
@@ -845,8 +767,7 @@ class ImageBlockWidget extends WidgetType {
     return (
       other instanceof ImageBlockWidget &&
       other.alt === this.alt &&
-      other.url === this.url &&
-      other.sourceFrom === this.sourceFrom
+      other.url === this.url
     );
   }
 
@@ -926,9 +847,7 @@ function computeBlockStructure(state, cfg) {
   const frontmatter = parseYamlFrontmatter(state.doc);
   const fmRange = frontmatter ? [{ from: frontmatter.from, to: frontmatter.to }] : [];
 
-  const allFences = scanFencedCodeBlocks(state.doc).filter(
-    (b) => !fmRange.some((r) => b.from < r.to && b.to > r.from)
-  );
+  const allFences = scanFencedCodeBlocks(state.doc, frontmatter);
   const mermaidBlocks = [];
   const codeBlocks = [];
   for (const b of allFences) {
@@ -1573,8 +1492,8 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
               continue;
             }
 
-            // Horizontal rule `---` / `***` / `___`
-            if (/^\s{0,3}([-*_])\s*\1\s*\1[\s\1]*$/.test(text)) {
+            // Horizontal rule `---` / `----` / `***` / `___`
+            if (isHorizontalRule(text)) {
               decos.push(Decoration.line({ class: 'cm-live-hr-line' }).range(line.from));
               if (!isLineActive) {
                 decos.push(Decoration.replace({ widget: new HrWidget() }).range(line.from, line.to));
@@ -1675,7 +1594,7 @@ const linkClickHandler = EditorView.domEventHandlers({
       : null;
     if (!target) return false;
     const href = target.getAttribute('data-href');
-    if (!href) return false;
+    if (!href || !isSafeUrl(href)) return false;
     event.preventDefault();
     event.stopPropagation();
     if (/^https?:/i.test(href)) {

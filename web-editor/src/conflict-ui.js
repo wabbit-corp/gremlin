@@ -1,5 +1,6 @@
 import { StateEffect, StateField } from '@codemirror/state';
 import { Decoration, EditorView, WidgetType } from '@codemirror/view';
+import { invertedEffects } from '@codemirror/commands';
 
 export const setConflictsEffect = StateEffect.define();
 export const removeConflictEffect = StateEffect.define();
@@ -78,6 +79,7 @@ class ConflictWidget extends WidgetType {
       other.conflict.id === this.conflict.id &&
       other.index === this.index &&
       other.total === this.total &&
+      other.conflict.baseText === this.conflict.baseText &&
       other.conflict.localText === this.conflict.localText &&
       other.conflict.incomingText === this.conflict.incomingText
     );
@@ -277,8 +279,17 @@ export const mergedFlashField = StateField.define({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+// Ensure CM6 undo/redo restores conflict records in lockstep with sentinel text.
+const conflictUndoExtension = invertedEffects.of((tr) => {
+  const prev = tr.startState.field(conflictStateField, false) || [];
+  const next = tr.state.field(conflictStateField, false) || [];
+  if (prev === next) return [];
+  return [setConflictsEffect.of(prev)];
+});
+
 export const conflictExtensions = [
   conflictStateField,
+  conflictUndoExtension,
   conflictDecorationsField,
   mergedFlashField,
 ];

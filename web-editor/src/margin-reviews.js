@@ -100,33 +100,62 @@ function reviewActionUrl(reviewsUrl, reviewId, action) {
 
 export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue, onReviewsChange }) {
   const enabled = Boolean(cfg.reviewsEnabled && cfg.reviewsUrl && cfg.reviewTargetKind && cfg.reviewTargetId);
-  let reviews = enabled && Array.isArray(cfg.reviews) ? [...cfg.reviews] : [];
-  let activeId = null;
+  const initialReviews = enabled && Array.isArray(cfg.reviews) ? [...cfg.reviews] : [];
+  let pendingReviews = initialReviews;
+  let pendingActiveId = null;
   let filterMode = 'open'; // 'open' | 'resolved'
   let composerEl = null;
   let viewRef = null;
 
-  const decoField = StateField.define({
+  // Pure StateField: stores `{ reviews, activeId, decorations }` exclusively inside
+  // EditorState with zero outer-closure mutation inside `update()`.
+  const reviewStateField = StateField.define({
     create(state) {
-      return buildReviewDecorations(state.doc.toString(), reviews, activeId, enabled);
+      return {
+        reviews: initialReviews,
+        activeId: null,
+        decorations: buildReviewDecorations(state.doc.toString(), initialReviews, null, enabled),
+      };
     },
-    update(decos, tr) {
+    update(value, tr) {
+      let nextReviews = value.reviews;
+      let nextActiveId = value.activeId;
       let changed = tr.docChanged;
       for (const e of tr.effects) {
         if (e.is(setMarginReviewsEffect)) {
-          reviews = e.value;
+          nextReviews = Array.isArray(e.value) ? e.value : [];
           changed = true;
         }
         if (e.is(setActiveMarginReviewEffect)) {
-          activeId = e.value;
+          nextActiveId = e.value ?? null;
           changed = true;
         }
       }
-      if (!changed) return decos;
-      return buildReviewDecorations(tr.state.doc.toString(), reviews, activeId, enabled);
+      if (!changed) return value;
+      return {
+        reviews: nextReviews,
+        activeId: nextActiveId,
+        decorations: buildReviewDecorations(tr.state.doc.toString(), nextReviews, nextActiveId, enabled),
+      };
     },
-    provide: (f) => EditorView.decorations.from(f),
+    provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
   });
+
+  const getReviews = () => {
+    if (viewRef) {
+      const st = viewRef.state.field(reviewStateField, false);
+      if (st) return st.reviews;
+    }
+    return pendingReviews;
+  };
+
+  const getActiveId = () => {
+    if (viewRef) {
+      const st = viewRef.state.field(reviewStateField, false);
+      if (st) return st.activeId;
+    }
+    return pendingActiveId;
+  };
 
   const clickHandler = EditorView.domEventHandlers({
     click(event) {
@@ -144,14 +173,16 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
     onReviewsChange?.();
   };
 
-  const applyReviews = (nextList, focusId = null) => {
-    reviews = Array.isArray(nextList) ? nextList : [];
-    if (focusId !== null) activeId = focusId;
+  const applyReviews = (nextList, focusId = undefined) => {
+    const normalized = Array.isArray(nextList) ? nextList : [];
+    const nextActive = focusId !== undefined ? focusId : getActiveId();
+    pendingReviews = normalized;
+    pendingActiveId = nextActive;
     if (viewRef && viewRef.dom.isConnected) {
       viewRef.dispatch({
         effects: [
-          setMarginReviewsEffect.of(reviews),
-          setActiveMarginReviewEffect.of(activeId),
+          setMarginReviewsEffect.of(normalized),
+          setActiveMarginReviewEffect.of(nextActive),
         ],
       });
     }
@@ -159,11 +190,11 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
   };
 
   const setActive = (rid, { scrollCard = false, scrollEditor = false } = {}) => {
-    activeId = rid;
+    pendingActiveId = rid ?? null;
     if (viewRef && viewRef.dom.isConnected) {
-      viewRef.dispatch({ effects: setActiveMarginReviewEffect.of(activeId) });
+      viewRef.dispatch({ effects: setActiveMarginReviewEffect.of(pendingActiveId) });
       if (scrollEditor && rid) {
-        const rev = reviews.find((r) => r.id === rid);
+        const rev = getReviews().find((r) => r.id === rid);
         if (rev) {
           const anchor = anchorReviewInDoc(viewRef.state.doc.toString(), rev);
           if (!anchor.outdated && anchor.from !== null) {
@@ -212,15 +243,22 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
     if (!enabled) return;
     viewRef = view;
     const docText = view.state.doc.toString();
-    const quote = docText.slice(selFrom, selTo).trim();
+    const rawSlice = docText.slice(selFrom, selTo);
+    const leadWs = rawSlice.length - rawSlice.trimStart().length;
+    const trailWs = rawSlice.length - rawSlice.trimEnd().length;
+    const qFrom = selFrom + leadWs;
+    const qTo = Math.max(qFrom, selTo - trailWs);
+    const quote = docText.slice(qFrom, qTo);
     if (!quote) return;
-    const prefix = docText.slice(Math.max(0, selFrom - 60), selFrom);
-    const suffix = docText.slice(selTo, Math.min(docText.length, selTo + 60));
+    const prefix = docText.slice(Math.max(0, qFrom - 60), qFrom);
+    const suffix = docText.slice(qTo, Math.min(docText.length, qTo + 60));
 
     if (composerEl) composerEl.remove();
 
     const modal = document.createElement('div');
     modal.className = 'gmrev-modal';
+    modal.dataset.gremlinPortal = 'true';
+    modal.dataset.gremlinOverlay = 'true';
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
     modal.setAttribute('aria-label', 'Add margin review');
@@ -316,7 +354,7 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
           return;
         }
         filterMode = 'open';
-        applyReviews(data.reviews || reviews, data.id || null);
+        applyReviews(data.reviews || getReviews(), data.id || null);
         close();
         onToast?.('Added margin review.', { tone: 'ok' });
       } catch {
@@ -337,6 +375,8 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
 
   const renderPanel = (docText) => {
     if (!enabled) return null;
+    const reviews = getReviews();
+    const activeId = getActiveId();
     const openReviews = reviews.filter((r) => r.status === 'open');
     const resolvedReviews = reviews.filter((r) => r.status === 'resolved');
     const shown = filterMode === 'open' ? openReviews : resolvedReviews;
@@ -483,7 +523,7 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
             onToast?.(data.error || 'Reply failed.', { tone: 'error' });
             return;
           }
-          applyReviews(data.reviews || reviews, r.id);
+          applyReviews(data.reviews || getReviews(), r.id);
         } catch {
           replySend.disabled = false;
           onToast?.('Network error replying to review.', { tone: 'error' });
@@ -522,7 +562,7 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
             onToast?.(data.error || `Failed to ${action} review.`, { tone: 'error' });
             return;
           }
-          applyReviews(data.reviews || reviews, null);
+          applyReviews(data.reviews || getReviews(), null);
           onToast?.(action === 'resolve' ? 'Margin review resolved.' : 'Margin review reopened.', { tone: 'ok' });
         } catch {
           stateBtn.disabled = false;
@@ -555,15 +595,20 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
 
   return {
     enabled,
-    extensions: enabled ? [decoField, clickHandler] : [],
+    extensions: enabled ? [reviewStateField, clickHandler] : [],
     attachView(v) {
       viewRef = v;
+    },
+    applyExternalReviews(nextList) {
+      if (enabled && Array.isArray(nextList)) {
+        applyReviews(nextList);
+      }
     },
     openComposer,
     renderPanel,
     syncFromServer,
-    openCount: () => reviews.filter((r) => r.status === 'open').length,
-    totalCount: () => reviews.length,
+    openCount: () => getReviews().filter((r) => r.status === 'open').length,
+    totalCount: () => getReviews().length,
     destroy() {
       if (composerEl) {
         composerEl.remove();

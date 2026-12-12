@@ -259,8 +259,7 @@
     if (current.matches('input[type=checkbox]:disabled')) current.checked = incoming.checked;
   }
   function retainDraft(node) {
-    if (node.nodeType === Node.ELEMENT_NODE &&
-        node.matches('.gslash-menu, .gwiki-menu, .gsel-bubble, .ged-zen-bar, .gfn-tooltip, .ghist-backdrop, .gdraft-backdrop, .gdraft-modal, .gmrev-modal, .gtbl-menu')) {
+    if (node.nodeType === Node.ELEMENT_NODE && node.matches('[data-gremlin-portal]')) {
       return true;
     }
     if (node.nodeType !== Node.ELEMENT_NODE || !node.matches('form, .issue-actions, .reject-disclosure') ||
@@ -320,17 +319,14 @@
     items.push({kind: 'action', id: 'jump', title: 'Quick jump to issue, doc, file, tag, or commit', subtitle: 'Search workspace', shortcut: '⌘P', run: () => openPalette('jump')});
     items.push({kind: 'action', id: 'new', title: 'Create new issue', subtitle: '/new', shortcut: 'n', href: '/new'});
     items.push({kind: 'action', id: 'new-doc', title: 'Create new document', subtitle: '/docs/new', href: '/docs/new'});
-    const saveEditorBtn = document.querySelector('.ged-btn-save:not([hidden])');
-    if (saveEditorBtn) {
-      items.push({kind: 'action', id: 'editor-save', title: 'Save current document', subtitle: 'Write unsaved Markdown draft', shortcut: '⌘S', run: () => saveEditorBtn.click()});
+    if (window.GremlinEditor?.hasSaveableEditor?.()) {
+      items.push({kind: 'action', id: 'editor-save', title: 'Save current document', subtitle: 'Write unsaved Markdown draft', shortcut: '⌘S', run: () => void window.GremlinEditor?.saveActive?.()});
     }
-    const modeEditorBtn = document.querySelector('.ged-mode-btn');
-    if (modeEditorBtn) {
-      items.push({kind: 'action', id: 'editor-mode', title: 'Toggle Live Preview / Source mode', subtitle: 'Markdown editor view', shortcut: '⌘E', run: () => modeEditorBtn.click()});
+    if (window.GremlinEditor?.hasActiveEditor?.()) {
+      items.push({kind: 'action', id: 'editor-mode', title: 'Toggle Live Preview / Source mode', subtitle: 'Markdown editor view', shortcut: '⌘E', run: () => window.GremlinEditor?.toggleMode?.()});
       items.push({kind: 'action', id: 'editor-zen', title: 'Toggle Focus / Zen mode', subtitle: 'Distraction-free writing sheet', shortcut: '⌘⇧F', run: () => window.GremlinEditor?.toggleZen?.()});
     }
-    const taskPill = document.querySelector('.ged-task-pill:not([hidden])');
-    if (taskPill) {
+    if (window.GremlinEditor?.hasTaskList?.()) {
       items.push({kind: 'action', id: 'editor-sort-tasks', title: 'Sort completed tasks to bottom', subtitle: 'Checklist tidy', run: () => window.GremlinEditor?.sortTasks?.()});
     }
     if (document.getElementById('list-filter-q')) {
@@ -856,6 +852,9 @@
         metadata.dataset.revision = next.dataset.revision;
         metadata.dataset.repository = repository;
         pinLocation(repository);
+        window.dispatchEvent(new CustomEvent('gremlin:sse-change', {
+          detail: {revision: next.dataset.revision, repository}
+        }));
         if (changedRepository) connect();
         retryDelay = 1000;
         liveStatus(true);

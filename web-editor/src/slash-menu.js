@@ -1,5 +1,6 @@
 import { Prec } from '@codemirror/state';
 import { EditorView, ViewPlugin, keymap } from '@codemirror/view';
+import { isLineInExcludedBlock } from './markdown-structure.js';
 
 function nextUnusedFootnoteId(docText) {
   let n = 1;
@@ -230,42 +231,15 @@ export function filterSlashCommands(query) {
   });
 }
 
-function isInsideFenceOrFrontmatter(doc, lineNumber) {
-  let inFm = doc.lines >= 1 && doc.line(1).text.trim() === '---';
-  let fence = null;
-  for (let ln = 1; ln <= lineNumber; ln += 1) {
-    const text = doc.line(ln).text;
-    if (inFm) {
-      if (ln > 1 && (text.trim() === '---' || text.trim() === '...')) {
-        inFm = false;
-      }
-      if (ln === lineNumber) return true;
-      continue;
-    }
-    if (!fence) {
-      const m = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (m) {
-        fence = { char: m[1][0], len: m[1].length };
-        if (ln === lineNumber) return true;
-      }
-    } else {
-      if (ln === lineNumber) return true;
-      const closeRe = new RegExp(`^\\s{0,3}${fence.char}{${fence.len},}\\s*$`);
-      if (closeRe.test(text)) fence = null;
-    }
-  }
-  return false;
-}
-
 /**
  * Detects an active `/query` trigger at the caret (at line start or after
- * whitespace, outside code fences and YAML frontmatter).
+ * whitespace, outside code fences and valid YAML frontmatter).
  */
 export function findSlashTrigger(state) {
   const sel = state.selection.main;
   if (!sel.empty) return null;
   const line = state.doc.lineAt(sel.head);
-  if (isInsideFenceOrFrontmatter(state.doc, line.number)) return null;
+  if (isLineInExcludedBlock(state.doc, line.number)) return null;
 
   const before = line.text.slice(0, sel.head - line.from);
   const m = before.match(/(^|\s)\/([a-zA-Z0-9_-]*)$/);
@@ -305,6 +279,8 @@ export function createSlashMenuExtension() {
     if (state.menuEl && state.menuEl.isConnected) return state.menuEl;
     const el = document.createElement('div');
     el.className = 'gslash-menu';
+    el.dataset.gremlinPortal = 'true';
+    el.dataset.gremlinOverlay = 'true';
     el.setAttribute('role', 'listbox');
     el.setAttribute('aria-label', 'Insert Markdown block');
     el.hidden = true;

@@ -2,6 +2,11 @@ import { Prec } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { foldService, foldGutter, codeFolding, foldKeymap } from '@codemirror/language';
 import { serializeGfmTable } from './table-widget.js';
+import {
+  findYamlFrontmatterRange,
+  isLineInExcludedBlock,
+  scanFencedCodeBlocks,
+} from './markdown-structure.js';
 
 const WRAP_PAIRS = {
   '*': '*',
@@ -12,23 +17,9 @@ const WRAP_PAIRS = {
   '[': ']',
 };
 
-function isInsideFencedCode(doc, pos) {
+function isInsideFencedOrFrontmatter(doc, pos) {
   const targetLine = doc.lineAt(pos).number;
-  let open = null;
-  for (let ln = 1; ln <= targetLine; ln += 1) {
-    const text = doc.line(ln).text;
-    if (!open) {
-      const m = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (m) open = { char: m[1][0], len: m[1].length };
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${open.char}{${open.len},}\\s*$`);
-      if (closeRe.test(text)) {
-        if (ln === targetLine) return true;
-        open = null;
-      }
-    }
-  }
-  return Boolean(open);
+  return isLineInExcludedBlock(doc, targetLine);
 }
 
 /**
@@ -150,28 +141,20 @@ export const markdownHeadingFoldService = foldService.of((state, lineStart) => {
   const startLine = state.doc.lineAt(lineStart);
   const m = startLine.text.match(/^(#{1,6})\s+/);
   if (!m) return null;
-  if (isInsideFencedCode(state.doc, startLine.from)) return null;
+  const fm = findYamlFrontmatterRange(state.doc);
+  if (fm && startLine.number <= fm.endLine) return null;
+  const fences = scanFencedCodeBlocks(state.doc, fm);
+  if (fences.some((b) => startLine.number >= b.startLine && startLine.number <= b.endLine)) return null;
 
   const level = m[1].length;
   let endLineNum = startLine.number;
-  let inFence = null;
 
   for (let ln = startLine.number + 1; ln <= state.doc.lines; ln += 1) {
-    const text = state.doc.line(ln).text;
-    if (!inFence) {
-      const fm = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (fm) {
-        inFence = { char: fm[1][0], len: fm[1].length };
-        endLineNum = ln;
-        continue;
-      }
-      const hm = text.match(/^(#{1,6})\s+/);
+    if (!fences.some((b) => ln >= b.startLine && ln <= b.endLine)) {
+      const hm = state.doc.line(ln).text.match(/^(#{1,6})\s+/);
       if (hm && hm[1].length <= level) {
         break;
       }
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${inFence.char}{${inFence.len},}\\s*$`);
-      if (closeRe.test(text)) inFence = null;
     }
     endLineNum = ln;
   }
@@ -250,7 +233,7 @@ export function createSmartEditingExtensions({ cfg, shell, onToast }) {
       }
 
       const sel = view.state.selection.main;
-      const inCode = isInsideFencedCode(view.state.doc, sel.from);
+      const inCode = isInsideFencedOrFrontmatter(view.state.doc, sel.from);
       if (inCode) return false;
 
       const plain = cd.getData('text/plain') || '';

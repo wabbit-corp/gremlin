@@ -1,4 +1,5 @@
 import { WidgetType } from '@codemirror/view';
+import { isSafeUrl } from './markdown-structure.js';
 
 /**
  * Splits a GFM pipe-table row into trimmed cell strings, respecting backslash-
@@ -259,6 +260,15 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function formatCellInlineEmphasis(escapedStr) {
+  let out = escapedStr;
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
+  return out;
+}
+
 /**
  * Renders lightweight safe inline Markdown (code, KaTeX inline math, bold,
  * italic, strikethrough, links) inside unfocused table cells.
@@ -294,28 +304,53 @@ export function renderCellInlineHtml(rawText, katex) {
 
   s = escapeHtml(s);
 
+  // Stash rendered anchor tags before emphasis passes so `__`, `*`, or `~~`
+  // inside link URLs can never corrupt HTML attributes.
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-    const safeUrl = /^(https?:|\/|#|\.\.?\/|mailto:)/i.test(url) ? url : '#';
-    return `<a class="gtbl-link" href="${safeUrl}" target="_blank" rel="noopener">${label}</a>`;
+    const safeUrl = isSafeUrl(url) ? url : '#';
+    return stash(
+      `<a class="gtbl-link" href="${safeUrl}" target="_blank" rel="noopener">${formatCellInlineEmphasis(label)}</a>`
+    );
   });
 
-  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-  s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  s = s.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
+  s = formatCellInlineEmphasis(s);
 
   s = s.replace(/\u0000(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] ?? '');
   return s;
 }
 
-const activeFlushers = new Set();
+const flushersByView = new Map();
+const widgetDomState = new WeakMap();
 
-export function flushActiveTableEdits() {
-  for (const fn of Array.from(activeFlushers)) {
-    try {
-      fn();
-    } catch {
-      // ignore detached widget
+function registerFlusher(view, flusher) {
+  let set = flushersByView.get(view);
+  if (!set) {
+    set = new Set();
+    flushersByView.set(view, set);
+  }
+  set.add(flusher);
+}
+
+function unregisterFlusher(view, flusher) {
+  const set = flushersByView.get(view);
+  if (!set) return;
+  set.delete(flusher);
+  if (set.size === 0) {
+    flushersByView.delete(view);
+  }
+}
+
+export function flushActiveTableEdits(targetView = null) {
+  const sets = targetView
+    ? [flushersByView.get(targetView)].filter(Boolean)
+    : Array.from(flushersByView.values());
+  for (const set of sets) {
+    for (const fn of Array.from(set)) {
+      try {
+        fn();
+      } catch {
+        // ignore detached widget
+      }
     }
   }
 }
@@ -339,6 +374,8 @@ function openTableMenu(anchorEl, buildContent) {
   closeTableMenu();
   const menu = document.createElement('div');
   menu.className = 'gtbl-menu';
+  menu.dataset.gremlinPortal = 'true';
+  menu.dataset.gremlinOverlay = 'true';
   menu.setAttribute('role', 'menu');
   buildContent(menu, closeTableMenu);
   document.body.appendChild(menu);
@@ -405,11 +442,10 @@ export class TableWidget extends WidgetType {
   }
 
   updateDOM(dom) {
-    if (dom.dataset.selfSyncing === 'true') {
-      dom.dataset.selfSyncing = 'false';
-      return true;
-    }
-    return false;
+    // Reuse DOM in place only when the incoming table Markdown matches what
+    // this widget instance just serialized; any external/SSE/undo change rebuilds.
+    const st = widgetDomState.get(dom);
+    return Boolean(st && st.getLastSerialized() === this.rawMarkdown);
   }
 
   toDOM(view) {
@@ -448,30 +484,29 @@ export class TableWidget extends WidgetType {
     });
 
     const locateSelfInDoc = () => {
-      const pos = view.posAtDOM(wrap);
+      let pos;
+      try {
+        pos = view.posAtDOM(wrap);
+      } catch {
+        return null;
+      }
       if (typeof pos !== 'number' || pos < 0) return null;
       const docText = view.state.doc.toString();
-      const idx = docText.indexOf(lastSerialized, Math.max(0, pos - 4));
+      const searchStart = Math.max(0, pos - 4);
+      const idx = docText.indexOf(lastSerialized, searchStart);
       if (idx >= 0 && Math.abs(idx - pos) <= 8) {
         return { from: idx, to: idx + lastSerialized.length };
-      }
-      const fallback = docText.indexOf(lastSerialized);
-      if (fallback >= 0) {
-        return { from: fallback, to: fallback + lastSerialized.length };
       }
       return null;
     };
 
-    const commitToEditor = (keepDom = false) => {
+    const commitToEditor = () => {
       if (!modelDirty) return;
       const nextMd = serializeGfmTable(model);
       modelDirty = false;
       if (nextMd === lastSerialized) return;
       const range = locateSelfInDoc();
       if (!range) return;
-      if (keepDom) {
-        wrap.dataset.selfSyncing = 'true';
-      }
       lastSerialized = nextMd;
       if (this.onCommit) {
         this.onCommit(view, range.from, range.to, nextMd);
@@ -485,10 +520,14 @@ export class TableWidget extends WidgetType {
     let activeEditorFlush = null;
     const flusher = () => {
       if (activeEditorFlush) activeEditorFlush();
-      commitToEditor(true);
+      commitToEditor();
     };
-    activeFlushers.add(flusher);
-    wrap._gremlinFlusher = flusher;
+    registerFlusher(view, flusher);
+    widgetDomState.set(wrap, {
+      view,
+      flusher,
+      getLastSerialized: () => lastSerialized,
+    });
 
     // Notion-style spatial frame:
     //   [ table scroll area ] [ + right add-column rail ]
@@ -952,8 +991,10 @@ export class TableWidget extends WidgetType {
 
   destroy(dom) {
     closeTableMenu();
-    if (dom && dom._gremlinFlusher) {
-      activeFlushers.delete(dom._gremlinFlusher);
+    const st = dom ? widgetDomState.get(dom) : null;
+    if (st) {
+      unregisterFlusher(st.view, st.flusher);
+      widgetDomState.delete(dom);
     }
   }
 

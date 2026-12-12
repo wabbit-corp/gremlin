@@ -4,6 +4,8 @@
  * neighbors (dependencies, backlinks, and linked workspace records).
  */
 
+import { isSafeUrl } from './markdown-structure.js';
+
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -73,7 +75,7 @@ export function renderLocalGraphCard(graphData) {
     });
     edgeGroup.appendChild(line);
 
-    const link = svgEl('a', { href: n.href || '#' });
+    const link = svgEl('a', { href: isSafeUrl(n.href) ? n.href : '#' });
     link.classList.add('ggraph-node-link');
 
     const circle = svgEl('circle', {
@@ -158,7 +160,7 @@ export function renderUnlinkedMentionsCard(mentions, cfg = {}, callbacks = {}) {
 
     const link = document.createElement('a');
     link.className = 'gunlink-src';
-    link.href = item.href || '#';
+    link.href = isSafeUrl(item.href) ? item.href : '#';
     link.textContent = item.title || item.label || item.sourceId;
     link.title = `${item.sourceKind === 'issue' ? 'Issue' : 'Document'}: ${item.title || item.label}`;
 

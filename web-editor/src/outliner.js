@@ -1,6 +1,11 @@
 import { Prec } from '@codemirror/state';
 import { keymap } from '@codemirror/view';
 import { moveLineUp, moveLineDown, indentWithTab } from '@codemirror/commands';
+import {
+  findYamlFrontmatterRange,
+  isLineInExcludedBlock,
+  scanFencedCodeBlocks,
+} from './markdown-structure.js';
 
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])(\s+\[[ xX]\])?(\s+|$)/;
 const ORDERED_RE = /^(\s*)(\d+)([.)])(\s+)(.*)$/;
@@ -9,24 +14,6 @@ function getLineIndent(text) {
   let n = 0;
   while (n < text.length && text[n] === ' ') n += 1;
   return n;
-}
-
-function isInsideFencedCode(doc, lineNum) {
-  let open = null;
-  for (let ln = 1; ln <= lineNum; ln += 1) {
-    const text = doc.line(ln).text;
-    if (!open) {
-      const m = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (m) open = { char: m[1][0], len: m[1].length };
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${open.char}{${open.len},}\\s*$`);
-      if (closeRe.test(text)) {
-        if (ln === lineNum) return true;
-        open = null;
-      }
-    }
-  }
-  return Boolean(open);
 }
 
 /**
@@ -128,7 +115,7 @@ export function indentListItem(view, delta) {
   const sel = state.selection.main;
   const startLine = state.doc.lineAt(sel.from);
   const endLine = state.doc.lineAt(sel.to);
-  if (isInsideFencedCode(state.doc, startLine.number)) return false;
+  if (isLineInExcludedBlock(state.doc, startLine.number)) return false;
 
   const startMatch = startLine.text.match(LIST_RE);
   if (!startMatch) return false;
@@ -168,7 +155,7 @@ export function smartListEnter(view) {
   const sel = state.selection.main;
   if (!sel.empty) return false;
   const line = state.doc.lineAt(sel.head);
-  if (isInsideFencedCode(state.doc, line.number)) return false;
+  if (isLineInExcludedBlock(state.doc, line.number)) return false;
 
   const m = line.text.match(/^(\s*)([-*+]|\d+[.)])(\s+\[[ xX]\])?(\s+)(.*)$/);
   if (!m) return false;
@@ -218,7 +205,7 @@ export function smartListEnter(view) {
 export function toggleTaskCheckboxShortcut(view) {
   const { state } = view;
   const line = state.doc.lineAt(state.selection.main.from);
-  if (isInsideFencedCode(state.doc, line.number)) return false;
+  if (isLineInExcludedBlock(state.doc, line.number)) return false;
 
   const taskMatch = line.text.match(/^(\s*[-*+]\s+)\[([ xX])\](\s*)/);
   if (taskMatch) {
@@ -258,28 +245,20 @@ function moveLineAndRenumber(dir) {
 }
 
 /**
- * Counts `- [ ]` and `- [x]` tasks across the document (skipping fenced code blocks).
+ * Counts `- [ ]` and `- [x]` tasks across the document (skipping YAML frontmatter & fenced code blocks).
  */
 export function countDocumentTasks(doc) {
   let done = 0;
   let total = 0;
-  let inFence = null;
-  for (let ln = 1; ln <= doc.lines; ln += 1) {
-    const text = doc.line(ln).text;
-    if (!inFence) {
-      const fm = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (fm) {
-        inFence = { char: fm[1][0], len: fm[1].length };
-        continue;
-      }
-      const tm = text.match(/^\s*[-*+]\s+\[([ xX])\]\s+/);
-      if (tm) {
-        total += 1;
-        if (tm[1] !== ' ') done += 1;
-      }
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${inFence.char}{${inFence.len},}\\s*$`);
-      if (closeRe.test(text)) inFence = null;
+  const fm = findYamlFrontmatterRange(doc);
+  const fences = scanFencedCodeBlocks(doc, fm);
+  const startLn = fm ? fm.endLine + 1 : 1;
+  for (let ln = startLn; ln <= doc.lines; ln += 1) {
+    if (fences.some((b) => ln >= b.startLine && ln <= b.endLine)) continue;
+    const tm = doc.line(ln).text.match(/^\s*[-*+]\s+\[([ xX])\]\s+/);
+    if (tm) {
+      total += 1;
+      if (tm[1] !== ' ') done += 1;
     }
   }
   return { done, total };
@@ -292,54 +271,48 @@ export function countDocumentTasks(doc) {
 export function sortCompletedTasksToBottom(view) {
   const { doc } = view.state;
   const changes = [];
-  let inFence = null;
-  let ln = 1;
+  const fm = findYamlFrontmatterRange(doc);
+  const fences = scanFencedCodeBlocks(doc, fm);
+  const inFence = (ln) => fences.some((b) => ln >= b.startLine && ln <= b.endLine);
+  let ln = fm ? fm.endLine + 1 : 1;
 
   while (ln <= doc.lines) {
-    const line = doc.line(ln);
-    const text = line.text;
-    if (!inFence) {
-      const fm = text.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (fm) {
-        inFence = { char: fm[1][0], len: fm[1].length };
-        ln += 1;
-        continue;
-      }
-      const tm = text.match(/^(\s*)[-*+]\s+\[([ xX])\]\s+/);
-      if (tm) {
-        const baseIndent = tm[1].length;
-        const groupStart = ln;
-        const items = [];
+    if (inFence(ln)) {
+      ln += 1;
+      continue;
+    }
+    const text = doc.line(ln).text;
+    const tm = text.match(/^(\s*)[-*+]\s+\[([ xX])\]\s+/);
+    if (tm) {
+      const baseIndent = tm[1].length;
+      const groupStart = ln;
+      const items = [];
 
-        while (ln <= doc.lines) {
-          const curText = doc.line(ln).text;
-          const m = curText.match(/^(\s*)[-*+]\s+\[([ xX])\]\s+/);
-          if (!m || m[1].length !== baseIndent) break;
-          const itemEnd = findListItemBlockEnd(doc, ln, baseIndent);
-          const itemLines = [];
-          for (let k = ln; k <= itemEnd; k += 1) {
-            itemLines.push(doc.line(k).text);
-          }
-          items.push({ checked: m[2] !== ' ', lines: itemLines });
-          ln = itemEnd + 1;
+      while (ln <= doc.lines && !inFence(ln)) {
+        const curText = doc.line(ln).text;
+        const m = curText.match(/^(\s*)[-*+]\s+\[([ xX])\]\s+/);
+        if (!m || m[1].length !== baseIndent) break;
+        const itemEnd = findListItemBlockEnd(doc, ln, baseIndent);
+        const itemLines = [];
+        for (let k = ln; k <= itemEnd; k += 1) {
+          itemLines.push(doc.line(k).text);
         }
-
-        const groupEnd = ln - 1;
-        if (items.length > 1) {
-          const unchecked = items.filter((i) => !i.checked);
-          const checked = items.filter((i) => i.checked);
-          const sortedText = [...unchecked, ...checked].flatMap((i) => i.lines).join('\n');
-          const from = doc.line(groupStart).from;
-          const to = doc.line(groupEnd).to;
-          if (sortedText !== doc.sliceString(from, to)) {
-            changes.push({ from, to, insert: sortedText });
-          }
-        }
-        continue;
+        items.push({ checked: m[2] !== ' ', lines: itemLines });
+        ln = itemEnd + 1;
       }
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${inFence.char}{${inFence.len},}\\s*$`);
-      if (closeRe.test(text)) inFence = null;
+
+      const groupEnd = ln - 1;
+      if (items.length > 1) {
+        const unchecked = items.filter((i) => !i.checked);
+        const checked = items.filter((i) => i.checked);
+        const sortedText = [...unchecked, ...checked].flatMap((i) => i.lines).join('\n');
+        const from = doc.line(groupStart).from;
+        const to = doc.line(groupEnd).to;
+        if (sortedText !== doc.sliceString(from, to)) {
+          changes.push({ from, to, insert: sortedText });
+        }
+      }
+      continue;
     }
     ln += 1;
   }

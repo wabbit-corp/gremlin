@@ -18,18 +18,25 @@ const mermaidLicenseDest = path.join(assetsDir, 'MERMAID-LICENSE.txt');
 const katexCssPath = path.join(root, 'node_modules', 'katex', 'dist', 'katex.min.css');
 const editorCssPath = path.join(root, 'src', 'editor.css');
 
+function requireAsset(filePath, label) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing required build asset (${label}): ${filePath}`);
+  }
+}
+
+requireAsset(katexFontSrc, 'KaTeX fonts directory');
+requireAsset(katexLicenseSrc, 'KaTeX LICENSE');
+requireAsset(katexCssPath, 'KaTeX CSS');
+requireAsset(mermaidDistSrc, 'Mermaid minified bundle');
+requireAsset(mermaidLicenseSrc, 'Mermaid LICENSE');
+requireAsset(editorCssPath, 'Editor stylesheet');
+
 fs.mkdirSync(katexFontDest, { recursive: true });
-if (fs.existsSync(katexLicenseSrc)) {
-  fs.copyFileSync(katexLicenseSrc, katexLicenseDest);
-}
-if (fs.existsSync(mermaidDistSrc)) {
-  const rawMermaid = fs.readFileSync(mermaidDistSrc);
-  const gzMermaid = zlib.gzipSync(rawMermaid, { level: 9 });
-  fs.writeFileSync(mermaidGzDest, gzMermaid);
-}
-if (fs.existsSync(mermaidLicenseSrc)) {
-  fs.copyFileSync(mermaidLicenseSrc, mermaidLicenseDest);
-}
+fs.copyFileSync(katexLicenseSrc, katexLicenseDest);
+const rawMermaid = fs.readFileSync(mermaidDistSrc);
+const gzMermaid = zlib.gzipSync(rawMermaid, { level: 9 });
+fs.writeFileSync(mermaidGzDest, gzMermaid);
+fs.copyFileSync(mermaidLicenseSrc, mermaidLicenseDest);
 
 // Copy only modern .woff2 KaTeX fonts (supported by every modern browser,
 // keeping the embedded single-binary footprint compact).
@@ -47,6 +54,9 @@ for (const file of fs.readdirSync(katexFontSrc)) {
   fs.copyFileSync(src, dst);
   fontCount += 1;
   fontBytes += fs.statSync(dst).size;
+}
+if (fontCount === 0) {
+  throw new Error(`No .woff2 KaTeX fonts found in ${katexFontSrc}`);
 }
 
 // Bundle JS with esbuild into a single IIFE script loaded via <script defer>.
@@ -75,7 +85,7 @@ katexCss = katexCss.replace(
 // Fallback replacement in case KaTeX CSS uses slightly different formatting.
 katexCss = katexCss.replace(/url\(fonts\//g, 'url(/assets/fonts/katex/');
 
-const customCss = fs.existsSync(editorCssPath) ? fs.readFileSync(editorCssPath, 'utf8') : '';
+const customCss = fs.readFileSync(editorCssPath, 'utf8');
 const combinedCss = `${katexCss}\n${customCss}`;
 
 const cssResult = await build({

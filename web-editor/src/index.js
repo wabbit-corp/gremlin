@@ -1,4 +1,4 @@
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Transaction } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -20,8 +20,8 @@ import { GFM } from '@lezer/markdown';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import katex from 'katex';
 
-import { merge3, computeTextChanges } from './merge3.js';
-import { resolveCodeLanguage, editorHighlightStyle } from './code-highlight.js';
+import { merge3, computeTextChanges, hasConflictSentinels } from './merge3.js';
+import { fullInfoCodeParserExtension, editorHighlightStyle } from './code-highlight.js';
 import { createLivePreviewExtension, themeChangeEffect } from './live-preview.js';
 import { flushActiveTableEdits } from './table-widget.js';
 import {
@@ -36,6 +36,7 @@ import {
   createOutlinerExtension,
   countDocumentTasks,
   sortCompletedTasksToBottom,
+  toggleTaskCheckboxShortcut,
 } from './outliner.js';
 import { createWikilinkExtension } from './wikilink-autocomplete.js';
 import { createSlashMenuExtension } from './slash-menu.js';
@@ -174,34 +175,24 @@ function insertCallout(view) {
 }
 
 function toggleTaskItem(view) {
-  const line = view.state.doc.lineAt(view.state.selection.main.from);
-  const taskMatch = line.text.match(/^(\s*[-*+]\s+)\[([ xX])\](\s+)/);
-  if (taskMatch) {
-    const bracketPos = line.from + taskMatch[1].length + 1;
-    const nextChar = taskMatch[2] === ' ' ? 'x' : ' ';
-    view.dispatch({
-      changes: { from: bracketPos, to: bracketPos + 1, insert: nextChar },
-    });
-  } else {
-    const bulletMatch = line.text.match(/^(\s*[-*+]\s+)/);
-    if (bulletMatch) {
-      const insertAt = line.from + bulletMatch[1].length;
-      view.dispatch({ changes: { from: insertAt, to: insertAt, insert: '[ ] ' } });
-    } else {
-      view.dispatch({ changes: { from: line.from, to: line.from, insert: '- [ ] ' } });
-    }
-  }
+  toggleTaskCheckboxShortcut(view);
   view.focus();
   return true;
 }
 
 function draftStorageKey(cfg) {
+  return `gremlin:draft:v2:${JSON.stringify([cfg.repoId || 'default', cfg.key || cfg.kind || ''])}`;
+}
+
+function legacyDraftStorageKey(cfg) {
   return `gremlin:draft:v1:${cfg.repoId || 'default'}:${cfg.key || cfg.kind}`;
 }
 
 function readDraft(cfg) {
   try {
-    const raw = window.localStorage.getItem(draftStorageKey(cfg));
+    const raw =
+      window.localStorage.getItem(draftStorageKey(cfg)) ||
+      window.localStorage.getItem(legacyDraftStorageKey(cfg));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed.draftContent !== 'string') return null;
@@ -214,14 +205,17 @@ function readDraft(cfg) {
 function writeDraft(cfg, payload) {
   try {
     window.localStorage.setItem(draftStorageKey(cfg), JSON.stringify(payload));
+    window.localStorage.removeItem(legacyDraftStorageKey(cfg));
+    return true;
   } catch {
-    // Ignore quota or private-browsing storage errors.
+    return false;
   }
 }
 
 function clearDraft(cfg) {
   try {
     window.localStorage.removeItem(draftStorageKey(cfg));
+    window.localStorage.removeItem(legacyDraftStorageKey(cfg));
   } catch {
     // ignore
   }
@@ -246,6 +240,7 @@ function createEditorController(host, cfg) {
   let lastMergeUndo = null;
   let pendingSseNotice = false;
   let prevConflictCount = 0;
+  let draftStorageFailed = false;
 
   // Build editor chrome DOM inside host.
   const shell = document.createElement('div');
@@ -403,6 +398,7 @@ function createEditorController(host, cfg) {
       if (!zenBar || !zenBar.isConnected) {
         zenBar = document.createElement('div');
         zenBar.className = 'ged-zen-bar';
+        zenBar.dataset.gremlinPortal = 'true';
         const dimToggle = document.createElement('button');
         dimToggle.type = 'button';
         dimToggle.className = `ged-zen-pill${isFocusDim ? ' is-active' : ''}`;
@@ -566,7 +562,9 @@ function createEditorController(host, cfg) {
 
     if (isFormBacked) {
       statusEl.className = 'ged-status';
-      statusEl.textContent = dirty ? 'Draft cached locally' : 'Live Markdown';
+      statusEl.textContent = dirty
+        ? (draftStorageFailed ? 'Unsaved draft (storage full)' : 'Draft cached locally')
+        : 'Live Markdown';
       discardBtn.hidden = !dirty;
       return;
     }
@@ -609,15 +607,26 @@ function createEditorController(host, cfg) {
       if (!view) return;
       const docStr = view.state.doc.toString();
       if (docStr === baseContent && conflictCount() === 0) {
+        draftStorageFailed = false;
         clearDraft(cfg);
       } else if (conflictCount() === 0) {
-        writeDraft(cfg, {
+        const ok = writeDraft(cfg, {
           baseRevision,
           baseSha256,
           baseContent,
           draftContent: docStr,
           updatedAt: new Date().toISOString(),
         });
+        if (!ok && !draftStorageFailed) {
+          draftStorageFailed = true;
+          updateStatus();
+          showToast('Could not cache local draft in browser storage — press Save (⌘S) soon.', {
+            tone: 'warn',
+          });
+        } else if (ok && draftStorageFailed) {
+          draftStorageFailed = false;
+          updateStatus();
+        }
       }
     }, 450);
   };
@@ -635,7 +644,7 @@ function createEditorController(host, cfg) {
   };
 
   const applyIncomingContent = (remoteContent, remoteRevision, remoteSha256, remoteTitle, sourceLabel = 'incoming update') => {
-    flushActiveTableEdits();
+    flushActiveTableEdits(view);
     if (remoteTitle !== undefined && remoteTitle !== null) {
       currentTitle = remoteTitle;
     }
@@ -652,12 +661,16 @@ function createEditorController(host, cfg) {
       return;
     }
 
-    // Case 1: User has no unsaved edits — silently sync in place.
+    // Case 1: User has no unsaved edits — silently sync in place (non-undoable so ⌘Z
+    // cannot revert server content against the advanced baseRevision).
     if (currentDoc === baseContent) {
       if (remoteContent !== currentDoc) {
         const changes = computeTextChanges(currentDoc, remoteContent);
         if (changes.length > 0) {
-          view.dispatch({ changes });
+          view.dispatch({
+            changes,
+            annotations: Transaction.addToHistory.of(false),
+          });
         }
         showToast(`Updated from ${sourceLabel}.`, { tone: 'info' });
       }
@@ -686,7 +699,10 @@ function createEditorController(host, cfg) {
       lastMergeUndo = undoSnapshot;
       const changes = computeTextChanges(currentDoc, result.mergedText);
       if (changes.length > 0) {
-        view.dispatch({ changes });
+        view.dispatch({
+          changes,
+          annotations: Transaction.addToHistory.of(false),
+        });
       }
       flashMergedLines(result.incomingRanges);
       scheduleDraftPersist();
@@ -709,6 +725,7 @@ function createEditorController(host, cfg) {
           view.dispatch({
             changes: computeTextChanges(cur, snap.prevDoc),
             effects: setMergedFlashEffect.of([]),
+            annotations: Transaction.addToHistory.of(false),
           });
           baseContent = snap.prevBaseContent;
           baseRevision = snap.prevBaseRevision;
@@ -768,16 +785,16 @@ function createEditorController(host, cfg) {
 
   const saveDocument = async () => {
     if (isFormBacked || !cfg.saveUrl || isSaving) return false;
-    flushActiveTableEdits();
+    flushActiveTableEdits(view);
 
-    if (conflictCount() > 0) {
+    const content = view.state.doc.toString();
+    if (conflictCount() > 0 || hasConflictSentinels(content)) {
       const card = editorMount.querySelector('.gconf-card');
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      showToast('Resolve all highlighted conflicts before saving.', { tone: 'warn' });
+      showToast('Resolve or remove all conflict markers before saving.', { tone: 'warn' });
       return false;
     }
 
-    const content = view.state.doc.toString();
     if (content === baseContent) {
       showToast('No unsaved changes.', { tone: 'info' });
       return true;
@@ -881,7 +898,7 @@ function createEditorController(host, cfg) {
   };
 
   const toggleSourceMode = () => {
-    flushActiveTableEdits();
+    flushActiveTableEdits(view);
     isSourceMode = !isSourceMode;
     view.dispatch({
       effects: previewCompartment.reconfigure(isSourceMode ? [] : liveExtension),
@@ -923,11 +940,11 @@ function createEditorController(host, cfg) {
   modeBtn.addEventListener('click', () => toggleSourceMode());
 
   historyBtn.addEventListener('click', () => {
-    flushActiveTableEdits();
+    flushActiveTableEdits(view);
     openHistoryDrawer({ cfg, view, onToast: showToast });
   });
 
-  let outlineCtrl = { update: () => {}, refreshImmediate: () => {}, destroy: () => {} };
+  let outlineCtrl = { update: () => {}, refreshImmediate: () => {}, updateExternalMetadata: () => {}, destroy: () => {} };
   let reviewsCtrl = null;
   const bubbleCtrl = createSelectionBubbleController({
     cfg,
@@ -957,7 +974,7 @@ function createEditorController(host, cfg) {
   });
 
   discardBtn.addEventListener('click', () => {
-    flushActiveTableEdits();
+    flushActiveTableEdits(view);
     const cur = view.state.doc.toString();
     view.dispatch({
       changes: { from: 0, to: cur.length, insert: baseContent },
@@ -1076,8 +1093,7 @@ function createEditorController(host, cfg) {
       highlightSelectionMatches(),
       markdown({
         base: markdownLanguage,
-        extensions: [GFM],
-        codeLanguages: resolveCodeLanguage,
+        extensions: [GFM, fullInfoCodeParserExtension()],
       }),
       syntaxHighlighting(editorHighlightStyle),
       EditorView.lineWrapping,
@@ -1121,16 +1137,28 @@ function createEditorController(host, cfg) {
     outlineCtrl = createOutlineRailController(host, view, cfg, { onToast: showToast, reviewsCtrl });
   }
 
-  // Re-render theme-sensitive diagrams (Mermaid) when user toggles Light <-> Dark theme.
-  const themeObserver = new MutationObserver(() => {
+  // Re-render theme-sensitive diagrams (Mermaid) when user toggles Light <-> Dark theme
+  // OR when OS prefers-color-scheme changes while data-theme is unset.
+  const dispatchThemeChange = () => {
     if (view.dom.isConnected) {
       view.dispatch({ effects: themeChangeEffect.of(null) });
     }
-  });
+  };
+  const themeObserver = new MutationObserver(dispatchThemeChange);
   themeObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['data-theme'],
   });
+  const colorSchemeQuery =
+    typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null;
+  const onColorSchemeChange = () => {
+    if (!document.documentElement.dataset.theme) {
+      dispatchThemeChange();
+    }
+  };
+  colorSchemeQuery?.addEventListener?.('change', onColorSchemeChange);
 
   // Keep CodeMirror's height map pixel-exact after web fonts (Pagella, KaTeX)
   // finish loading or container width changes.
@@ -1161,7 +1189,7 @@ function createEditorController(host, cfg) {
 
   if (formEl) {
     formEl.addEventListener('submit', () => {
-      flushActiveTableEdits();
+      flushActiveTableEdits(view);
       if (formTextarea) {
         formTextarea.value = view.state.doc.toString();
       }
@@ -1198,6 +1226,10 @@ function createEditorController(host, cfg) {
     const nextCfg = detail.payload;
     if (isSaving || isFormBacked) return;
     if (nextCfg.csrf) cfg.csrf = nextCfg.csrf;
+    if (Array.isArray(nextCfg.reviews)) {
+      reviewsCtrl.applyExternalReviews(nextCfg.reviews);
+    }
+    outlineCtrl.updateExternalMetadata?.(nextCfg);
     const remoteContent = typeof nextCfg.content === 'string' ? nextCfg.content : null;
     if (remoteContent === null) return;
     const remoteRev = nextCfg.baseRevision ?? null;
@@ -1231,8 +1263,9 @@ function createEditorController(host, cfg) {
     toggleZenMode,
     exitZenMode: () => setZenMode(false),
     isZenMode: () => isZenMode,
+    hasTasks: () => countDocumentTasks(view.state.doc).total > 0,
     flush: () => {
-      flushActiveTableEdits();
+      flushActiveTableEdits(view);
       if (formTextarea) {
         formTextarea.value = view.state.doc.toString();
       }
@@ -1250,6 +1283,7 @@ function createEditorController(host, cfg) {
       window.removeEventListener('gremlin:editor-incoming', onEditorIncoming);
       window.removeEventListener('gremlin:sse-change', onSseChange);
       themeObserver.disconnect();
+      colorSchemeQuery?.removeEventListener?.('change', onColorSchemeChange);
       outlineCtrl.destroy();
       reviewsCtrl.destroy();
       if (resizeObserver) resizeObserver.disconnect();
@@ -1267,6 +1301,11 @@ function createEditorController(host, cfg) {
 }
 
 function mountAll() {
+  for (const ctrl of Array.from(mountedControllers)) {
+    if (!ctrl.host.isConnected) {
+      ctrl.destroy();
+    }
+  }
   const hosts = document.querySelectorAll('[data-gremlin-editor]');
   for (const host of hosts) {
     if (host.dataset.editorMounted === 'true') continue;
@@ -1287,7 +1326,7 @@ function mountAll() {
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     const zenCtrl = Array.from(mountedControllers).find((c) => c.isZenMode?.());
-    if (zenCtrl && !document.querySelector('.gslash-menu:not([hidden]), .gwiki-menu:not([hidden]), #cmd-palette:not([hidden]), .ghist-backdrop, .gdraft-backdrop')) {
+    if (zenCtrl && !document.querySelector('[data-gremlin-overlay]:not([hidden]), #cmd-palette:not([hidden])')) {
       event.preventDefault();
       zenCtrl.exitZenMode();
       return;
@@ -1331,7 +1370,18 @@ window.addEventListener('beforeunload', (event) => {
 
 window.GremlinEditor = {
   mountAll,
+  hasActiveEditor: () => mountedControllers.size > 0,
+  hasSaveableEditor: () => Array.from(mountedControllers).some((c) => c.canSave),
   hasDirtyEditors: () => Array.from(mountedControllers).some((c) => c.isDirty()),
+  hasTaskList: () => Array.from(mountedControllers).some((c) => c.hasTasks?.()),
+  saveActive: () => {
+    const standalone = Array.from(mountedControllers).find((c) => c.canSave);
+    return standalone ? standalone.save() : false;
+  },
+  toggleMode: () => {
+    const target = Array.from(mountedControllers).find((c) => c.canSave) || Array.from(mountedControllers)[0];
+    return target ? target.toggleSourceMode() : false;
+  },
   sortTasks: () => {
     for (const c of mountedControllers) {
       if (c.sortTasks) return c.sortTasks();
