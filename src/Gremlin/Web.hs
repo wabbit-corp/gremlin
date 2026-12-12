@@ -70,6 +70,7 @@ import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), H
 import Gremlin.Identity (Identity (..), PublicIdentity (..), encodeBase64Url, gremlinHomeDirectory, loadIdentity)
 import Gremlin.Lease (Lease (..), LeaseCache, activeLeasesCached, claimState, newLeaseCache, releaseIssue)
 import Gremlin.Projection (ensureProjection, loadVerifiedEvents, newEntityId)
+import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository (Repository (..), discoverRepository, gitText, gitTextInput, listRefTips)
 import Gremlin.TagExpression (TagExpression, matchesTagExpression, parseTagExpression)
 import Gremlin.Trust (RepositoryProtocol (..), TrustContext, TrustMember (..), TrustState (..),

@@ -1,21 +1,23 @@
 module Gremlin.Types
   ( MessageFormat (..)
-  , GlobalOptions (..)
-  , GremlinRequest (..)
-  , GremlinCommand (..)
-  , ConfigCommand (..)
-  , IssueCommand (..)
-  , TagCommand (..)
-  , DocCommand (..)
-  , ReviewCommand (..)
-  , SecretCommand (..)
-  , AdminCommand (..)
-  , CacheCommand (..)
-  , BackupCommand (..)
-  , SyncCommand (..)
-  , ServeAction (..)
   , OutputFormat (..)
   , RelationKind (..)
+  , allRelationKinds
+  , IssueStatus (..)
+  , allIssueStatuses
+  , issueStatusText
+  , parseIssueStatus
+  , isEditableIssueStatus
+  , isOpenIssueStatus
+  , isUserWaitIssueStatus
+  , ClaimState (..)
+  , claimStateText
+  , ReviewTargetKind (..)
+  , reviewTargetKindText
+  , parseReviewTargetKind
+  , CommentOrigin (..)
+  , commentOriginText
+  , parseCommentOrigin
   , HealthOnMutation (..)
   , HealthSeverity (..)
   , IssueSort (..)
@@ -24,14 +26,20 @@ module Gremlin.Types
   , ArchiveSelection (..)
   , Role (..)
   , VisibilityMode (..)
+  , ErrorCode (..)
+  , errorCodeText
+  , errorCodeExitCode
+  , errorCodeHttpStatus
   , GremlinError (..)
+  , throwGremlinError
   , issueRefText
   ) where
 
-import Control.Exception (Exception)
+import Control.Exception (Exception, throwIO)
 import Data.Text (Text)
-import Gremlin.TagExpression (TagExpression (..), TagFilter (..))
+import qualified Data.Text as Text
 import GHC.Generics (Generic)
+import Gremlin.TagExpression (TagExpression (..), TagFilter (..))
 
 data MessageFormat = Human | Short | Json | JsonLines
   deriving stock (Eq, Generic)
@@ -42,140 +50,6 @@ instance Show MessageFormat where
   show Json = "json"
   show JsonLines = "json-lines"
 
-data GlobalOptions = GlobalOptions
-  { globalRepo :: !(Maybe FilePath)
-  , globalIdentity :: !(Maybe FilePath)
-  , globalAgentId :: !(Maybe Text)
-  , globalMessageFormat :: !(Maybe MessageFormat)
-  , globalLockTimeoutSeconds :: !Int
-  , globalHistorical :: !Bool
-  }
-  deriving stock (Eq, Show, Generic)
-
-data GremlinRequest = GremlinRequest !GlobalOptions !GremlinCommand
-  deriving stock (Eq, Show, Generic)
-
-data GremlinCommand
-  = Init !Bool !Bool
-  | Status
-  | Doctor !Bool !Bool
-  | Cache !CacheCommand
-  | Config !ConfigCommand
-  | Sync !SyncCommand
-  | Grep ![Text] !(Maybe Text) !TagFilter !ArchiveSelection !Int
-  | Serve !ServeAction !Int !Bool
-  | Tui !Text !TagFilter !(Maybe Text) !ArchiveSelection
-  | Issue !IssueCommand
-  | Tag !TagCommand
-  | Doc !DocCommand
-  | Review !ReviewCommand
-  | Secret !SecretCommand
-  | Export !OutputFormat !(Maybe FilePath)
-  | Backup !BackupCommand
-  | Admin !AdminCommand
-  | Help ![Text]
-  | Completions !Text
-  | Schema ![Text]
-  | Version
-  deriving stock (Eq, Show, Generic)
-
-data ConfigCommand
-  = ConfigList
-  | ConfigGet !Text
-  | ConfigSet !Text !Text
-  | ConfigUnset !Text
-  deriving stock (Eq, Show, Generic)
-
-data CacheCommand = CacheRebuild
-  deriving stock (Eq, Show, Generic)
-
-data SyncCommand
-  = SyncBoth !Text
-  | SyncPull !Text
-  | SyncPush !Text
-  deriving stock (Eq, Show, Generic)
-
-data ServeAction = ServeAdd | ServeRemove | ServeStop
-  deriving stock (Eq, Show, Generic)
-
-data IssueCommand
-  = IssueAdd !(Maybe Text) !(Maybe Text) !(Maybe FilePath) ![Text] !(Maybe Text) !Bool !(Maybe Text)
-  | IssueBatch !FilePath !Bool
-  | IssueList !(Maybe Text) !TagFilter !ArchiveSelection !(Maybe Int) !IssueSort
-  | IssueReady !TagFilter !(Maybe Int) !IssueSort
-  | IssueShow !Text
-  | IssueEdit !Text !(Maybe Text) !(Maybe Text) !(Maybe FilePath) !(Maybe Text) !Bool
-  | IssueComment !Text !(Maybe Text) !(Maybe FilePath)
-  | IssueClaim !(Maybe Text) !Int
-  | IssueRelease !Text !Bool
-  | IssueTag !Bool !Text ![Text] !Bool
-  | IssueLink !Bool !Text !Text !Text !Bool
-  | IssueResolve !Text !Bool !(Maybe Text)
-  | IssueReopen !Text !Bool
-  | IssueArchive !Bool ![Text] !(Maybe Text) !(Maybe Text) !Bool
-  | IssueRemove !Text !Text !Bool
-  | IssueLint !Text
-  | IssueHealth !TagFilter !(Maybe HealthSeverity) !ArchiveSelection !Bool
-  | IssueWhy !Text
-  | IssueGrep ![Text] !TagFilter !(Maybe Text) !ArchiveSelection !Int
-  deriving stock (Eq, Show, Generic)
-
-data TagCommand
-  = TagList !Bool
-  | TagRename !Text !Text !Bool !Bool
-  | TagRemove !Text !Bool !Bool
-  deriving stock (Eq, Show, Generic)
-
-data ArchiveSelection = ExcludeArchived | IncludeArchived | OnlyArchived
-  deriving stock (Eq, Show, Generic)
-
-data DocCommand
-  = DocAdd !FilePath !(Maybe Text) !(Maybe FilePath) ![Text]
-  | DocList !TagFilter !(Maybe Int)
-  | DocShow !Text
-  | DocEdit !Text !(Maybe Text) !(Maybe FilePath)
-  | DocMove !Text !FilePath
-  | DocRemove !Text
-  | DocTag !Bool !Text ![Text]
-  | DocLink !Bool !Text !Text !Text
-  deriving stock (Eq, Show, Generic)
-
-data ReviewCommand
-  = ReviewList !(Maybe Text) !(Maybe Text) !Bool
-  | ReviewShow !Text
-  | ReviewOpen !Text !Text !(Maybe Text) !(Maybe Text) !Text
-  | ReviewReply !Text !Text
-  | ReviewResolve !Text !(Maybe Text)
-  | ReviewReopen !Text
-  deriving stock (Eq, Show, Generic)
-
-data SecretCommand
-  = SecretSet !Text !(Maybe Text) !(Maybe FilePath) !Bool !(Maybe Text)
-  | SecretGet !Text
-  | SecretList
-  | SecretRemove !Text
-  deriving stock (Eq, Show, Generic)
-
-data AdminCommand
-  = AdminList
-  | AdminShow !Text
-  | AdminTrust !FilePath !(Maybe Role)
-  | AdminRevoke !Text
-  | AdminRotate
-  | AdminRolesEnable
-  | AdminRoleSet !Text !Role
-  | AdminGc
-  | AdminDeinit !Bool !(Maybe Text)
-  | AdminAnchorShow
-  | AdminAnchorAccept !Text !Text
-  deriving stock (Eq, Show, Generic)
-
-data BackupCommand
-  = BackupCreate !FilePath
-  | BackupVerify !FilePath
-  | BackupRestore !FilePath
-  deriving stock (Eq, Show, Generic)
-
 data OutputFormat = OutputMarkdown | OutputJson
   deriving stock (Eq, Generic)
 
@@ -184,7 +58,10 @@ instance Show OutputFormat where
   show OutputJson = "json"
 
 data RelationKind = Blocks | DependsOn | DuplicateOf | RelatedTo | References
-  deriving stock (Eq, Generic)
+  deriving stock (Eq, Ord, Enum, Bounded, Generic)
+
+allRelationKinds :: [RelationKind]
+allRelationKinds = [minBound .. maxBound]
 
 instance Show RelationKind where
   show Blocks = "blocks"
@@ -192,6 +69,105 @@ instance Show RelationKind where
   show DuplicateOf = "duplicate-of"
   show RelatedTo = "related-to"
   show References = "references"
+
+data IssueStatus
+  = StatusBacklog
+  | StatusReady
+  | StatusInProgress
+  | StatusBlocked
+  | StatusDone
+  | StatusCancelled
+  deriving stock (Eq, Ord, Enum, Bounded, Show, Generic)
+
+allIssueStatuses :: [IssueStatus]
+allIssueStatuses = [minBound .. maxBound]
+
+issueStatusText :: IssueStatus -> Text
+issueStatusText = \case
+  StatusBacklog -> "backlog"
+  StatusReady -> "ready"
+  StatusInProgress -> "in_progress"
+  StatusBlocked -> "blocked"
+  StatusDone -> "done"
+  StatusCancelled -> "cancelled"
+
+parseIssueStatus :: Text -> Maybe IssueStatus
+parseIssueStatus raw = case Text.toLower (Text.strip raw) of
+  "backlog" -> Just StatusBacklog
+  "ready" -> Just StatusReady
+  "in_progress" -> Just StatusInProgress
+  "blocked" -> Just StatusBlocked
+  "done" -> Just StatusDone
+  "cancelled" -> Just StatusCancelled
+  _ -> Nothing
+
+isEditableIssueStatus :: IssueStatus -> Bool
+isEditableIssueStatus = \case
+  StatusDone -> False
+  _ -> True
+
+isOpenIssueStatus :: IssueStatus -> Bool
+isOpenIssueStatus = \case
+  StatusDone -> False
+  StatusCancelled -> False
+  _ -> True
+
+isUserWaitIssueStatus :: IssueStatus -> Bool
+isUserWaitIssueStatus = \case
+  StatusBlocked -> True
+  StatusBacklog -> True
+  StatusReady -> True
+  StatusInProgress -> True
+  StatusDone -> False
+  StatusCancelled -> False
+
+data ClaimState
+  = ClaimActive
+  | ClaimContestedWinner
+  | ClaimContestedLoser
+  deriving stock (Eq, Ord, Show, Generic)
+
+claimStateText :: ClaimState -> Text
+claimStateText = \case
+  ClaimActive -> "active"
+  ClaimContestedWinner -> "contested-winner"
+  ClaimContestedLoser -> "contested-loser"
+
+data ReviewTargetKind
+  = ReviewTargetDoc
+  | ReviewTargetIssue
+  | ReviewTargetFile
+  deriving stock (Eq, Ord, Show, Generic)
+
+reviewTargetKindText :: ReviewTargetKind -> Text
+reviewTargetKindText = \case
+  ReviewTargetDoc -> "doc"
+  ReviewTargetIssue -> "issue"
+  ReviewTargetFile -> "file"
+
+parseReviewTargetKind :: Text -> Maybe ReviewTargetKind
+parseReviewTargetKind raw = case Text.toLower (Text.strip raw) of
+  "doc" -> Just ReviewTargetDoc
+  "issue" -> Just ReviewTargetIssue
+  "file" -> Just ReviewTargetFile
+  _ -> Nothing
+
+data CommentOrigin = OriginAgent | OriginUser
+  deriving stock (Eq, Ord, Show, Generic)
+
+commentOriginText :: CommentOrigin -> Text
+commentOriginText = \case
+  OriginAgent -> "agent"
+  OriginUser -> "user"
+
+parseCommentOrigin :: Text -> Maybe CommentOrigin
+parseCommentOrigin raw = case Text.toLower (Text.strip raw) of
+  "agent" -> Just OriginAgent
+  "user" -> Just OriginUser
+  _ -> Nothing
+
+data ArchiveSelection = ExcludeArchived | IncludeArchived | OnlyArchived
+  deriving stock (Eq, Show, Generic)
 
 data HealthOnMutation = HealthWarn | HealthOff | HealthRefuse
   deriving stock (Eq, Show, Generic)
@@ -212,14 +188,73 @@ instance Show Role where
 data VisibilityMode = Private | Public
   deriving stock (Eq, Show, Generic)
 
+data ErrorCode
+  = ErrNotInitialized
+  | ErrNotRepository
+  | ErrTrust
+  | ErrConflict
+  | ErrClaimUnavailable
+  | ErrClaimContested
+  | ErrValidation
+  | ErrNotFound
+  | ErrFeatureDisabled
+  | ErrBusy
+  | ErrInternal
+  deriving stock (Eq, Ord, Show, Generic)
+
+errorCodeText :: ErrorCode -> Text
+errorCodeText = \case
+  ErrNotInitialized -> "not_initialized"
+  ErrNotRepository -> "not_repository"
+  ErrTrust -> "trust_error"
+  ErrConflict -> "conflict"
+  ErrClaimUnavailable -> "claim_unavailable"
+  ErrClaimContested -> "claim_contested"
+  ErrValidation -> "validation_error"
+  ErrNotFound -> "not_found"
+  ErrFeatureDisabled -> "feature_disabled"
+  ErrBusy -> "busy"
+  ErrInternal -> "internal_error"
+
+errorCodeExitCode :: ErrorCode -> Int
+errorCodeExitCode = \case
+  ErrNotInitialized -> 3
+  ErrNotRepository -> 3
+  ErrTrust -> 4
+  ErrConflict -> 5
+  ErrClaimUnavailable -> 5
+  ErrClaimContested -> 5
+  ErrValidation -> 6
+  ErrNotFound -> 6
+  ErrFeatureDisabled -> 6
+  ErrBusy -> 7
+  ErrInternal -> 1
+
+errorCodeHttpStatus :: ErrorCode -> Int
+errorCodeHttpStatus = \case
+  ErrNotInitialized -> 409
+  ErrNotRepository -> 400
+  ErrTrust -> 403
+  ErrConflict -> 409
+  ErrClaimUnavailable -> 409
+  ErrClaimContested -> 409
+  ErrValidation -> 422
+  ErrNotFound -> 404
+  ErrFeatureDisabled -> 403
+  ErrBusy -> 503
+  ErrInternal -> 500
+
 data GremlinError = GremlinError
-  { gremlinErrorCode :: !Text
+  { gremlinErrorCode :: !ErrorCode
   , gremlinErrorMessage :: !Text
   , gremlinErrorHint :: !(Maybe Text)
   }
   deriving stock (Eq, Show, Generic)
 
 instance Exception GremlinError
+
+throwGremlinError :: ErrorCode -> Text -> Maybe Text -> IO a
+throwGremlinError code message hint = throwIO (GremlinError code message hint)
 
 issueRefText :: Text -> Text
 issueRefText value = if value == "" then "<issue>" else value

@@ -8,6 +8,7 @@ import qualified Data.Text as Text
 import Control.Applicative ((<|>))
 import Data.List.NonEmpty (NonEmpty (..))
 import Wabbit.CLI
+import Gremlin.CLI.Types
 import Gremlin.TagExpression (parseTagExpression)
 import Gremlin.Types
 

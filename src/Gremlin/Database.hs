@@ -7,12 +7,9 @@ module Gremlin.Database
   , withReadOnlyDatabase
   , execute
   , query
-  , initializeSchema
-  , projectionSchemaId
-  , clearProjection
   ) where
 
-import Control.Exception (bracket, onException)
+import Control.Exception (Exception, bracket, onException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BSU
@@ -22,11 +19,10 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import qualified Data.Text.Encoding.Error as TextError
 import Foreign.C.String (CString, withCString)
-import Foreign.C.Types (CInt (..))
+import Foreign.C.Types (CDouble (..), CInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, intPtrToPtr, nullPtr)
 import Foreign.Storable (peek)
-import System.IO.Error (tryIOError)
 
 data CDatabase
 data CStatement
@@ -36,9 +32,15 @@ newtype Database = Database (Ptr CDatabase)
 data SqlValue
   = SqlNull
   | SqlInteger !Int64
+  | SqlReal !Double
   | SqlText !Text
   | SqlBlob !BS.ByteString
   deriving stock (Eq, Show)
+
+data SqliteOpenError = SqliteOpenError !CInt !String
+  deriving stock (Eq, Show)
+
+instance Exception SqliteOpenError
 
 foreign import ccall unsafe "sqlite3_open_v2"
   c_open :: CString -> Ptr (Ptr CDatabase) -> CInt -> CString -> IO CInt
@@ -66,6 +68,9 @@ foreign import ccall unsafe "sqlite3_bind_null"
 foreign import ccall unsafe "sqlite3_bind_int64"
   c_bindInt64 :: Ptr CStatement -> CInt -> Int64 -> IO CInt
 
+foreign import ccall unsafe "sqlite3_bind_double"
+  c_bindDouble :: Ptr CStatement -> CInt -> CDouble -> IO CInt
+
 foreign import ccall unsafe "sqlite3_bind_text"
   c_bindText :: Ptr CStatement -> CInt -> Ptr a -> CInt -> Ptr () -> IO CInt
 
@@ -80,6 +85,9 @@ foreign import ccall unsafe "sqlite3_column_type"
 
 foreign import ccall unsafe "sqlite3_column_int64"
   c_columnInt64 :: Ptr CStatement -> CInt -> IO Int64
+
+foreign import ccall unsafe "sqlite3_column_double"
+  c_columnDouble :: Ptr CStatement -> CInt -> IO CDouble
 
 foreign import ccall unsafe "sqlite3_column_text"
   c_columnText :: Ptr CStatement -> CInt -> IO (Ptr a)
@@ -112,27 +120,34 @@ withDatabase path key action = bracket open close $ \database -> do
 
 -- Strictly read-only SQLite connection for inspecting external tool databases
 -- without creating WAL/SHM files or acquiring write locks.
--- Falls back to SQLite URI immutable=1 if a WAL-mode database lacks a -shm file.
+-- Falls back to SQLite URI immutable=1 ONLY when a read-only WAL database
+-- cannot create its -shm file (SQLITE_READONLY=8, SQLITE_IOERR=10, SQLITE_CANTOPEN=14);
+-- never masks SQLITE_BUSY (5), SQLITE_LOCKED (6), or SQLITE_CORRUPT (11).
 withReadOnlyDatabase :: FilePath -> (Database -> IO a) -> IO a
 withReadOnlyDatabase path action = bracket openRo close action
  where
   openRo = do
-    normal <- tryIOError $ do
+    normal <- try $ do
       db <- openWith path (1 + 65536)
       (do
-        execute db "PRAGMA query_only = ON" []
-        execute db "PRAGMA busy_timeout = 500" []
-        _ <- query db "SELECT 1 FROM sqlite_master LIMIT 1" []
+        executeWithCode db "PRAGMA query_only = ON" []
+        executeWithCode db "PRAGMA busy_timeout = 500" []
+        _ <- queryWithCode db "SELECT 1 FROM sqlite_master LIMIT 1" []
         pure db) `onException` close db
     case normal of
       Right db -> pure db
-      Left _ -> do
-        let uriPath = "file:" <> encodeUriPath (Text.pack path) <> "?mode=ro&immutable=1"
-        db <- openWith (Text.unpack uriPath) (1 + 64 + 65536)
-        (do
-          execute db "PRAGMA query_only = ON" []
-          execute db "PRAGMA busy_timeout = 500" []
-          pure db) `onException` close db
+      Left (SqliteOpenError code message)
+        | canUseImmutableFallback code -> do
+            let uriPath = "file:" <> encodeUriPath (Text.pack path) <> "?mode=ro&immutable=1"
+            db <- openWith (Text.unpack uriPath) (1 + 64 + 65536)
+            (do
+              execute db "PRAGMA query_only = ON" []
+              execute db "PRAGMA busy_timeout = 500" []
+              pure db) `onException` close db
+        | otherwise -> ioError (userError (message <> " (SQLite status " <> show code <> ")"))
+  canUseImmutableFallback code =
+    let baseCode = code `mod` 256
+    in baseCode == 8 || baseCode == 10 || baseCode == 14
   -- SQLITE_OPEN_READONLY (1) | SQLITE_OPEN_URI (64) | SQLITE_OPEN_FULLMUTEX (65536)
   openWith target flags = BS.useAsCString (Text.encodeUtf8 (Text.pack target)) $ \pathPtr -> alloca $ \databasePtr -> do
     status <- c_open pathPtr databasePtr flags nullPtr
@@ -140,11 +155,33 @@ withReadOnlyDatabase path action = bracket openRo close action
     if status == 0 then pure (Database pointer) else do
       message <- if pointer == nullPtr then pure "unable to open database read-only" else databaseError pointer
       when (pointer /= nullPtr) (c_close pointer >> pure ())
-      ioError (userError message)
+      throwIO (SqliteOpenError status message)
   close (Database pointer) = do
     status <- c_close pointer
     unless (status == 0) (databaseError pointer >>= ioError . userError)
   encodeUriPath = Text.replace "#" "%23" . Text.replace "?" "%3F" . Text.replace "%" "%25"
+  executeWithCode database sql params = withStatementCode database sql $ \stmt -> do
+    bindAll database stmt params
+    stepUntilDoneCode database stmt
+  queryWithCode database@(Database db) sql params = withStatementCode database sql $ \stmt -> do
+    bindAll database stmt params
+    let loop rows = c_step stmt >>= \case
+          100 -> readRow stmt >>= \row -> loop (row : rows)
+          101 -> pure (reverse rows)
+          status -> databaseError db >>= \msg -> throwIO (SqliteOpenError status msg)
+    loop []
+  withStatementCode (Database db) sql body =
+    BS.useAsCString (Text.encodeUtf8 sql) $ \sqlPtr -> alloca $ \stmtPtr -> do
+      status <- c_prepare db sqlPtr (-1) stmtPtr nullPtr
+      unless (status == 0) $ databaseError db >>= \msg -> throwIO (SqliteOpenError status msg)
+      stmt <- peek stmtPtr
+      body stmt `onException` (c_finalize stmt >> pure ()) <* do
+        finalStatus <- c_finalize stmt
+        unless (finalStatus == 0) $ databaseError db >>= \msg -> throwIO (SqliteOpenError finalStatus msg)
+  stepUntilDoneCode (Database db) stmt = c_step stmt >>= \case
+    100 -> stepUntilDoneCode (Database db) stmt
+    101 -> pure ()
+    status -> databaseError db >>= \msg -> throwIO (SqliteOpenError status msg)
 
 setKey :: Database -> BS.ByteString -> IO ()
 setKey (Database database) key = withCString "main" $ \schema ->
@@ -193,6 +230,7 @@ bindAll (Database database) statement parameters =
     status <- case value of
       SqlNull -> c_bindNull statement index
       SqlInteger number -> c_bindInt64 statement index number
+      SqlReal number -> c_bindDouble statement index (CDouble number)
       SqlText textValue -> bindBytes index c_bindText (Text.encodeUtf8 textValue)
       SqlBlob bytes -> bindBytes index c_bindBlob bytes
     checkDatabase database status
@@ -217,6 +255,9 @@ readRow statement = do
   count <- c_columnCount statement
   forM [0 .. count - 1] $ \index -> c_columnType statement index >>= \case
     1 -> SqlInteger <$> c_columnInt64 statement index
+    2 -> do
+      CDouble val <- c_columnDouble statement index
+      pure (SqlReal val)
     3 -> do
       pointer <- c_columnText statement index
       size <- c_columnBytes statement index
@@ -225,68 +266,8 @@ readRow statement = do
       pointer <- c_columnBlob statement index
       size <- c_columnBytes statement index
       SqlBlob <$> BS.packCStringLen (castPtr pointer, fromIntegral size)
-    _ -> pure SqlNull
-
-initializeSchema :: Database -> IO ()
-initializeSchema database = do
-  forM_ schemaStatements $ \statement -> execute database statement []
-  execute database
-    "INSERT OR IGNORE INTO metadata(key,value) VALUES ('projection_schema',?)"
-    [SqlText projectionSchemaId]
-
-projectionSchemaId :: Text
-projectionSchemaId = "gremlin-projection-v7"
-
-clearProjection :: Database -> IO ()
-clearProjection database = forM_ clearStatements (\statement -> execute database statement [])
-
-schemaStatements :: [Text]
-schemaStatements =
-  [ "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, key_version INTEGER NOT NULL, value TEXT NOT NULL, revision TEXT NOT NULL, updated_at TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS applied_events (event_id TEXT PRIMARY KEY, actor TEXT NOT NULL, agent_id TEXT, trust_id TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, priority TEXT, revision TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, creation_branch TEXT, creation_commit TEXT, creation_dirty INTEGER, archived_at TEXT, removed_at TEXT, removal_reason TEXT, removal_actor TEXT, removal_agent_id TEXT)"
-  , "CREATE TABLE IF NOT EXISTS issue_comments (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), body TEXT NOT NULL, actor TEXT NOT NULL, agent_id TEXT, created_at TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS issue_tags (issue_id TEXT NOT NULL REFERENCES issues(id), tag TEXT NOT NULL, PRIMARY KEY(issue_id, tag))"
-  , "CREATE TABLE IF NOT EXISTS issue_relations (source_id TEXT NOT NULL REFERENCES issues(id), kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY(source_id, kind, target_id))"
-  , "CREATE TABLE IF NOT EXISTS issue_anchors (issue_id TEXT NOT NULL REFERENCES issues(id), path TEXT NOT NULL, snippet TEXT NOT NULL, predicate TEXT NOT NULL, PRIMARY KEY(issue_id,path,snippet))"
-  , "CREATE TABLE IF NOT EXISTS issue_claims (issue_id TEXT NOT NULL, fingerprint TEXT NOT NULL, agent_id TEXT NOT NULL, expires_at TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(issue_id, fingerprint, agent_id))"
-  , "CREATE TABLE IF NOT EXISTS issue_resolutions (event_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL REFERENCES issues(id), actor TEXT NOT NULL, agent_id TEXT, forced INTEGER NOT NULL, reason TEXT, failed_anchors TEXT NOT NULL, created_at TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, title TEXT, content TEXT NOT NULL, revision TEXT NOT NULL, updated_at TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS document_tags (document_id TEXT NOT NULL REFERENCES documents(id), tag TEXT NOT NULL, PRIMARY KEY(document_id, tag))"
-  , "CREATE TABLE IF NOT EXISTS margin_reviews (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, quote TEXT NOT NULL, prefix TEXT NOT NULL, suffix TEXT NOT NULL, body TEXT NOT NULL, actor TEXT NOT NULL, agent_id TEXT, status TEXT NOT NULL, resolution_note TEXT, revision TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, resolved_at TEXT, resolved_by TEXT)"
-  , "CREATE TABLE IF NOT EXISTS margin_review_replies (id TEXT PRIMARY KEY, review_id TEXT NOT NULL REFERENCES margin_reviews(id), body TEXT NOT NULL, actor TEXT NOT NULL, agent_id TEXT, created_at TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, description TEXT, epoch INTEGER NOT NULL, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, revision TEXT NOT NULL)"
-  , "CREATE TABLE IF NOT EXISTS references_index (source_type TEXT NOT NULL, source_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(source_type, source_id, kind, target))"
-  , "CREATE TABLE IF NOT EXISTS conflicts (event_id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, operation TEXT NOT NULL, expected_revision TEXT, actual_revision TEXT, detail TEXT NOT NULL)"
-  , "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(entity_type UNINDEXED, entity_id UNINDEXED, title, body)"
-  , "CREATE INDEX IF NOT EXISTS idx_issue_relations_target ON issue_relations(target_id, kind)"
-  , "CREATE INDEX IF NOT EXISTS idx_issue_tags_tag ON issue_tags(tag)"
-  , "CREATE INDEX IF NOT EXISTS idx_margin_reviews_target ON margin_reviews(target_kind, target_id, status)"
-  , "CREATE INDEX IF NOT EXISTS idx_margin_review_replies_review ON margin_review_replies(review_id, created_at)"
-  ]
-
-clearStatements :: [Text]
-clearStatements =
-  [ "DELETE FROM search_index"
-  , "DELETE FROM references_index"
-  , "DELETE FROM conflicts"
-  , "DELETE FROM margin_review_replies"
-  , "DELETE FROM margin_reviews"
-  , "DELETE FROM document_tags"
-  , "DELETE FROM documents"
-  , "DELETE FROM issue_claims"
-  , "DELETE FROM issue_resolutions"
-  , "DELETE FROM issue_relations"
-  , "DELETE FROM issue_anchors"
-  , "DELETE FROM issue_tags"
-  , "DELETE FROM issue_comments"
-  , "DELETE FROM issues"
-  , "DELETE FROM secrets"
-  , "DELETE FROM settings"
-  , "DELETE FROM applied_events"
-  , "DELETE FROM metadata"
-  ]
+    5 -> pure SqlNull
+    other -> ioError (userError ("unsupported SQLite column type tag: " <> show other))
 
 statementError :: Database -> CInt -> IO a
 statementError (Database database) status = do

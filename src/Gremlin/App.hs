@@ -30,12 +30,14 @@ import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTim
 import Gremlin.Config
 import Gremlin.Crypto (aeadDecrypt, aeadEncrypt, randomBytes, sha256)
 import Gremlin.CLI (gremlinCommand)
+import Gremlin.CLI.Types
 import Gremlin.Database
 import Gremlin.Event (canonicalJson, decodeJsonStrict, decodeSignedDocument, signedDocumentId)
 import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
 import Gremlin.Projection
+import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
 import Gremlin.TagExpression (combinedTagExpression)
 import Gremlin.Trust
@@ -196,40 +198,33 @@ classifyFailure message = GremlinError code message hint
   has needle = needle `Text.isInfixOf` lower
   compoundIssue = has "body appears to contain multiple issues"
   code
-    | any has ["timed out waiting", "database is locked", "database table is locked", "resource busy"] = "busy"
-    | has "not a git repository" = "not_repository"
-    | has "not initialized" = "not_initialized"
-    | any has ["issue is already claimed", "no ready issue is available"] = "claim_unavailable"
-    | has "claim is contested" = "claim_contested"
-    | any has ["trust", "governance", "administrator", "signature", "decrypt", "epoch", "rollback anchor", "authentication failed"] = "trust_error"
-    | any has ["conflict", "divergent", "forked", "cycle"] = "conflict"
-    | compoundIssue = "validation_error"
-    | any has ["invalid", "unsafe", "required", "requires", "unknown", "ambiguous", "must", "cannot", "outside", "already exists", "snippets still exist"] = "validation_error"
-    | otherwise = "internal_error"
+    | any has ["timed out waiting", "database is locked", "database table is locked", "resource busy"] = ErrBusy
+    | has "not a git repository" = ErrNotRepository
+    | has "not initialized" = ErrNotInitialized
+    | any has ["issue is already claimed", "no ready issue is available"] = ErrClaimUnavailable
+    | has "claim is contested" = ErrClaimContested
+    | any has ["conflict", "divergent", "forked", "cycle"] = ErrConflict
+    | any has ["trust", "governance", "administrator", "signature", "decrypt", "epoch", "rollback anchor", "authentication failed"] = ErrTrust
+    | compoundIssue = ErrValidation
+    | any has ["invalid", "unsafe", "required", "requires", "unknown", "ambiguous", "must", "cannot", "outside", "already exists", "snippets still exist", "disabled"] = ErrValidation
+    | otherwise = ErrInternal
   hint
     | compoundIssue = Just "Split independent concerns with `gremlin issue batch`, or use --allow-compound --reason TEXT for one intentionally structured issue."
     | otherwise = case code of
-        "not_initialized" -> Just "Run `gremlin init` here, or pull an established Gremlin workspace."
-        "not_repository" -> Just "Run Gremlin inside a Git repository, pass --repo PATH, or set GREMLIN_REPO."
-        "busy" -> Just "Retry after the current local writer finishes, or increase --lock-timeout."
-        "claim_unavailable" -> Just "Choose another result from `gremlin issue ready`, or omit ISSUE from `gremlin issue claim` to select available work atomically."
-        "claim_contested" -> Just "Inspect `gremlin status`; only the deterministic winning claimant should continue this issue."
-        "trust_error" -> Just "Run `gremlin doctor` and inspect the trust or rollback state before changing it."
-        "conflict" -> Just "Inspect `gremlin doctor` and the affected records before reconciling concurrent work."
-        "validation_error" -> Just "Correct the indicated input and retry; no canonical mutation was kept."
-        _ -> Just "Run `gremlin doctor`; the canonical refs remain the source of truth."
+        ErrNotInitialized -> Just "Run `gremlin init` here, or pull an established Gremlin workspace."
+        ErrNotRepository -> Just "Run Gremlin inside a Git repository, pass --repo PATH, or set GREMLIN_REPO."
+        ErrBusy -> Just "Retry after the current local writer finishes, or increase --lock-timeout."
+        ErrClaimUnavailable -> Just "Choose another result from `gremlin issue ready`, or omit ISSUE from `gremlin issue claim` to select available work atomically."
+        ErrClaimContested -> Just "Inspect `gremlin status`; only the deterministic winning claimant should continue this issue."
+        ErrTrust -> Just "Run `gremlin doctor` and inspect the trust or rollback state before changing it."
+        ErrConflict -> Just "Inspect `gremlin doctor` and the affected records before reconciling concurrent work."
+        ErrValidation -> Just "Correct the indicated input and retry; no canonical mutation was kept."
+        ErrNotFound -> Just "Inspect `gremlin status` or `gremlin grep` to locate the target record."
+        ErrFeatureDisabled -> Just "Inspect `gremlin config list` to enable the requested feature."
+        ErrInternal -> Just "Run `gremlin doctor`; the canonical refs remain the source of truth."
 
 exitCodeFor :: GremlinError -> Int
-exitCodeFor failure = case gremlinErrorCode failure of
-  "not_initialized" -> 3
-  "not_repository" -> 3
-  "trust_error" -> 4
-  "conflict" -> 5
-  "validation_error" -> 6
-  "busy" -> 7
-  "claim_unavailable" -> 5
-  "claim_contested" -> 5
-  _ -> 1
+exitCodeFor = errorCodeExitCode . gremlinErrorCode
 
 dispatch :: AppEnv -> GremlinCommand -> IO ()
 dispatch env command = do
@@ -2744,11 +2739,11 @@ emitError :: AppEnv -> GremlinError -> IO ()
 emitError env failure = readIORef (envFormat env) >>= \case
   Json -> json
   JsonLines -> json
-  _ -> TextIO.hPutStrLn stderr ("gremlin [" <> gremlinErrorCode failure <> "]: " <>
+  _ -> TextIO.hPutStrLn stderr ("gremlin [" <> errorCodeText (gremlinErrorCode failure) <> "]: " <>
     gremlinErrorMessage failure <> maybe "" ("\nHint: " <>) (gremlinErrorHint failure))
  where
   json = BS.hPutStr stderr (LBS.toStrict (Aeson.encode (object
-    [ "code" .= gremlinErrorCode failure
+    [ "code" .= errorCodeText (gremlinErrorCode failure)
     , "message" .= gremlinErrorMessage failure
     , "hint" .= gremlinErrorHint failure
     , "details" .= object []
@@ -2838,12 +2833,14 @@ relationJson direction _ values = object
 sqlJson :: SqlValue -> Value
 sqlJson SqlNull = Aeson.Null
 sqlJson (SqlInteger value) = Aeson.toJSON value
+sqlJson (SqlReal value) = Aeson.toJSON value
 sqlJson (SqlText value) = Aeson.toJSON value
 sqlJson (SqlBlob _) = Aeson.String "<binary>"
 
 sqlText :: SqlValue -> Text
 sqlText SqlNull = ""
 sqlText (SqlInteger value) = Text.pack (show value)
+sqlText (SqlReal value) = Text.pack (show value)
 sqlText (SqlText value) = value
 sqlText (SqlBlob _) = "<binary>"
 

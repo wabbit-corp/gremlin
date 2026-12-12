@@ -21,6 +21,7 @@ import Gremlin.Conversations
 import Gremlin.Crypto
 import Gremlin.App (runGremlin)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
+import Gremlin.CLI.Types
 import Gremlin.Database
 import Gremlin.Event
 import Gremlin.FileIndex
@@ -28,6 +29,7 @@ import Gremlin.Health
 import Gremlin.Identity
 import Gremlin.Lease
 import Gremlin.Projection
+import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Repository
 import Gremlin.TagExpression (matchesTagExpression, parseTagExpression)
 import Gremlin.Trust

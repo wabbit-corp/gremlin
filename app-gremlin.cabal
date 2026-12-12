@@ -47,6 +47,7 @@ library
   exposed-modules:
       Gremlin.App
       Gremlin.CLI
+      Gremlin.CLI.Types
       Gremlin.Config
       Gremlin.Conversations
       Gremlin.Crypto
@@ -57,6 +58,7 @@ library
       Gremlin.Identity
       Gremlin.Lease
       Gremlin.Projection
+      Gremlin.Projection.Schema
       Gremlin.Repository
       Gremlin.TagExpression
       Gremlin.Trust

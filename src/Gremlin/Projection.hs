@@ -33,6 +33,7 @@ import Gremlin.Crypto (randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
 import Gremlin.Identity (Identity, encodeBase64Url, loadPublicIdentity)
+import Gremlin.Projection.Schema (clearProjection, projectionSchemaId)
 import Gremlin.Repository
 import Gremlin.Trust
 import Gremlin.Types (Role (..), VisibilityMode (..))
@@ -938,7 +939,6 @@ applyOperation context database suppressedDocumentAdditives suppressedIssueMutat
     execute database "DELETE FROM issue_anchors WHERE issue_id=?" [SqlText identifier]
     execute database "DELETE FROM issue_comments WHERE issue_id=?" [SqlText identifier]
     execute database "DELETE FROM issue_resolutions WHERE issue_id=?" [SqlText identifier]
-    execute database "DELETE FROM issue_claims WHERE issue_id=?" [SqlText identifier]
     execute database "DELETE FROM search_index WHERE entity_type='issue' AND entity_id=?"
       [SqlText identifier]
     execute database
