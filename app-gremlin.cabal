@@ -53,6 +53,8 @@ library
       Gremlin.Commands
       Gremlin.Config
       Gremlin.Conversations
+      Gremlin.Conversations.Turns
+      Gremlin.Conversations.Types
       Gremlin.Crypto
       Gremlin.Database
       Gremlin.Event

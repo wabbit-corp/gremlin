@@ -10,6 +10,7 @@ module Gremlin.Repository
   , replaceReplica
   , validReplicaId
   , isInternalEventCommit
+  , gitBytes
   , gitText
   , gitTextInput
   , listRefTips
@@ -198,6 +199,9 @@ writeFileExclusive path content =
       handle <- fdToHandle fd
       hPutStr handle content `finally` hClose handle)
 #endif
+
+gitBytes :: Repository -> [String] -> IO BS.ByteString
+gitBytes repo args = rawGitBytes (repositoryRoot repo) args Nothing
 
 gitText :: Repository -> [String] -> IO Text
 gitText repo args = rawGit (repositoryRoot repo) args Nothing

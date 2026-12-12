@@ -96,7 +96,7 @@ import Gremlin.Event
   , decodeJsonStrict
   , rejectUnknownFields
   )
-import Gremlin.FileIndex (FileMention (..), clearRepoFileIndex, loadFileIndexStats,
+import Gremlin.FileIndex (FileIndexTier (..), FileMention (..), clearRepoFileIndex, loadFileIndexStats,
   loadRepoRefMatcher, queryFileMentions, refreshRepoFileIndexWithMatcher)
 import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), HealthReport (..),
   HealthSummary (..), WaitingOnUser (..), WhyDependency (..), WhyReason (..), WhyReport (..), analyzeHealth,
@@ -4815,7 +4815,7 @@ backlinksSection targetType targetId items fileMentions convMentions =
         headHtml = if isRepoMarkdownPath fileMentionPath
           then "<a class='backlink-link' href='/file?path=" <> escape (urlComponent fileMentionPath) <>
                "'><span class='status status-ready'>Doc</span><strong>" <> escape fileMentionPath <> "</strong></a>"
-          else let badgeText = if fileMentionTier == 1 then "Text" else "Code"
+          else let badgeText = if fileMentionTier == TierProse then "Text" else "Code"
                in "<span class='backlink-file-label'><span class='status status-backlog'>" <> badgeText <>
                   "</span><code>" <> escape locText <> "</code>" <>
                   copyButton locText "Copy file path and line" <> "</span>"

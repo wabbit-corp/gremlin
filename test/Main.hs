@@ -21,6 +21,8 @@ import Gremlin.Anchors
 import Gremlin.Commands
 import Gremlin.Config
 import Gremlin.Conversations
+import Gremlin.Conversations.Turns (classifyUserMessage, parseAntigravityJsonlLine, stripXmlBlock, updateClaudeMeta)
+import Gremlin.Conversations.Types (ClassifiedUserMsg (..), ClaudeMetaAcc (..), emptyClaudeMetaAcc, isConfinedUnder)
 import Gremlin.Crypto
 import Gremlin.App (runGremlin)
 import Gremlin.CLI (gremlinCommand, gremlinUsageHints)
@@ -112,6 +114,7 @@ main = do
     , ("Layer A2 security invariants and parentless lease sync", testLayerA2SecurityAndStorage)
     , ("Layer B path safety, fail-closed anchors, and projection hardening", testLayerBProjectionAndAnchors)
     , ("Layer C typed Health, Query, and single-authority Commands", testLayerCCommandsAndHealth)
+    , ("Layer D1 FileIndex and Conversations hardening", testLayerD1FileIndexAndConversations)
     ]
   unless (and results) exitFailure
 
@@ -2399,11 +2402,11 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
     commitRes <- searchWorkspaceResults repo db repoMd realShortSha
     assert "search resolves verified commit SHA" (any (\v -> jsonField "kind" v == Just (Aeson.String "commit") && jsonField "id" v == Just (Aeson.String realFullSha)) commitRes)
 
-    -- 6. Phase A: Repo file indexing (Tier 1 docs + Tier 2 source code) & commit backlinks
-    assertEqual "classify .md as tier 1" (Just 1) (classifyRepoFile "docs/notes.md")
-    assertEqual "classify .txt as tier 1" (Just 1) (classifyRepoFile "TODO.txt")
-    assertEqual "classify .hs as tier 2" (Just 2) (classifyRepoFile "src/Auth.hs")
-    assertEqual "classify Makefile as tier 2" (Just 2) (classifyRepoFile "Makefile")
+    -- 6. Phase A: Repo file indexing (TierProse docs + TierCode source code) & commit backlinks
+    assertEqual "classify .md as TierProse" (Just TierProse) (classifyRepoFile "docs/notes.md")
+    assertEqual "classify .txt as TierProse" (Just TierProse) (classifyRepoFile "TODO.txt")
+    assertEqual "classify .hs as TierCode" (Just TierCode) (classifyRepoFile "src/Auth.hs")
+    assertEqual "classify Makefile as TierCode" (Just TierCode) (classifyRepoFile "Makefile")
     assertEqual "skip lockfile" Nothing (classifyRepoFile "package-lock.json")
     assertEqual "skip minified js" Nothing (classifyRepoFile "web/app.min.js")
     assertEqual "skip node_modules" Nothing (classifyRepoFile "node_modules/pkg/index.js")
@@ -2471,12 +2474,9 @@ testWebAutolinksAndCommits = withScratch "web-autolinks" $ \directory -> do
     assert "deleted TODO.txt pruned from file mentions" (not (any ((== "TODO.txt") . fileMentionPath) issueHitsAfterDel))
 
     -- Commit-dump noise guard (> 15 distinct commits on a single line skipped, Gremlin ref kept)
-    let fakeCommits = [Text.pack (replicate 34 'a' <> show (100000 + i)) | i <- [1 .. 20 :: Int]]
-        noisyMatcher = RepoRefMatcher
-          (Map.singleton "aaaa1111" ("issue", issueA))
-          Map.empty
-          (Map.fromListWith (<>) [(Text.take 7 s, [s]) | s <- fakeCommits])
-        noisyLine = "git log dump: " <> Text.unwords (map (Text.take 8) fakeCommits) <> " and aaaa1111"
+    let fakeCommits = [Text.pack (show (1000000 + i) <> replicate 33 'a') | i <- [1 .. 20 :: Int]]
+    noisyMatcher <- buildRepoRefMatcher [("issue", issueA)] [] fakeCommits
+    let noisyLine = "git log dump: " <> Text.unwords (map (Text.take 8) fakeCommits) <> " and aaaa1111"
         noisyHits = scanLineMentions noisyMatcher noisyLine
     assert "noise guard drops commits from 20-commit dump line" (not (any (\(t, _, _) -> t == "commit") noisyHits))
     assert "noise guard preserves Gremlin issue hit on same line" (any (\(t, tid, _) -> t == "issue" && tid == issueA) noisyHits)
@@ -3561,3 +3561,137 @@ testLayerCCommandsAndHealth = withScratch "layer-c" $ \directory -> do
       -- Verify FindingKind <-> findingCode alignment
       assertEqual "FindingCycle code" "cycle" (findingKindCode FindingCycle)
       assertEqual "FindingLeaseRefBloat code" "leases.ref-bloat" (findingKindCode FindingLeaseRefBloat)
+
+testLayerD1FileIndexAndConversations :: IO ()
+testLayerD1FileIndexAndConversations = withScratch "layer-d1" $ \directory -> do
+  -- 1. Escape-aware JSON byte prefilter + colliding 8-char prefix preserves full 32-char IDs
+  let id1 = "deadbeef000000000000000000000001"
+      id2 = "deadbeef000000000000000000000002"
+      uniqueId = "cafe1234000000000000000000000099"
+      sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+      docId = "d0c01234000000000000000000000001"
+  matcher <- buildRepoRefMatcher
+    [("issue", id1), ("issue", id2), ("issue", uniqueId), ("doc", docId)]
+    [("gremlin:/notes/plan.md", docId)]
+    [sha1]
+  -- JSON-escaped \n, \t, \b preceding bare hex IDs and escaped \/ in doc paths
+  assert "lineMightMatchJsonBytes matches SHA after \\n"
+    (lineMightMatchJsonBytes matcher "{\"text\":\"Commits:\\na1b2c3d fix\"}")
+  assert "lineMightMatchJsonBytes matches ref after \\b (hex escape letter)"
+    (lineMightMatchJsonBytes matcher "{\"text\":\"prefix\\bcafe1234 suffix\"}")
+  assert "lineMightMatchJsonBytes matches JSON-escaped gremlin:\\/ path"
+    (lineMightMatchJsonBytes matcher "{\"text\":\"see gremlin:\\/notes\\/plan.md\"}")
+  assert "lineMightMatchJsonBytes matches full 32-char ID even when 8-char prefix collides"
+    (lineMightMatchJsonBytes matcher (TextEncoding.encodeUtf8 ("{\"text\":\"check " <> id1 <> "\"}")))
+  assertEqual "lookupGremlinRef resolves full 32-char ID on 8-char prefix collision"
+    (Just ("issue", id1)) (lookupGremlinRef matcher id1)
+  assertEqual "lookupGremlinRef rejects ambiguous 8-char prefix"
+    Nothing (lookupGremlinRef matcher "deadbeef")
+
+  -- 2. scanBlockMentions applies commit noise guard per-line (not across multi-line turn)
+  let manyCommits = [Text.pack (show (2000000 + i) <> replicate 33 'b') | i <- [1 .. 20 :: Int]]
+  multiMatcher <- buildRepoRefMatcher [] [] manyCommits
+  let multiLineTurn = Text.unlines (map (Text.take 8) manyCommits)
+  assertEqual "scanBlockMentions keeps 20 commits across 20 separate lines"
+    20 (length (scanBlockMentions multiMatcher multiLineTurn))
+
+  -- 3. XML prompt scraper safety (never truncates unclosed tags or hijacks prose)
+  assertEqual "stripXmlBlock preserves unclosed <system-reminder> prose"
+    "Fix parsing of <system-reminder> in logs"
+    (stripXmlBlock "system-reminder" "Fix parsing of <system-reminder> in logs")
+  assertEqual "classifyUserMessage keeps prose mentioning <command-name>"
+    (UserPrompt "We should escape <command-name> in the renderer")
+    (classifyUserMessage "We should escape <command-name> in the renderer")
+
+  -- 4. Claude updateClaudeMeta keeps updating last_messaged_at & gitBranch past turn 2
+  let turn1 = "{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"/repo\",\"gitBranch\":\"main\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"First prompt\"}}"
+      turn2 = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:01:00Z\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus\",\"content\":\"Reply 1\"}}"
+      turn3 = "{\"type\":\"user\",\"gitBranch\":\"feat/d1\",\"timestamp\":\"2026-12-01T10:05:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Second prompt\"}}"
+      turn4 = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:09:00Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Reply 2\"}}"
+      metaAcc = foldl' updateClaudeMeta emptyClaudeMetaAcc [turn1, turn2, turn3, turn4]
+  assertEqual "Claude last_messaged_at updates on turn 4" (Just "2026-12-01T10:09:00Z") (cmaLastMessagedAt metaAcc)
+  assertEqual "Claude branch updates on turn 3" (Just "feat/d1") (cmaBranch metaAcc)
+  assertEqual "Claude turn count counts all 4 turns" 4 (cmaTurnCount metaAcc)
+
+  -- 5. Antigravity PLANNER_RESPONSE indexes tool_calls even when content is non-empty
+  let agLine = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T12:00:00Z\",\"step_index\":2,\"content\":\"Working on it\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":\"cafe1234\"}]}"
+      (agRole, _, _, agBody) = parseAntigravityJsonlLine agLine
+  assertEqual "Antigravity combined content+tool_calls keeps assistant role" "assistant" agRole
+  assert "Antigravity combined content+tool_calls retains tool_calls payload" ("cafe1234" `Text.isInfixOf` agBody)
+
+  -- 6. FileIndex matcher_digest invalidation + T3 real peek + Claude step_count reset + confinement
+  let repoDir = directory </> "repo"
+      t3Dir = directory </> "t3"
+      t3UserData = t3Dir </> "userdata"
+      claudeDir = directory </> "claude"
+      codexDir = directory </> "codex"
+      agDir = directory </> "antigravity"
+      idxPath = directory </> "conv.sqlite3"
+      outsideFile = directory </> "outside-secret.jsonl"
+  createDirectoryIfMissing True repoDir
+  createDirectoryIfMissing True t3UserData
+  createDirectoryIfMissing True claudeDir
+  createDirectoryIfMissing True codexDir
+  createDirectoryIfMissing True agDir
+  writeFile outsideFile "{\"secret\":\"nope\"}\n"
+  callProcess "git" ["init", "-q", repoDir]
+  callProcess "git" ["-C", repoDir, "config", "user.email", "test@example.com"]
+  callProcess "git" ["-C", repoDir, "config", "user.name", "Test"]
+  writeFile (repoDir </> "README.md") "References cafe1234 and later new99999.\n"
+  callProcess "git" ["-C", repoDir, "add", "README.md"]
+  callProcess "git" ["-C", repoDir, "commit", "-q", "-m", "init"]
+  repo <- discoverRepository (Just repoDir)
+  canonRepo <- canonicalizePath repoDir
+
+  -- Confinement rejects symlink escape outside codexDir
+  callProcess "ln" ["-s", outsideFile, codexDir </> "escape.jsonl"]
+  assert "isConfinedUnder rejects symlink escaping tool root" . not =<< isConfinedUnder codexDir (codexDir </> "escape.jsonl")
+
+  -- FileIndex: initial scan finds cafe1234; adding new99999 to matcher invalidates digest & rescans unchanged README.md!
+  m1 <- buildRepoRefMatcher [("issue", uniqueId)] [] []
+  scannedA <- refreshRepoFileIndexWithMatcher repo m1
+  assert "initial FileIndex scan scans README.md" (scannedA >= 1)
+  assertEqual "initial scan finds cafe1234" 1 . length =<< queryFileMentions repo "issue" uniqueId
+  let newHexIssue = "9999aaaa000000000000000000000001"
+  writeFile (repoDir </> "NOTES.md") "Mentions 9999aaaa cleanly.\n"
+  callProcess "git" ["-C", repoDir, "add", "NOTES.md"]
+  callProcess "git" ["-C", repoDir, "commit", "-q", "-m", "add notes"]
+  _ <- refreshRepoFileIndexWithMatcher repo m1
+  assertEqual "before matcher update, 9999aaaa is not indexed" 0 . length =<< queryFileMentions repo "issue" newHexIssue
+  m2 <- buildRepoRefMatcher [("issue", uniqueId), ("issue", newHexIssue)] [] []
+  scannedB <- refreshRepoFileIndexWithMatcher repo m2
+  assert "matcher_digest change rescans unchanged NOTES.md" (scannedB >= 1)
+  assertEqual "after matcher update, 9999aaaa is backlinked in unchanged NOTES.md" 1 . length
+    =<< queryFileMentions repo "issue" newHexIssue
+
+  -- T3 real peek (returns real T3 message text, NOT "Recorded via session metadata.", with zero HOME mutation!)
+  let t3DbFile = t3UserData </> "statev2.sqlite"
+  withDatabase t3DbFile Nothing $ \t3Db -> do
+    execute t3Db "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)" []
+    execute t3Db "CREATE TABLE projection_threads (thread_id TEXT, project_id TEXT, title TEXT, branch TEXT, worktree_path TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT)" []
+    execute t3Db "CREATE TABLE projection_thread_messages (message_id TEXT, thread_id TEXT, role TEXT, created_at TEXT, text TEXT)" []
+    execute t3Db "INSERT INTO projection_projects VALUES ('p1', ?, NULL)" [SqlText (Text.pack canonRepo)]
+    execute t3Db "INSERT INTO projection_threads VALUES ('t3-real-peek', 'p1', 'T3 Peek Thread', 'main', ?, '2026-12-01T09:00:00Z', '2026-12-01T09:05:00Z', NULL, NULL)"
+      [SqlText (Text.pack canonRepo)]
+    execute t3Db "INSERT INTO projection_thread_messages VALUES ('msg-42', 't3-real-peek', 'assistant', '2026-12-01T09:05:00Z', 'Fixed root cause in cafe1234 directly.')" []
+  let projDbPath = directory </> "proj.sqlite3"
+  withDatabase projDbPath Nothing $ \projDb -> do
+    execute projDb "CREATE TABLE issues (id TEXT, removed_at TEXT)" []
+    execute projDb "CREATE TABLE documents (id TEXT, path TEXT)" []
+    execute projDb "INSERT INTO issues VALUES (?, NULL)" [SqlText uniqueId]
+    let convPaths = ConversationSourcePaths idxPath codexDir claudeDir agDir t3Dir 0
+        cfg = defaultConversationConfig
+    nT3 <- refreshRepoConversationsWith cfg convPaths repo projDb "repo-d1" []
+    assert "T3 refresh indexed thread" (nT3 >= 1)
+    peekRes <- peekConversationMentionWithConfig cfg convPaths repo projDb "repo-d1" "t3" "t3-real-peek" "issue" uniqueId
+    case peekRes of
+      Right PeekTurnResult {..} -> do
+        assertEqual "T3 peek returns real message body" "Fixed root cause in cafe1234 directly." peekContent
+        assertEqual "T3 peek returns real message id" (Just "msg-42") peekRecordId
+      Left err -> fail ("expected real T3 peek, got error: " <> Text.unpack err)
+    -- Pruning vanished T3 thread when deleted from statev2.sqlite
+    withDatabase t3DbFile Nothing $ \t3Db ->
+      execute t3Db "UPDATE projection_threads SET deleted_at='2026-12-01T10:00:00Z' WHERE thread_id='t3-real-peek'" []
+    _ <- refreshRepoConversationsWith cfg convPaths repo projDb "repo-d1" []
+    remaining <- queryConversationMentionsWithConfig cfg (Just idxPath) "repo-d1" "issue" uniqueId
+    assertEqual "deleted T3 thread pruned from conversation_mentions" [] remaining
