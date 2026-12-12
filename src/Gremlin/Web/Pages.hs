@@ -1406,13 +1406,13 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
                     checkboxRow "src_claude" "Claude" (convClaude convCfg) <>
                     checkboxRow "src_t3" "T3 Code" (convT3 convCfg)
                   ) <>
-                el "div" [class_ "idx-actions"]
-                  (el "button" [type_ "submit", class_ "btn-primary"] (text "Save local settings"))
+                el "div" [class_ "idx-actions-row"]
+                  ( el "button" [type_ "submit", class_ "btn-primary"] (text "Save local settings") <>
+                    el "button" [type_ "submit", attr "form" "idx-reindex-form", class_ "btn-secondary"] (text "Reindex now")
+                  )
               ) <>
-            el "form" [class_ "idx-reindex-form", method_ "post", action_ "/repo/reindex"]
-              ( hiddenField "csrf" csrfToken <>
-                el "button" [type_ "submit", class_ "btn-secondary"] (text "Reindex repo files & conversations now")
-              )
+            el "form" [id_ "idx-reindex-form", class_ "idx-reindex-form", method_ "post", action_ "/repo/reindex"]
+              (hiddenField "csrf" csrfToken)
           )
       memberRow member =
         el "tr" []
@@ -1433,11 +1433,11 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
                el "td" [data_ "label" "Default"]
                  (if configEntryOverridden
                    then el "code" [] (text defJson)
-                   else el "span" [class_ "muted-cell"] (text "(same)")) <>
+                   else el "span" [class_ "muted-cell"] (text "—")) <>
                el "td" [data_ "label" "Source"]
                  (if configEntryOverridden
                    then el "span" [class_ "status status-blocked"] (text "Overridden")
-                   else el "span" [class_ "status status-backlog"] (text "Default"))
+                   else el "span" [class_ "muted-cell"] (text "Default"))
              )
       visShort = case trustStateVisibility state of
         Private -> "Private"
@@ -1570,25 +1570,27 @@ secretsPage repos csrfToken repo database leases refs markdown revisionRef repos
               mempty
           )
       content =
-        el "div" [class_ "workspace-heading workspace-heading-row"]
-          ( el "div" []
-              ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
-                el "h1" [] (text "Secrets")
-              ) <>
-            el "a" [class_ "btn-primary", href_ "#add-secret"] (text "+ Add secret")
-          ) <>
-        noticeHtml <>
-        errBanner <>
-        whenHtml (not (null allSecrets))
-          (listFilter repositoryId "/secrets" [] needle "Filter secrets by name or description") <>
-        (if null secrets
-          then if isJust needle
-            then emptyState False "No matching secrets"
-              (text "No secret matches that filter. " <> el "a" [href_ "/secrets"] (text "Clear filter"))
-            else emptyState False "No secrets yet"
-              (text "Add one below or with " <> el "code" [] (text "gremlin secret set NAME") <> text ".")
-          else el "div" [class_ "secret-list"] (foldMap renderSecret secrets)) <>
-        el "section" [class_ "paper create-issue-panel secret-form-panel", id_ "add-secret"]
+        el "div" [class_ "secret-page-wrap"] $
+          el "div" [class_ "workspace-heading workspace-heading-row"]
+            ( el "div" []
+                ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+                  el "h1" [] (text "Secrets")
+                ) <>
+              whenHtml (not (null allSecrets))
+                (el "a" [class_ "btn-primary", href_ "#add-secret"] (text "+ Add secret"))
+            ) <>
+          noticeHtml <>
+          errBanner <>
+          whenHtml (not (null allSecrets))
+            (listFilter repositoryId "/secrets" [] needle "Filter secrets by name or description") <>
+          (if null secrets
+            then if isJust needle
+              then emptyState False "No matching secrets"
+                (text "No secret matches that filter. " <> el "a" [href_ "/secrets"] (text "Clear filter"))
+              else emptyState False "No secrets yet"
+                (text "Add one below or with " <> el "code" [] (text "gremlin secret set NAME") <> text ".")
+            else el "div" [class_ "secret-list"] (foldMap renderSecret secrets)) <>
+          el "section" [class_ "paper create-issue-panel secret-form-panel", id_ "add-secret"]
           ( el "h2" [] (text "Add or update secret") <>
             el "form" [method_ "post", action_ "/secrets", class_ "create-issue-form", data_ "live-key" "secret-set-form"]
               ( hiddenField "csrf" csrfToken <>
@@ -2578,7 +2580,7 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                             )
                     pure $ renderWith workspace status200 (Text.take 10 fullSha <> " · " <> subject) $
                       breadcrumb "/commits" "Commits" <>
-                      el "header" [class_ "record-header"]
+                      el "header" [class_ "record-header commit-header"]
                         ( el "div" [class_ "record-title"]
                             ( el "p" [class_ "eyebrow"] (text "Git commit") <>
                               el "h1" [] (text subject)
@@ -2587,8 +2589,8 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                           el "p" [class_ "record-meta"]
                             ( el "span" [class_ "id-with-copy"]
                                 (el "code" [] (text fullSha) <> copyButton fullSha "Copy full commit SHA") <>
-                              el "span" [] (text ("Author " <> authorName)) <>
-                              el "span" [] (text authorDate) <>
+                              el "span" [] (text authorName) <>
+                              timeElement displayTimestamp authorDate <>
                               parentHtml
                             )
                         ) <>
@@ -2614,18 +2616,19 @@ forgeCommitUrl remoteUrl fullSha =
     (if host == "gitlab.com" then "/-/commit/" else "/commit/") <> fullSha
 
 renderDiffHtml :: Text -> Html
-renderDiffHtml = intercalateHtml (text "\n") . map styleLine . Text.lines
+renderDiffHtml = foldMap styleLine . Text.lines
  where
   styleLine line
     | "+++" `Text.isPrefixOf` line || "---" `Text.isPrefixOf` line || "diff --git " `Text.isPrefixOf` line =
-        el "span" [class_ "diff-meta"] (text line)
+        el "span" [class_ "diff-line diff-meta"] (text line)
     | "@@" `Text.isPrefixOf` line =
-        el "span" [class_ "diff-hunk"] (text line)
+        el "span" [class_ "diff-line diff-hunk"] (text line)
     | "+" `Text.isPrefixOf` line =
-        el "span" [class_ "diff-add"] (text line)
+        el "span" [class_ "diff-line diff-add"] (text line)
     | "-" `Text.isPrefixOf` line =
-        el "span" [class_ "diff-del"] (text line)
-    | otherwise = text line
+        el "span" [class_ "diff-line diff-del"] (text line)
+    | otherwise =
+        el "span" [class_ "diff-line diff-ctx"] (text (if Text.null line then " " else line))
 
 documentsPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 documentsPage repos repo database leases refs markdown revisionRef repositoryId request = do
@@ -3292,22 +3295,29 @@ keyboardHelpDialog =
           ( el "h2" [id_ "kbd-modal-title"] (text "Keyboard shortcuts") <>
             el "button" [type_ "button", class_ "kbd-close", aria_ "label" "Close keyboard shortcuts"] (text "×")
           ) <>
+        el "p" [class_ "kbd-group-label"] (text "Navigation") <>
         el "dl" [class_ "kbd-list"]
-          ( kbdRow (el "kbd" [] (text "⌘P")) "Quick jump to any issue, doc, file, tag, or commit" <>
-            kbdRow (el "kbd" [] (text "⌘K")) "Command & shortcuts palette" <>
-            kbdRow (el "kbd" [] (text "/")) "Focus filter input" <>
-            kbdRow (el "kbd" [] (text "j") <> text " / " <> el "kbd" [] (text "k")) "Move selection down / up in issue list" <>
-            kbdRow (el "kbd" [] (text "Enter")) "Open selected issue" <>
-            kbdRow (el "kbd" [] (text "n")) "Create a new issue" <>
-            kbdRow (el "kbd" [] (text "c")) "Focus comment box on an issue" <>
-            kbdRow (el "kbd" [] (text "⌘S")) "Save current Markdown document or issue draft" <>
-            kbdRow (el "kbd" [] (text "⌘E")) "Toggle Live Preview / Raw Source editor mode" <>
-            kbdRow (el "kbd" [] (text "?")) "Toggle this help dialog" <>
-            kbdRow (el "kbd" [] (text "Esc")) "Close dialogs, menus, or blur search"
+          ( kbdRow "Quick jump to issue, doc, file, or commit" (el "kbd" [] (text "⌘P")) <>
+            kbdRow "Command & shortcuts palette" (el "kbd" [] (text "⌘K")) <>
+            kbdRow "Focus filter input" (el "kbd" [] (text "/")) <>
+            kbdRow "Toggle this dialog" (el "kbd" [] (text "?")) <>
+            kbdRow "Close dialogs or blur input" (el "kbd" [] (text "Esc"))
+          ) <>
+        el "p" [class_ "kbd-group-label"] (text "Issues & lists") <>
+        el "dl" [class_ "kbd-list"]
+          ( kbdRow "Move selection down / up" (el "kbd" [] (text "j") <> text " / " <> el "kbd" [] (text "k")) <>
+            kbdRow "Open selected issue" (el "kbd" [] (text "Enter")) <>
+            kbdRow "Create a new issue" (el "kbd" [] (text "n")) <>
+            kbdRow "Focus comment box" (el "kbd" [] (text "c"))
+          ) <>
+        el "p" [class_ "kbd-group-label"] (text "Markdown editor") <>
+        el "dl" [class_ "kbd-list"]
+          ( kbdRow "Save current document or draft" (el "kbd" [] (text "⌘S")) <>
+            kbdRow "Toggle Live Preview / Source mode" (el "kbd" [] (text "⌘E"))
           )
       )
  where
-  kbdRow keys desc = el "div" [] (el "dt" [] keys <> el "dd" [] (text desc))
+  kbdRow desc keys = el "div" [] (el "dt" [] (text desc) <> el "dd" [] keys)
 
 topbar :: [WatchedRepoView] -> Repository -> Html
 topbar repos repo =

@@ -26,12 +26,12 @@ export function renderLocalGraphCard(graphData) {
   }
 
   const neighbors = graphData.neighbors.slice(0, 14);
-  const w = 220;
-  const h = 200;
+  const w = 276;
+  const h = 236;
   const cx = w / 2;
   const cy = h / 2;
-  const rx = 74;
-  const ry = 66;
+  const rx = 68;
+  const ry = 60;
 
   const box = document.createElement('section');
   box.className = 'ggraph-box';
@@ -85,14 +85,18 @@ export function renderLocalGraphCard(graphData) {
       class: `ggraph-node ggraph-kind-${n.kind || 'doc'}`,
     });
 
-    const labelY = ny + (Math.sin(angle) > 0.35 ? 16 : -10);
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const anchor = Math.abs(cosA) < 0.3 ? 'middle' : cosA > 0 ? 'start' : 'end';
+    const labelX = nx + (anchor === 'start' ? 10 : anchor === 'end' ? -10 : 0);
+    const labelY = ny + (Math.abs(cosA) < 0.3 ? (sinA > 0 ? 18 : -12) : 3.5);
     const label = svgEl('text', {
-      x: nx.toFixed(1),
-      y: Math.max(12, Math.min(h - 6, labelY)).toFixed(1),
-      'text-anchor': 'middle',
+      x: Math.max(8, Math.min(w - 8, labelX)).toFixed(1),
+      y: Math.max(14, Math.min(h - 8, labelY)).toFixed(1),
+      'text-anchor': anchor,
       class: 'ggraph-label',
     });
-    label.textContent = truncateLabel(n.label || n.title || n.id, 14);
+    label.textContent = truncateLabel(n.label || n.title || n.id, 13);
 
     link.append(circle, label);
     link.addEventListener('mouseenter', () => {

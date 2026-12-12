@@ -420,42 +420,41 @@
 
   function buildCommandItems() {
     const items = [];
-    items.push({kind: 'action', id: 'jump', title: 'Quick jump to issue, doc, file, tag, or commit', subtitle: 'Search workspace', shortcut: '⌘P', run: () => openPalette('jump')});
-    items.push({kind: 'action', id: 'new', title: 'Create new issue', subtitle: '/new', shortcut: 'n', href: '/new'});
-    items.push({kind: 'action', id: 'new-doc', title: 'Create new document', subtitle: '/docs/new', href: '/docs/new'});
+    items.push({kind: 'action', id: 'new', title: 'Create new issue', subtitle: 'Issues', shortcut: 'n', href: '/new'});
+    items.push({kind: 'action', id: 'new-doc', title: 'Create new document', subtitle: 'Documents', href: '/docs/new'});
     if (window.GremlinEditor?.hasSaveableEditor?.()) {
-      items.push({kind: 'action', id: 'editor-save', title: 'Save current document', subtitle: 'Write unsaved Markdown draft', shortcut: '⌘S', run: () => void window.GremlinEditor?.saveActive?.()});
+      items.push({kind: 'action', id: 'editor-save', title: 'Save current document', subtitle: 'Editor', shortcut: '⌘S', run: () => void window.GremlinEditor?.saveActive?.()});
     }
     if (window.GremlinEditor?.hasActiveEditor?.()) {
-      items.push({kind: 'action', id: 'editor-mode', title: 'Toggle Live Preview / Source mode', subtitle: 'Markdown editor view', shortcut: '⌘E', run: () => window.GremlinEditor?.toggleMode?.()});
-      items.push({kind: 'action', id: 'editor-zen', title: 'Toggle Focus / Zen mode', subtitle: 'Distraction-free writing sheet', shortcut: '⌘⇧F', run: () => window.GremlinEditor?.toggleZen?.()});
+      items.push({kind: 'action', id: 'editor-mode', title: 'Toggle Live Preview / Source mode', subtitle: 'Editor', shortcut: '⌘E', run: () => window.GremlinEditor?.toggleMode?.()});
+      items.push({kind: 'action', id: 'editor-zen', title: 'Toggle Focus / Zen mode', subtitle: 'Editor', shortcut: '⌘⇧F', run: () => window.GremlinEditor?.toggleZen?.()});
     }
     if (window.GremlinEditor?.hasTaskList?.()) {
-      items.push({kind: 'action', id: 'editor-sort-tasks', title: 'Sort completed tasks to bottom', subtitle: 'Checklist tidy', run: () => window.GremlinEditor?.sortTasks?.()});
+      items.push({kind: 'action', id: 'editor-sort-tasks', title: 'Sort completed tasks to bottom', subtitle: 'Editor', run: () => window.GremlinEditor?.sortTasks?.()});
     }
     if (document.getElementById('list-filter-q')) {
-      items.push({kind: 'action', id: 'filter', title: 'Focus filter input', subtitle: 'Filter issues on this page', shortcut: '/', run: () => { const s = document.getElementById('list-filter-q'); if (s) { s.focus(); s.select(); } }});
+      items.push({kind: 'action', id: 'filter', title: 'Focus filter input', subtitle: 'List', shortcut: '/', run: () => { const s = document.getElementById('list-filter-q'); if (s) { s.focus(); s.select(); } }});
     }
     if (document.getElementById('comment-body')) {
-      items.push({kind: 'action', id: 'comment', title: 'Focus comment box', subtitle: 'Respond on this issue', shortcut: 'c', run: () => document.getElementById('comment-body')?.focus()});
+      items.push({kind: 'action', id: 'comment', title: 'Focus comment box', subtitle: 'Issue', shortcut: 'c', run: () => document.getElementById('comment-body')?.focus()});
     }
     const headerCopy = document.querySelector('.record-header .copy-btn');
     if (headerCopy) {
       items.push({kind: 'action', id: 'copy', title: headerCopy.title || 'Copy ID / path', subtitle: headerCopy.dataset.copy || '', run: () => headerCopy.click()});
     }
-    items.push({kind: 'action', id: 'theme', title: dark() ? 'Switch to light theme' : 'Switch to dark theme', subtitle: 'Toggle appearance', run: () => document.querySelector('.theme-toggle')?.click()});
-    items.push({kind: 'action', id: 'repo-switch', title: 'Switch watched repository', subtitle: 'Open repository menu', run: () => { const sw = document.querySelector('.repo-switcher'); if (sw) { sw.open = true; sw.querySelector('summary')?.focus(); } }});
-    items.push({kind: 'nav', id: 'nav-open', title: 'Go to Open work', subtitle: '/', href: '/'});
-    items.push({kind: 'nav', id: 'nav-decisions', title: 'Go to Decisions', subtitle: '/decisions', href: '/decisions'});
-    items.push({kind: 'nav', id: 'nav-backlog', title: 'Go to Backlog', subtitle: '/?view=backlog', href: '/?view=backlog'});
-    items.push({kind: 'nav', id: 'nav-all', title: 'Go to All issues', subtitle: '/?view=all', href: '/?view=all'});
-    items.push({kind: 'nav', id: 'nav-archived', title: 'Go to Archived', subtitle: '/?view=archived', href: '/?view=archived'});
-    items.push({kind: 'nav', id: 'nav-health', title: 'Go to Dependency health', subtitle: '/health', href: '/health'});
-    items.push({kind: 'nav', id: 'nav-docs', title: 'Go to Documents', subtitle: '/docs', href: '/docs'});
-    items.push({kind: 'nav', id: 'nav-secrets', title: 'Go to Secrets', subtitle: '/secrets', href: '/secrets'});
-    items.push({kind: 'nav', id: 'nav-commits', title: 'Go to Commits', subtitle: '/commits', href: '/commits'});
-    items.push({kind: 'nav', id: 'nav-conversations', title: 'Go to Agent conversations', subtitle: '/conversations', href: '/conversations'});
-    items.push({kind: 'nav', id: 'nav-repo', title: 'Go to Settings & trust', subtitle: '/repo', href: '/repo'});
+    items.push({kind: 'action', id: 'theme', title: dark() ? 'Switch to light theme' : 'Switch to dark theme', subtitle: 'Appearance', run: () => document.querySelector('.theme-toggle')?.click()});
+    items.push({kind: 'action', id: 'repo-switch', title: 'Switch watched repository', subtitle: 'Workspace', run: () => { const sw = document.querySelector('.repo-switcher'); if (sw) { sw.open = true; sw.querySelector('summary')?.focus(); } }});
+    items.push({kind: 'nav', id: 'nav-open', title: 'Open work', subtitle: 'Issues', href: '/'});
+    items.push({kind: 'nav', id: 'nav-decisions', title: 'Decisions', subtitle: 'Issues', href: '/decisions'});
+    items.push({kind: 'nav', id: 'nav-backlog', title: 'Backlog', subtitle: 'Issues', href: '/?view=backlog'});
+    items.push({kind: 'nav', id: 'nav-all', title: 'All issues', subtitle: 'Issues', href: '/?view=all'});
+    items.push({kind: 'nav', id: 'nav-archived', title: 'Archived', subtitle: 'Issues', href: '/?view=archived'});
+    items.push({kind: 'nav', id: 'nav-health', title: 'Dependency health', subtitle: 'Issues', href: '/health'});
+    items.push({kind: 'nav', id: 'nav-docs', title: 'Documents', subtitle: 'Knowledge', href: '/docs'});
+    items.push({kind: 'nav', id: 'nav-secrets', title: 'Secrets', subtitle: 'Credentials', href: '/secrets'});
+    items.push({kind: 'nav', id: 'nav-commits', title: 'Commits', subtitle: 'Git history', href: '/commits'});
+    items.push({kind: 'nav', id: 'nav-conversations', title: 'Agent conversations', subtitle: 'Transcripts', href: '/conversations'});
+    items.push({kind: 'nav', id: 'nav-repo', title: 'Settings & trust', subtitle: 'Configuration', href: '/repo'});
     if (document.querySelector('#main .issue-card')) {
       items.push({kind: 'shortcut', id: 'kbd-jk', title: 'Move selection down / up in issue list', subtitle: 'Keyboard shortcut', shortcut: 'j / k', run: () => moveCardFocus(1)});
       items.push({kind: 'shortcut', id: 'kbd-enter', title: 'Open selected issue', subtitle: 'Keyboard shortcut', shortcut: 'Enter', run: () => document.querySelector('#main .issue-card.kbd-focus h3 a')?.click()});
@@ -574,7 +573,7 @@
       title.className = 'cmd-palette-title';
       title.textContent = item.title || item.id;
       main.append(title);
-      if (item.subtitle) {
+      if (item.subtitle && !(item.kind === 'issue' && item.status_label && item.subtitle === item.status_label)) {
         const sub = document.createElement('span');
         sub.className = 'cmd-palette-sub';
         sub.textContent = item.subtitle;

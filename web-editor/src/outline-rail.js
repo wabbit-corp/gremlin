@@ -118,17 +118,19 @@ export function createOutlineRailController(host, view, cfg = {}, callbacks = {}
       key: 'gout-scrollspy',
       read() {
         if (window.scrollY < 40) return 0;
-        const threshold = 140;
+        const threshold = 132;
+        const docTop = view.documentTop;
         let activeIdx = 0;
         for (let i = 0; i < headings.length; i += 1) {
           try {
             const pos = Math.min(headings[i].from, view.state.doc.length);
-            const coords = view.coordsAtPos(pos);
-            if (coords && coords.top <= threshold) {
+            const block = view.lineBlockAt(pos);
+            const top = docTop + block.top;
+            if (top <= threshold) {
               activeIdx = i;
             }
           } catch {
-            // ignore off-viewport pos
+            // ignore out-of-range pos
           }
         }
         return activeIdx;

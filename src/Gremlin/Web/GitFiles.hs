@@ -59,6 +59,7 @@ module Gremlin.Web.GitFiles
   , png
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (MVar, modifyMVar)
 import Control.Exception (Handler (..), IOException, catches)
 import Control.Monad (filterM)
@@ -75,7 +76,7 @@ import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import Data.Time (UTCTime, defaultTimeLocale, formatTime)
+import Data.Time (UTCTime, ZonedTime, defaultTimeLocale, formatTime, zonedTimeToUTC)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
 import Gremlin.Anchor (rollbackAnchorRevision, validateAnchor)
 import Gremlin.Commands (HealthRefused (..))
@@ -597,11 +598,16 @@ timeElement :: (Text -> Text) -> Text -> Html
 timeElement display raw =
   el "time" [attr "datetime" raw, title_ raw] (text (display raw))
 
+parseIsoUtc :: Text -> Maybe UTCTime
+parseIsoUtc raw =
+  let s = Text.unpack raw
+  in (iso8601ParseM s :: Maybe UTCTime) <|> (zonedTimeToUTC <$> (iso8601ParseM s :: Maybe ZonedTime))
+
 displayTimestamp :: Text -> Text
-displayTimestamp raw = maybe raw (formatUtc timestampFormat) (iso8601ParseM (Text.unpack raw))
+displayTimestamp raw = maybe raw (formatUtc timestampFormat) (parseIsoUtc raw)
 
 displayDate :: Text -> Text
-displayDate raw = maybe (Text.take 10 raw) (formatUtc "%-d %b %Y") (iso8601ParseM (Text.unpack raw))
+displayDate raw = maybe (Text.take 10 raw) (formatUtc "%-d %b %Y") (parseIsoUtc raw)
 
 timestampFormat :: String
 timestampFormat = "%-d %b %Y, %H:%M UTC"

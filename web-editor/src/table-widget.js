@@ -286,6 +286,7 @@ export function renderCellInlineHtml(rawText, katex) {
 
   let s = text;
   s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${escapeHtml(code)}</code>`));
+  s = s.replace(/<br\s*\/?>/gi, () => stash('<br>'));
 
   if (katex) {
     s = s.replace(/(^|[^\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g, (m, pre, tex) => {
