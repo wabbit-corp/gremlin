@@ -53,13 +53,33 @@ import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Time (UTCTime, defaultTimeLocale, formatTime)
-import Gremlin.Config (RepoConfig (..))
+import Gremlin.Config
+  ( RepoConfig
+  , configDecisionTag
+  , configLeaseRefWarningThreshold
+  , configUserWaitStatus
+  )
 import Gremlin.Database (Database, SqlValue (..), query)
-import Gremlin.Lease (Lease (..), activeLeasesWithCount, claimState)
+import Gremlin.Lease
+  ( Lease
+  , activeLeasesWithCount
+  , claimState
+  , leaseAgentId
+  , leaseExpiresAt
+  , leaseFingerprint
+  , leaseId
+  , leaseIssue
+  )
 import Gremlin.Repository (Repository)
 import Gremlin.TagExpression (matchesTagExpression)
-import Gremlin.Trust (TrustContext)
-import Gremlin.Types (HealthSeverity (..), TagExpression)
+import Gremlin.Trust (TrustVerificationView)
+import Gremlin.Types
+  ( ClaimState (..)
+  , HealthSeverity (..)
+  , TagExpression
+  , claimStateText
+  , issueStatusText
+  )
 
 data HealthIssue = HealthIssue
   { healthIssueId :: !Text
@@ -140,9 +160,9 @@ data WhyReport = WhyReport
   }
   deriving stock (Eq, Show)
 
-loadHealthGraph :: Repository -> TrustContext -> Database -> IO HealthGraph
-loadHealthGraph repo context database = do
-  (leases, totalRefs) <- activeLeasesWithCount repo context
+loadHealthGraph :: Repository -> TrustVerificationView -> Database -> IO HealthGraph
+loadHealthGraph repo view database = do
+  (leases, totalRefs) <- activeLeasesWithCount repo view
   loadHealthGraphWithLeases database leases totalRefs
 
 loadHealthGraphWithLeases :: Database -> [Lease] -> Int -> IO HealthGraph
@@ -182,7 +202,7 @@ loadHealthGraphWithLeases database leases totalRefs = do
     }
 
 winningClaim :: [Lease] -> [Lease] -> Maybe Lease
-winningClaim allLeases = find (\lease -> claimState allLeases lease /= "contested-loser")
+winningClaim allLeases = find (\lease -> claimState allLeases lease /= ClaimContestedLoser)
 
 isActiveStatus :: Text -> Bool
 isActiveStatus status = status `elem` ["ready", "blocked", "in_progress"]
@@ -205,7 +225,7 @@ isWaitingOnUser cfg issue = case configDecisionTag cfg of
   Just tag ->
     not (healthIssueRemoved issue)
       && tag `Set.member` healthIssueTags issue
-      && healthIssueStatus issue == configUserWaitStatus cfg
+      && healthIssueStatus issue == issueStatusText (configUserWaitStatus cfg)
 
 analyzeHealth :: RepoConfig -> HealthGraph -> HealthReport
 analyzeHealth cfg = analyzeHealthFiltered cfg Nothing False True
@@ -334,11 +354,11 @@ classifyDeadEnd cfg graph targetId = case Map.lookup targetId (healthGraphIssues
         Just ("dead-end.cancelled", "is cancelled")
     | Just decTag <- configDecisionTag cfg
     , decTag `Set.member` healthIssueTags issue
-    , healthIssueStatus issue /= configUserWaitStatus cfg
+    , healthIssueStatus issue /= issueStatusText (configUserWaitStatus cfg)
     , healthIssueStatus issue /= "done" ->
         Just ("dead-end.misfiled-question",
           "is tagged `" <> decTag <> "` in `" <> healthIssueStatus issue <>
-          "` (neither in `" <> configUserWaitStatus cfg <> "` nor `done`)")
+          "` (neither in `" <> issueStatusText (configUserWaitStatus cfg) <> "` nor `done`)")
     | healthIssueStatus issue == "backlog" && not (isClaimed issue) ->
         Just ("dead-end.parked", "is in backlog with no claim")
     | otherwise -> Nothing
@@ -427,18 +447,19 @@ buildDeadEndFinding cfg graph idxToId revDeps startingActiveSet passThroughSet (
 deadEndHint :: RepoConfig -> Text -> Text -> Maybe Text
 deadEndHint cfg code rootId =
   let sid = shortId rootId
+      waitStatus = issueStatusText (configUserWaitStatus cfg)
   in case code of
       "dead-end.parked" ->
         let decPart = case configDecisionTag cfg of
               Just tag -> ", or if it is a question for the user, tag it `" <> tag <>
-                "` and set it `" <> configUserWaitStatus cfg <> "`"
+                "` and set it `" <> waitStatus <> "`"
               Nothing -> ""
         in Just ("Schedule it (`gremlin issue edit " <> sid <> " --status ready`), claim it" <> decPart <> ".")
       "dead-end.cancelled" ->
         Just ("Unlink the cancelled dependency (`gremlin issue unlink <dependent> depends-on " <> sid <> "`) or reopen " <> sid <> ".")
       "dead-end.misfiled-question" ->
-        Just ("Move it to `" <> configUserWaitStatus cfg <> "` (`gremlin issue edit " <> sid <>
-          " --status " <> configUserWaitStatus cfg <> "`) if waiting on the user, resolve it if answered, or untag `" <>
+        Just ("Move it to `" <> waitStatus <> "` (`gremlin issue edit " <> sid <>
+          " --status " <> waitStatus <> "`) if waiting on the user, resolve it if answered, or untag `" <>
           fromMaybe "decision" (configDecisionTag cfg) <> "`.")
       "dead-end.missing" ->
         Just ("Unlink the missing or removed prerequisite (`gremlin issue unlink <dependent> depends-on " <> sid <> "`).")
@@ -593,8 +614,9 @@ checkPerIssue cfg graph includeArchived issue =
 
   decisionOutsideInbox = case configDecisionTag cfg of
     Just decTag
-      | decTag `Set.member` healthIssueTags issue
-      , status `notElem` [configUserWaitStatus cfg, "done", "cancelled"] ->
+      | let waitStatus = issueStatusText (configUserWaitStatus cfg)
+      , decTag `Set.member` healthIssueTags issue
+      , status `notElem` [waitStatus, "done", "cancelled"] ->
           [ HealthFinding
               { findingCode = "decision.outside-inbox"
               , findingSeverity = SeverityWarning
@@ -603,9 +625,9 @@ checkPerIssue cfg graph includeArchived issue =
               , findingWaiting = [iid]
               , findingPath = [iid]
               , findingMessage = shortId iid <> " carries `" <> decTag <> "` in status `" <> status <>
-                  "` (expected `" <> configUserWaitStatus cfg <> "` while waiting or `done` when answered)"
-              , findingHint = Just ("Move to `" <> configUserWaitStatus cfg <>
-                  "` (`gremlin issue edit " <> shortId iid <> " --status " <> configUserWaitStatus cfg <>
+                  "` (expected `" <> waitStatus <> "` while waiting or `done` when answered)"
+              , findingHint = Just ("Move to `" <> waitStatus <>
+                  "` (`gremlin issue edit " <> shortId iid <> " --status " <> waitStatus <>
                   "`), resolve if answered, or untag `" <> decTag <> "`.")
               }
           ]
@@ -892,7 +914,7 @@ leaseJsonSummary allLeases lease = object
   , "agent_id" .= leaseAgentId lease
   , "fingerprint" .= leaseFingerprint lease
   , "expires_at" .= renderUtc (leaseExpiresAt lease)
-  , "state" .= claimState allLeases lease
+  , "state" .= claimStateText (claimState allLeases lease)
   ]
 
 renderHealthHuman :: HealthReport -> Text

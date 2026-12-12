@@ -1,6 +1,17 @@
 module Gremlin.Event
-  ( SignedDocument (..)
-  , DataEvent (..)
+  ( SignedDocument
+  , signedDocumentValue
+  , signedDocumentSignature
+  , DataEvent
+  , dataEventId
+  , dataEventRepository
+  , dataEventParents
+  , dataEventTrust
+  , dataEventActor
+  , dataEventEpoch
+  , dataEventPayload
+  , SigningDomain (..)
+  , EventVisibility (..)
   , encodeSignedDocument
   , decodeSignedDocument
   , decodeJsonStrict
@@ -30,14 +41,48 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import qualified Data.Double.Conversion.ByteString as DoubleConversion
-import Gremlin.Crypto (aeadDecrypt, aeadEncrypt, randomBytes, sha256, signDetached, verifyDetached)
+import Gremlin.Crypto
+  ( AeadKey
+  , AssociatedData (..)
+  , aeadDecrypt
+  , aeadEncrypt
+  , aeadNonceBytes
+  , ed25519SignatureBytes
+  , generateAeadNonce
+  , mkAeadNonce
+  , mkEd25519Signature
+  , sha256
+  , signDetached
+  , verifyDetached
+  )
 import Gremlin.Identity
-  ( Identity (..)
-  , PublicIdentity (..)
+  ( Identity
+  , PublicIdentity
   , decodeBase64Url
   , encodeBase64Url
+  , identityPublic
+  , identitySecretKey
+  , publicIdentityFingerprint
+  , publicIdentityKey
   )
 import Gremlin.Types (VisibilityMode (..))
+
+data SigningDomain
+  = DomainTrustEvent
+  | DomainDataEvent
+  | DomainLease
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+signingDomainBytes :: SigningDomain -> BS.ByteString
+signingDomainBytes = \case
+  DomainTrustEvent -> "gremlin/trust-event/v2"
+  DomainDataEvent -> "gremlin/data-event/v2"
+  DomainLease -> "gremlin/lease/v2"
+
+data EventVisibility
+  = PublicEvent
+  | PrivateEvent !AeadKey
+  deriving stock (Eq, Show)
 
 data SignedDocument = SignedDocument
   { signedDocumentValue :: !Value
@@ -112,17 +157,17 @@ normalizeJcsValue value = case value of
   Object values -> Object <$> traverse normalizeJcsValue values
   _ -> Right value
 
-signDocument :: Identity -> BS.ByteString -> Value -> IO SignedDocument
+signDocument :: Identity -> SigningDomain -> Value -> IO SignedDocument
 signDocument identity domain signedValue = do
   signature <- signDetached (identitySecretKey identity) (signatureTranscript domain signedValue)
   pure SignedDocument
     { signedDocumentValue = signedValue
-    , signedDocumentSignature = encodeBase64Url signature
+    , signedDocumentSignature = encodeBase64Url (ed25519SignatureBytes signature)
     }
 
-verifyDocument :: PublicIdentity -> BS.ByteString -> SignedDocument -> IO Bool
+verifyDocument :: PublicIdentity -> SigningDomain -> SignedDocument -> IO Bool
 verifyDocument publicIdentity domain SignedDocument {..} =
-  case decodeBase64Url signedDocumentSignature of
+  case decodeBase64Url signedDocumentSignature >>= mkEd25519Signature of
     Left _ -> pure False
     Right signature -> verifyDetached
       (publicIdentityKey publicIdentity)
@@ -138,29 +183,27 @@ signedDocumentId document = do
 createDataEvent
   :: Identity
   -> Text
-  -> VisibilityMode
-  -> Maybe BS.ByteString
+  -> EventVisibility
   -> [Text]
   -> Text
   -> Int
   -> Value
   -> IO SignedDocument
-createDataEvent identity repository visibility encryptionKey parents trustHead epoch payload = do
+createDataEvent identity repository visibility parents trustHead epoch payload = do
   payloadValue <- case visibility of
-    Public -> pure (object ["mode" .= ("public" :: Text), "value" .= payload])
-    Private -> do
-      key <- maybe (ioError (userError "private event requires an encryption key")) pure encryptionKey
-      nonce <- randomBytes 24
-      let nonceText = encodeBase64Url nonce
+    PublicEvent -> pure (object ["mode" .= ("public" :: Text), "value" .= payload])
+    PrivateEvent key -> do
+      nonce <- generateAeadNonce
+      let nonceText = encodeBase64Url (aeadNonceBytes nonce)
           associated = eventAssociatedData repository parents trustHead
             (publicIdentityFingerprint (identityPublic identity)) epoch nonceText
-      ciphertext <- aeadEncrypt key nonce associated (LBS.toStrict (Aeson.encode payload))
+      ciphertext <- aeadEncrypt key nonce (AssociatedData associated) (LBS.toStrict (Aeson.encode payload))
       pure (object
         [ "mode" .= ("xchacha20-poly1305-ietf" :: Text)
         , "nonce" .= nonceText
         , "ciphertext" .= encodeBase64Url ciphertext
         ])
-  signDocument identity "gremlin/data-event/v2\NUL" (object
+  signDocument identity DomainDataEvent (object
     [ "format" .= (2 :: Int)
     , "repository" .= repository
     , "parents" .= parents
@@ -171,29 +214,35 @@ createDataEvent identity repository visibility encryptionKey parents trustHead e
     ])
 
 openDataEvent
-  :: (Text -> Maybe PublicIdentity)
-  -> (Int -> Maybe BS.ByteString)
+  :: VisibilityMode
+  -> (Text -> Maybe PublicIdentity)
+  -> (Int -> Maybe AeadKey)
   -> SignedDocument
   -> IO (Either String DataEvent)
-openDataEvent findActor findEpoch document@SignedDocument {signedDocumentValue = value} =
+openDataEvent expectedVisibility findActor findEpoch document@SignedDocument {signedDocumentValue = value} =
   case AesonTypes.parseEither parseHeader value of
     Left message -> pure (Left message)
     Right (repository, parents, trustHead, actor, epoch, payloadWire) -> case findActor actor of
       Nothing -> pure (Left ("unknown event actor: " <> Text.unpack actor))
       Just publicIdentity -> do
-        verified <- verifyDocument publicIdentity "gremlin/data-event/v2\NUL" document
+        verified <- verifyDocument publicIdentity DomainDataEvent document
         if not verified then pure (Left "invalid data-event signature") else do
-          opened <- case payloadWire of
-            Left plaintext -> pure (Right plaintext)
-            Right (nonceText, cipherText) -> case (decodeBase64Url nonceText, decodeBase64Url cipherText) of
-              (Right nonce, Right ciphertext) -> case findEpoch epoch of
-                Nothing -> pure (Left ("missing epoch key: " <> show epoch))
-                Just key -> do
-                  let associated = eventAssociatedData repository parents trustHead actor epoch nonceText
-                  plaintext <- aeadDecrypt key nonce associated ciphertext
-                  pure $ maybe (Left "event payload authentication failed") decodeJsonStrict plaintext
-              (Left message, _) -> pure (Left message)
-              (_, Left message) -> pure (Left message)
+          opened <- case (expectedVisibility, payloadWire) of
+            (Public, Left plaintext) -> pure (Right plaintext)
+            (Public, Right _) ->
+              pure (Left "encrypted data event is not allowed in a public repository")
+            (Private, Left _) ->
+              pure (Left "plaintext data event is not allowed in a private repository")
+            (Private, Right (nonceText, cipherText)) ->
+              case (decodeBase64Url nonceText >>= mkAeadNonce, decodeBase64Url cipherText) of
+                (Right nonce, Right ciphertext) -> case findEpoch epoch of
+                  Nothing -> pure (Left ("missing epoch key: " <> show epoch))
+                  Just key -> do
+                    let associated = eventAssociatedData repository parents trustHead actor epoch nonceText
+                    plaintext <- aeadDecrypt key nonce (AssociatedData associated) ciphertext
+                    pure $ maybe (Left "event payload authentication failed") decodeJsonStrict plaintext
+                (Left message, _) -> pure (Left message)
+                (_, Left message) -> pure (Left message)
           case opened of
             Left message -> pure (Left message)
             Right payload -> do
@@ -262,9 +311,10 @@ canonicalJson = LBS.toStrict . Builder.toLazyByteString . go
 documentCanonicalJson :: SignedDocument -> BS.ByteString
 documentCanonicalJson = canonicalJson . signedDocumentValue
 
-signatureTranscript :: BS.ByteString -> Value -> BS.ByteString
+signatureTranscript :: SigningDomain -> Value -> BS.ByteString
 signatureTranscript domain value =
-  "gremlin/signed-document/v1\NULrfc8785\NULed25519-v1\NUL" <> domain <> canonicalJson value
+  "gremlin/signed-document/v1\NULrfc8785\NULed25519-v1\NUL"
+    <> signingDomainBytes domain <> "\NUL" <> canonicalJson value
 
 canonicalNumber :: Scientific -> String
 canonicalNumber value

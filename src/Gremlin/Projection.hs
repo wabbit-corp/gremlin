@@ -24,15 +24,17 @@ import qualified Data.Text.Encoding as TextEncoding
 import Gremlin.Config
   ( applyConfigSetting
   , configKeyDefaultJson
+  , configKeyText
   , currentKeyVersion
   , loadRepoConfig
+  , parseConfigKey
   , validateConfigCombination
   , validateConfigEventValue
   )
 import Gremlin.Crypto (randomBytes, sha256)
 import Gremlin.Database
 import Gremlin.Event
-import Gremlin.Identity (Identity, encodeBase64Url, loadPublicIdentity)
+import Gremlin.Identity (Identity, encodeBase64Url)
 import Gremlin.Projection.Schema (clearProjection, projectionSchemaId)
 import Gremlin.Repository
 import Gremlin.Trust
@@ -49,11 +51,11 @@ appendPayload repo identity context payload = do
   parents <- traverse (\(_, _, bytes) -> do
     document <- either (ioError . userError) pure (decodeSignedDocument bytes)
     signedDocumentId document) tipDocuments
-  key <- case trustStateVisibility state of
-    Public -> pure Nothing
-    Private -> Just <$> deriveEventKey context epoch
+  visibility <- case trustStateVisibility state of
+    Public -> pure PublicEvent
+    Private -> PrivateEvent <$> deriveEventKey context epoch
   document <- createDataEvent identity (trustStateRepository state)
-    (trustStateVisibility state) key parents (trustStateId state) epoch (addSchema payload)
+    visibility parents (trustStateId state) epoch (addSchema payload)
   eventId <- signedDocumentId document
   _ <- writeEventCommit repo DataEvents (encodeSignedDocument document)
   pure eventId
@@ -116,8 +118,8 @@ loadVerifiedEvents repo context = do
     then pure []
     else do
       stored <- readEventsBetween repo (map snd tips) []
-      eventKeys <- Map.traverseWithKey (\epoch _ -> deriveEventKey context epoch) (trustContextEpochSecrets context)
-      events <- traverse (openStoredEvent context eventKeys) stored
+      eventKeys <- deriveAllEventKeys context
+      events <- traverse (\(_, bytes) -> openVerifiedDataEvent context eventKeys bytes) stored
       validateEventGraph context events
       topologicalEvents events
 
@@ -125,8 +127,8 @@ rebuildProjectionAt :: Repository -> TrustContext -> Database -> Text ->
   [(Text, Text)] -> IO Int
 rebuildProjectionAt repo context database refRevision tips = do
   stored <- readEventsBetween repo (map snd tips) []
-  eventKeys <- Map.traverseWithKey (\epoch _ -> deriveEventKey context epoch) (trustContextEpochSecrets context)
-  events <- traverse (openStoredEvent context eventKeys) stored
+  eventKeys <- deriveAllEventKeys context
+  events <- traverse (\(_, bytes) -> openVerifiedDataEvent context eventKeys bytes) stored
   validateEventGraph context events
   orderedEvents <- topologicalEvents events
   let suppressedDocumentAdditives = concurrentDocumentAdditives orderedEvents
@@ -139,29 +141,6 @@ rebuildProjectionAt repo context database refRevision tips = do
     execute database "COMMIT" [])
     `catchProjection` execute database "ROLLBACK" []
   pure (length events)
-
-openStoredEvent :: TrustContext -> Map.Map Int BS.ByteString ->
-  (Text, BS.ByteString) -> IO DataEvent
-openStoredEvent context eventKeys (_oid, bytes) = do
-  let state = trustContextState context
-  document <- either (ioError . userError) pure (decodeSignedDocument bytes)
-  (actor, trustId) <- either (ioError . userError) pure
-    (AesonTypes.parseEither (withObject "data event" (\value -> (,)
-      <$> value .: "actor" <*> value .: "trust")) (signedDocumentValue document))
-  eventState <- maybe (ioError (userError "data event refers to an unknown trust state")) pure
-    (Map.lookup trustId (trustContextStates context))
-  member <- maybe (ioError (userError ("unknown event actor: " <> Text.unpack actor))) pure
-    (Map.lookup actor (trustStateMembers eventState))
-  public <- loadPublicIdentity (Text.unpack (trustMemberPublicKey member))
-  result <- openDataEvent
-    (\fingerprint -> if fingerprint == actor then Just public else Nothing)
-    (\epoch -> Map.lookup epoch eventKeys) document
-  event <- either (ioError . userError) pure result
-  unless (dataEventRepository event == trustStateRepository state) $
-    ioError (userError "data event belongs to another repository")
-  unless (dataEventEpoch event <= trustStateEpoch eventState) $
-    ioError (userError "data event uses an epoch newer than its trust state")
-  pure event
 
 projectionFingerprintFor :: TrustContext -> [(Text, Text)] -> IO Text
 projectionFingerprintFor context tips =
@@ -187,9 +166,8 @@ extendProjection repo context database refRevision currentTips = do
           fastForward <- tipsAdvanceSafely repo oldTips currentTips
           if not fastForward then pure Nothing else do
             stored <- readEventsBetween repo (map snd currentTips) (map snd oldTips)
-            eventKeys <- Map.traverseWithKey (\epoch _ -> deriveEventKey context epoch)
-              (trustContextEpochSecrets context)
-            events <- traverse (openStoredEvent context eventKeys) stored
+            eventKeys <- deriveAllEventKeys context
+            events <- traverse (\(_, bytes) -> openVerifiedDataEvent context eventKeys bytes) stored
             duplicates <- anyM (eventAlreadyApplied database . dataEventId) events
             unless (Set.size (Set.fromList (map dataEventId events)) == length events && not duplicates) $
               ioError (userError "duplicate data-event identifier")
@@ -767,24 +745,26 @@ applyOperation context database suppressedDocumentAdditives suppressedIssueMutat
       (Map.lookup (dataEventActor event) (trustStateMembers eventState))
     when (trustStateRolesEnabled eventState && trustMemberRole member /= RoleAdmin) $
       ioError (userError "config.set requires an administrator when roles are enabled")
-    key <- required "key"
+    rawKey <- required "key"
+    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
     keyVersion <- required "key_version"
     reset <- required "reset"
     rawVal <- optionalDefault "value" Aeson.Null
     expected <- optional "base_revision"
     updated <- required "updated_at"
-    supportedVersion <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    let keyName = configKeyText key
+        supportedVersion = currentKeyVersion key
     unless ((keyVersion :: Int) == supportedVersion) $
-      ioError (userError ("config key '" <> Text.unpack key <> "' (version " <>
+      ioError (userError ("config key '" <> Text.unpack keyName <> "' (version " <>
         show keyVersion <> ") requires a newer version of Gremlin"))
     normalizedValue <- if reset
       then pure Aeson.Null
       else either (ioError . userError . Text.unpack) pure
         (validateConfigEventValue key keyVersion rawVal)
-    existing <- query database "SELECT revision FROM settings WHERE key=?" [SqlText key]
+    existing <- query database "SELECT revision FROM settings WHERE key=?" [SqlText keyName]
     let actualRevision = rowRevision existing
     if actualRevision /= expected
-      then recordConflict "config" key operation expected actualRevision
+      then recordConflict "config" keyName operation expected actualRevision
         "config setting changed since this mutation was created"
       else do
         currentCfg <- loadRepoConfig database
@@ -792,13 +772,13 @@ applyOperation context database suppressedDocumentAdditives suppressedIssueMutat
               then applyConfigSetting key keyVersion (configKeyDefaultJson key) currentCfg
               else applyConfigSetting key keyVersion normalizedValue currentCfg
         case candidateCfg >>= validateConfigCombination of
-          Left message -> recordConflict "config" key operation expected actualRevision message
+          Left message -> recordConflict "config" keyName operation expected actualRevision message
           Right () ->
             if reset
-              then execute database "DELETE FROM settings WHERE key=?" [SqlText key]
+              then execute database "DELETE FROM settings WHERE key=?" [SqlText keyName]
               else execute database
                 "INSERT INTO settings(key,key_version,value,revision,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET key_version=excluded.key_version,value=excluded.value,revision=excluded.revision,updated_at=excluded.updated_at"
-                [ SqlText key
+                [ SqlText keyName
                 , SqlInteger (fromIntegral keyVersion)
                 , SqlText (TextEncoding.decodeUtf8 (canonicalJson normalizedValue))
                 , SqlText (dataEventId event)

@@ -1,13 +1,21 @@
 {-# LANGUAGE CPP #-}
 
 module Gremlin.Identity
-  ( Identity (..)
-  , PublicIdentity (..)
+  ( Identity
+  , identityPath
+  , identityPublic
+  , identitySecretKey
+  , PublicIdentity
+  , publicIdentityKey
+  , publicIdentityBlob
+  , publicIdentityText
+  , publicIdentityFingerprint
   , gremlinHomeDirectory
   , defaultIdentityPath
   , ensureDefaultIdentity
   , loadIdentity
   , loadPublicIdentity
+  , parsePublicIdentityText
   , encodeBase64Url
   , decodeBase64Url
   ) where
@@ -44,10 +52,18 @@ import System.Posix.Files (getSymbolicLinkStatus, isRegularFile, isSymbolicLink,
 #endif
 import System.Process (readProcessWithExitCode)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
-import Gremlin.Crypto (randomBytes, sha256)
+import Gremlin.Crypto
+  ( Ed25519PublicKey
+  , Ed25519SecretKey
+  , ed25519PublicKeyBytes
+  , mkEd25519PublicKey
+  , mkEd25519SecretKey
+  , randomBytes
+  , sha256
+  )
 
 data PublicIdentity = PublicIdentity
-  { publicIdentityKey :: !BS.ByteString
+  { publicIdentityKey :: !Ed25519PublicKey
   , publicIdentityBlob :: !BS.ByteString
   , publicIdentityText :: !Text
   , publicIdentityFingerprint :: !Text
@@ -57,7 +73,7 @@ data PublicIdentity = PublicIdentity
 data Identity = Identity
   { identityPath :: !FilePath
   , identityPublic :: !PublicIdentity
-  , identitySecretKey :: !BS.ByteString
+  , identitySecretKey :: !Ed25519SecretKey
   }
   deriving stock (Eq, Show)
 
@@ -128,7 +144,9 @@ loadIdentity path = do
   validateRegularFile "identity" path
   pem <- BS.readFile path
   decoded <- either (ioError . userError) pure (decodePrivatePem pem)
-  (publicKey, secretKey) <- either (ioError . userError) pure (parseOpenSshPrivate decoded)
+  (publicKeyBytes, secretKeyBytes) <- either (ioError . userError) pure (parseOpenSshPrivate decoded)
+  publicKey <- either (ioError . userError) pure (mkEd25519PublicKey publicKeyBytes)
+  secretKey <- either (ioError . userError) pure (mkEd25519SecretKey secretKeyBytes)
   public <- publicFromKey publicKey
   pure Identity
     { identityPath = path
@@ -160,24 +178,44 @@ setPrivateFileMode path = setFileMode path 0o600
 setPublicFileMode path = setFileMode path 0o644
 #endif
 
+-- | CLI-boundary loader for a public identity: accepts either an inline
+-- OpenSSH @ssh-ed25519@ public key string or a path to a regular, non-symlink
+-- UTF-8 public-key file. Verification code parsing untrusted repo data MUST
+-- call 'parsePublicIdentityText' instead so no filesystem I/O can occur.
 loadPublicIdentity :: FilePath -> IO PublicIdentity
 loadPublicIdentity pathOrKey = do
-  isFile <- doesFileExist pathOrKey
-  input <- if isFile then Text.strip . Text.pack <$> readFile pathOrKey else pure (Text.pack pathOrKey)
-  case Text.words input of
-    keyType : encoded : _ | keyType == "ssh-ed25519" -> do
-      blob <- either (ioError . userError) pure (decodeBase64Text encoded)
-      case Get.runGetOrFail getPublicBlob (LBS.fromStrict blob) of
-        Left (_, _, message) -> ioError (userError message)
-        Right (rest, _, publicKey)
-          | not (LBS.null rest) -> ioError (userError "trailing bytes in OpenSSH public key")
-          | otherwise -> publicFromKey publicKey
-    _ -> ioError (userError "expected an OpenSSH ssh-ed25519 public key or public-key file")
+  let rawText = Text.strip (Text.pack pathOrKey)
+  input <- if "ssh-ed25519 " `Text.isPrefixOf` rawText
+    then pure rawText
+    else do
+      validateRegularFile "public identity" pathOrKey
+      bytes <- BS.readFile pathOrKey
+      case Text.decodeUtf8' bytes of
+        Left _ -> ioError (userError ("public identity file is not valid UTF-8: " <> pathOrKey))
+        Right decoded -> pure (Text.strip decoded)
+  parsePublicIdentityText input >>= either (ioError . userError) pure
 
-publicFromKey :: BS.ByteString -> IO PublicIdentity
+-- | Parse an OpenSSH @ssh-ed25519@ public key purely from text, performing
+-- zero filesystem I/O.
+parsePublicIdentityText :: Text -> IO (Either String PublicIdentity)
+parsePublicIdentityText input =
+  case Text.words (Text.strip input) of
+    keyType : encoded : _ | keyType == "ssh-ed25519" ->
+      case decodeBase64Text encoded of
+        Left message -> pure (Left message)
+        Right blob -> case Get.runGetOrFail getPublicBlob (LBS.fromStrict blob) of
+          Left (_, _, message) -> pure (Left message)
+          Right (rest, _, publicKeyBytes)
+            | not (LBS.null rest) -> pure (Left "trailing bytes in OpenSSH public key")
+            | otherwise -> case mkEd25519PublicKey publicKeyBytes of
+                Left message -> pure (Left message)
+                Right publicKey -> Right <$> publicFromKey publicKey
+    _ -> pure (Left "expected an OpenSSH ssh-ed25519 public key")
+
+publicFromKey :: Ed25519PublicKey -> IO PublicIdentity
 publicFromKey publicKey = do
-  unless (BS.length publicKey == 32) (ioError (userError "Ed25519 public key must be 32 bytes"))
-  let blob = sshString "ssh-ed25519" <> sshBytes publicKey
+  let keyBytes = ed25519PublicKeyBytes publicKey
+      blob = sshString "ssh-ed25519" <> sshBytes keyBytes
       encoded = Text.decodeUtf8 (Base64.encode blob)
       publicText = "ssh-ed25519 " <> encoded
   digest <- sha256 blob
@@ -270,8 +308,19 @@ encodeBase64Url = Text.decodeUtf8 . BS.takeWhile (/= equals) . BS.map toUrl . Ba
     | otherwise = byte
 
 decodeBase64Url :: Text -> Either String BS.ByteString
-decodeBase64Url value = Base64.decode (padded (BS.map fromUrl (Text.encodeUtf8 value)))
+decodeBase64Url value = do
+  let raw = Text.encodeUtf8 value
+  whenEither (BS.any (not . isBase64UrlByte) raw) "invalid base64url character"
+  whenEither (BS.length raw `mod` 4 == 1) "invalid base64url length"
+  decoded <- Base64.decode (padded (BS.map fromUrl raw))
+  whenEither (encodeBase64Url decoded /= value) "non-canonical base64url encoding"
+  Right decoded
  where
+  isBase64UrlByte byte =
+    (byte >= 65 && byte <= 90) ||    -- 'A'..'Z'
+    (byte >= 97 && byte <= 122) ||   -- 'a'..'z'
+    (byte >= 48 && byte <= 57) ||    -- '0'..'9'
+    byte == 45 || byte == 95         -- '-', '_'
   fromUrl byte
     | byte == fromIntegral (fromEnum '-') = fromIntegral (fromEnum '+')
     | byte == fromIntegral (fromEnum '_') = fromIntegral (fromEnum '/')

@@ -105,6 +105,7 @@ main = do
     , ("repository config and key versioning", testConfigAndVersioning)
     , ("dependency health, why, impact, bulk JSON, and mutation checks", testDependencyHealthAndMutations)
     , ("dependency health scale benchmark (2000 issues / 3000 relations)", testDependencyHealthScale)
+    , ("Layer A2 security invariants and parentless lease sync", testLayerA2SecurityAndStorage)
     ]
   unless (and results) exitFailure
 
@@ -413,15 +414,15 @@ testTui = withScratch "tui" $ \directory -> do
 
 testAead :: IO ()
 testAead = do
-  key <- randomBytes 32
-  nonce <- randomBytes 24
-  ciphertext <- aeadEncrypt key nonce "context" "payload"
-  opened <- aeadDecrypt key nonce "context" ciphertext
+  key <- generateAeadKey
+  nonce <- generateAeadNonce
+  ciphertext <- aeadEncrypt key nonce (AssociatedData "context") "payload"
+  opened <- aeadDecrypt key nonce (AssociatedData "context") ciphertext
   assertEqual "AEAD round trip" (Just "payload") opened
-  rejected <- aeadDecrypt key nonce "wrong context" ciphertext
+  rejected <- aeadDecrypt key nonce (AssociatedData "wrong context") ciphertext
   assertEqual "AEAD associated-data rejection" Nothing rejected
-  emptyCiphertext <- aeadEncrypt key nonce "empty" ""
-  empty <- aeadDecrypt key nonce "empty" emptyCiphertext
+  emptyCiphertext <- aeadEncrypt key nonce (AssociatedData "empty") ""
+  empty <- aeadDecrypt key nonce (AssociatedData "empty") emptyCiphertext
   assertEqual "empty AEAD plaintext" (Just "") empty
 
 testHkdf :: IO ()
@@ -637,8 +638,8 @@ testRepository = withScratch "repository" $ \directory -> do
   rotated <- rotateTrust repo first context1
   loadedAfterRotate <- loadTrust repo second
   assertEqual "rotation advances epoch" 1 (trustStateEpoch (trustContextState rotated))
-  assertEqual "member decrypts rotated bundle" (Map.keys (trustContextEpochSecrets rotated))
-    (Map.keys (trustContextEpochSecrets loadedAfterRotate))
+  assertEqual "member decrypts rotated bundle" (trustContextEpochIds rotated)
+    (trustContextEpochIds loadedAfterRotate)
   _ <- revokeIdentity repo first rotated (publicIdentityFingerprint (identityPublic second))
   final <- loadTrust repo first
   assertProjection repo final issueId
@@ -660,33 +661,14 @@ testProtocolEvolution :: IO ()
 testProtocolEvolution = do
   withScratch "protocol-writer" $ \directory -> do
     (repo, identity, context) <- initializedRepository directory "identity"
-    let state = trustContextState context
-        protocol = trustStateProtocol state
-        future = context
-          { trustContextState = state
-              { trustStateProtocol = protocol {protocolMinimumWriter = 2} }
-          }
+    let future = simulateProtocolUpgradeForTest 2 [] context
     before <- listRefTips repo "refs/gremlin/data/"
     assertThrows "newer writer floor" (appendPayload repo identity future
       (issueAdd "blocked" "Blocked old writer" ""))
     assertEqual "writer fence does not move refs" before =<< listRefTips repo "refs/gremlin/data/"
     staleEvent <- appendPayload repo identity context (issueAdd "stale" "Stale writer" "")
-    let activatedState = state
-          { trustStateId = "synthetic-protocol-activation"
-          , trustStateProtocol = protocol {protocolMinimumWriter = 2}
-          , trustStateDataFrontier = []
-          }
-        activated = context
-          { trustContextState = activatedState
-          , trustContextStates = Map.insert (trustStateId activatedState) activatedState
-              (trustContextStates context)
-          }
-        observedState = activatedState {trustStateDataFrontier = [staleEvent]}
-        observed = activated
-          { trustContextState = observedState
-          , trustContextStates = Map.insert (trustStateId observedState) observedState
-              (trustContextStates context)
-          }
+    let activated = simulateProtocolUpgradeForTest 2 [] context
+        observed = simulateProtocolUpgradeForTest 2 [staleEvent] context
     key <- deriveDatabaseKey context
     withDatabase (directory </> "activation.sqlite3") (Just key) $ \database -> do
       initializeSchema database
@@ -1022,60 +1004,63 @@ testWebUserActions = withScratch "web-user-actions" $ \directory -> do
 testClaims :: IO ()
 testClaims = withScratch "claims" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
-  assertThrows "empty claim agent" (claimIssue repo context identity "" "issue" 60)
-  first <- claimIssue repo context identity "agent-one" "issue" 60
-  second <- claimIssue repo context identity "agent-one" "issue" 60
+  let view = trustVerificationView context
+  assertThrows "empty claim agent" (claimIssue repo view identity "" "issue" 60)
+  first <- claimIssue repo view identity "agent-one" "issue" 60
+  second <- claimIssue repo view identity "agent-one" "issue" 60
   assertEqual "claim renewal increments counter" (leaseCounter first + 1) (leaseCounter second)
-  leases <- activeLeases repo context
+  leases <- activeLeases repo view
   assertEqual "one active renewed claim" [leaseId second] (map leaseId leases)
   [(firstRef, firstOid)] <- listRefTips repo "refs/gremlin/leases/"
   void (gitText repo ["update-ref", "-d", Text.unpack firstRef, Text.unpack firstOid])
-  _ <- claimIssue repo context identity "agent-two" "issue" 60
+  _ <- claimIssue repo view identity "agent-two" "issue" 60
   void (gitText repo ["update-ref", Text.unpack firstRef, Text.unpack firstOid])
-  contested <- activeLeases repo context
+  contested <- activeLeases repo view
   assertEqual "one deterministic contested winner" 1
-    (length (filter ((== "contested-winner") . claimState contested) contested))
-  _ <- claimIssue repo context identity "agent-one" "issue" 60
+    (length (filter ((== ClaimContestedWinner) . claimState contested) contested))
+  _ <- claimIssue repo view identity "agent-one" "issue" 60
   assertThrows "contested loser cannot renew"
-    (claimIssue repo context identity "agent-two" "issue" 60)
-  _ <- releaseIssue repo context identity "agent-one" "issue"
-  _ <- releaseIssue repo context identity "agent-two" "issue"
-  assertEqual "release clears active claim" [] =<< activeLeases repo context
+    (claimIssue repo view identity "agent-two" "issue" 60)
+  _ <- releaseIssue repo view identity "agent-one" "issue"
+  _ <- releaseIssue repo view identity "agent-two" "issue"
+  assertEqual "release clears active claim" [] =<< activeLeases repo view
 
 testLeaseCache :: IO ()
 testLeaseCache = withScratch "lease-cache" $ \directory -> do
   (repo, identity, context) <- initializedRepository directory "identity"
+  let view = trustVerificationView context
   cache <- newLeaseCache
-  first <- claimIssue repo context identity "cached-agent" "cached-issue" 60
-  assertEqual "cold lease cache" [leaseId first] . map leaseId =<< activeLeasesCached cache repo context
-  uncached <- activeLeases repo context
-  assertEqual "warm lease cache agrees" uncached =<< activeLeasesCached cache repo context
-  renewed <- claimIssue repo context identity "cached-agent" "cached-issue" 60
-  assertEqual "changed lease object invalidates cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo context
+  first <- claimIssue repo view identity "cached-agent" "cached-issue" 60
+  assertEqual "cold lease cache" [leaseId first] . map leaseId =<< activeLeasesCached cache repo view
+  uncached <- activeLeases repo view
+  assertEqual "warm lease cache agrees" uncached =<< activeLeasesCached cache repo view
+  renewed <- claimIssue repo view identity "cached-agent" "cached-issue" 60
+  assertEqual "changed lease object invalidates cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo view
   [(refName, oid)] <- listRefTips repo "refs/gremlin/leases/"
   _ <- writeRefDocument repo refName "malformed lease"
-  assertThrows "cached lease changes are validated" (activeLeasesCached cache repo context)
+  assertThrows "cached lease changes are validated" (activeLeasesCached cache repo view)
   void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
-  assertEqual "failed validation does not poison cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo context
+  assertEqual "failed validation does not poison cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo view
   void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack oid])
-  assertEqual "removed ref is not cached as active" [] =<< activeLeasesCached cache repo context
+  assertEqual "removed ref is not cached as active" [] =<< activeLeasesCached cache repo view
   void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
-  _ <- releaseIssue repo context identity "cached-agent" "cached-issue"
-  assertEqual "release is reflected immediately" [] =<< activeLeasesCached cache repo context
+  _ <- releaseIssue repo view identity "cached-agent" "cached-issue"
+  assertEqual "release is reflected immediately" [] =<< activeLeasesCached cache repo view
   -- Wire timestamps have second precision; leave time for the Git write and
   -- initial cache read even when other integration tests load the machine.
-  short <- claimIssue repo context identity "expiry-agent" "expiry-issue" 3
-  assert "short claim initially active" . any ((== leaseId short) . leaseId) =<< activeLeasesCached cache repo context
+  short <- claimIssue repo view identity "expiry-agent" "expiry-issue" 3
+  assert "short claim initially active" . any ((== leaseId short) . leaseId) =<< activeLeasesCached cache repo view
   threadDelay 3100000
-  assertEqual "unchanged cached claim expires" [] =<< activeLeasesCached cache repo context
+  assertEqual "unchanged cached claim expires" [] =<< activeLeasesCached cache repo view
   let otherPath = directory </> "other"
   generateIdentity otherPath
   other <- loadIdentity otherPath
   trusted <- trustIdentity repo identity context (identityPublic other) Nothing
-  _ <- claimIssue repo trusted other "other-agent" "other-issue" 60
-  assertEqual "trust extension refreshes cache" 1 . length =<< activeLeasesCached cache repo trusted
+  let trustedView = trustVerificationView trusted
+  _ <- claimIssue repo trustedView other "other-agent" "other-issue" 60
+  assertEqual "trust extension refreshes cache" 1 . length =<< activeLeasesCached cache repo trustedView
   revoked <- revokeIdentity repo identity trusted (publicIdentityFingerprint (identityPublic other))
-  assertEqual "revoked member is no longer active" [] =<< activeLeasesCached cache repo revoked
+  assertEqual "revoked member is no longer active" [] =<< activeLeasesCached cache repo (trustVerificationView revoked)
 
 testRepositoryWatch :: IO ()
 testRepositoryWatch = withScratch "repository-watch" $ \directory -> do
@@ -3263,3 +3248,97 @@ testPhaseCConversations = withScratch "phase-c-conversations" $ \root ->
     clearRepoConversationIndex (Just idxPath) repoId
     stats2 <- loadConversationStats (Just idxPath) repoId
     assertEqual "clearRepoConversationIndex wipes stats for that repo" (0, 0) (cisTotalConversations stats2, cisTotalMentions stats2)
+
+testLayerA2SecurityAndStorage :: IO ()
+testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
+  -- 1. Canonical base64url rejects +, /, =, and non-zero trailing bits
+  assert "decodeBase64Url rejects standard base64 +" (case decodeBase64Url "ab+c" of Left _ -> True; Right _ -> False)
+  assert "decodeBase64Url rejects standard base64 /" (case decodeBase64Url "ab/c" of Left _ -> True; Right _ -> False)
+  assert "decodeBase64Url rejects padding =" (case decodeBase64Url "YQ==" of Left _ -> True; Right _ -> False)
+  assert "decodeBase64Url rejects non-canonical trailing bits" (case decodeBase64Url "AB" of Left _ -> True; Right _ -> False)
+  assertEqual "decodeBase64Url accepts canonical unpadded base64url" (Right "a") (decodeBase64Url "YQ")
+
+  -- 2. parsePublicIdentityText performs zero filesystem I/O (rejects existing file path)
+  let keyPath = directory </> "id_a2"
+  generateIdentity keyPath
+  identity <- loadIdentity keyPath
+  pathParsed <- parsePublicIdentityText (Text.pack (keyPath <> ".pub"))
+  assert "parsePublicIdentityText rejects file path instead of reading disk"
+    (case pathParsed of Left _ -> True; Right _ -> False)
+  inlineParsed <- parsePublicIdentityText (publicIdentityText (identityPublic identity))
+  assertEqual "parsePublicIdentityText parses inline ssh-ed25519 key"
+    (Right (identityPublic identity)) inlineParsed
+
+  -- 3. Private repository rejects plaintext ("mode": "public") data events, and Public rejects encrypted
+  (repo, id1, ctxPriv) <- initializedRepository directory "priv"
+  let state = trustContextState ctxPriv
+  plaintextDoc <- createDataEvent id1 (trustStateRepository state) PublicEvent [] (trustStateId state) 0
+    (issueAdd "plaintext-in-private" "Should be rejected" "")
+  privRes <- openDataEvent Private
+    (\fp -> if fp == publicIdentityFingerprint (identityPublic id1) then Just (identityPublic id1) else Nothing)
+    (const Nothing)
+    plaintextDoc
+  assert "openDataEvent rejects plaintext payload in Private repo"
+    (case privRes of Left _ -> True; Right _ -> False)
+  eventKey <- deriveEventKey ctxPriv 0
+  encDoc <- createDataEvent id1 (trustStateRepository state) (PrivateEvent eventKey) [] (trustStateId state) 0
+    (issueAdd "encrypted-in-public" "Should be rejected" "")
+  pubRes <- openDataEvent Public
+    (\fp -> if fp == publicIdentityFingerprint (identityPublic id1) then Just (identityPublic id1) else Nothing)
+    (const (Just eventKey))
+    encDoc
+  assert "openDataEvent rejects encrypted payload in Public repo"
+    (case pubRes of Left _ -> True; Right _ -> False)
+
+  -- 4. Lease ref-path forgery rejection & parentless lease snapshots + sync counter comparison
+  let view = trustVerificationView ctxPriv
+  _ <- claimIssue repo view id1 "agent-a2" "issue-a2" 60
+  renewed <- claimIssue repo view id1 "agent-a2" "issue-a2" 60
+  assertEqual "renewed lease counter is 1" 1 (leaseCounter renewed)
+  [(leaseRefName, leaseOid)] <- listRefTips repo "refs/gremlin/leases/"
+  commitCount <- Text.strip <$> gitText repo ["rev-list", "--count", Text.unpack leaseOid]
+  assertEqual "parentless lease ref has commit depth 1 (no history bloat)" "1" commitCount
+  -- Copy valid signed lease commit to a forged issue path
+  let forgedRef = "refs/gremlin/leases/other-issue/forged-claimant"
+  void (gitText repo ["update-ref", Text.unpack forgedRef, Text.unpack leaseOid])
+  assertThrows "activeLeases rejects lease at forged ref path" (activeLeases repo view)
+  cache <- newLeaseCache
+  assertThrows "activeLeasesCached rejects lease at forged ref path" (activeLeasesCached cache repo view)
+  void (gitText repo ["update-ref", "-d", Text.unpack forgedRef, Text.unpack leaseOid])
+
+  -- Sync parentless lease push + renew + push + pull onto peer without divergence
+  let bareRemote = directory </> "lease-remote.git"
+      peerDir = directory </> "lease-peer"
+  callProcess "git" ["init", "--bare", "-q", bareRemote]
+  _ <- syncPushRefs repo (Text.pack bareRemote)
+  createDirectory peerDir
+  callProcess "git" ["-C", peerDir, "init", "-q"]
+  peerRepo0 <- discoverRepository (Just peerDir)
+  _ <- syncPullRefsWith compareLeaseRefDocuments peerRepo0 (Text.pack bareRemote)
+  -- Renew again on local (counter 2) and push parentless lease snapshot to remote
+  renewed2 <- claimIssue repo view id1 "agent-a2" "issue-a2" 60
+  assertEqual "second renewal counter is 2" 2 (leaseCounter renewed2)
+  _ <- syncPushRefs repo (Text.pack bareRemote)
+  -- Peer pulls counter 2 over counter 1 cleanly via compareLeaseRefDocuments
+  pulledCount <- syncPullRefsWith compareLeaseRefDocuments peerRepo0 (Text.pack bareRemote)
+  assert "peer pulls renewed parentless lease ref" (pulledCount >= 1)
+  peerCtx <- loadTrust peerRepo0 id1
+  peerLeases <- activeLeases peerRepo0 (trustVerificationView peerCtx)
+  assertEqual "peer sees updated lease counter 2" [2] (map leaseCounter peerLeases)
+  -- Verify compareLeaseRefDocuments keeps higher local counter (no downgrade)
+  [(_, _, c2Bytes)] <- readRefDocuments repo leaseRefName
+  [(_, _, c1Bytes)] <- readRefDocumentsAt repo [(leaseRefName, leaseOid)]
+  assertEqual "higher local counter wins KeepLocal" KeepLocal =<< compareLeaseRefDocuments leaseRefName c2Bytes c1Bytes
+  assertEqual "higher remote counter wins TakeRemote" TakeRemote =<< compareLeaseRefDocuments leaseRefName c1Bytes c2Bytes
+
+  -- 5. Trust transition rejects unverified/forged tip on refs/gremlin/data/
+  forgedOid <- writeParentlessRefDocument repo "refs/gremlin/data/forged"
+    "{\"format\":1,\"signed\":{\"format\":2,\"repository\":\"fake\",\"parents\":[],\"trust\":\"fake\",\"actor\":\"fake\",\"epoch\":0,\"payload\":{\"mode\":\"public\",\"value\":{}}},\"signature\":\"AAAA\",\"canonicalization\":\"rfc8785\",\"signature_suite\":\"ed25519-v1\"}"
+  assertThrows "rotateTrust rejects forged tip in refs/gremlin/data/" (rotateTrust repo id1 ctxPriv)
+  void (gitText repo ["update-ref", "-d", "refs/gremlin/data/forged", Text.unpack forgedOid])
+
+  -- 6. ConfigKey closes reviews.enabled bug (never parsed as relation alias)
+  assertEqual "parseConfigCliValue CfgReviewsEnabled true" (Right (Aeson.Bool True))
+    (parseConfigCliValue CfgReviewsEnabled "true")
+  assert "parseConfigCliValue CfgReviewsEnabled rejects alias list"
+    (case parseConfigCliValue CfgReviewsEnabled "foo,bar" of Left _ -> True; Right _ -> False)

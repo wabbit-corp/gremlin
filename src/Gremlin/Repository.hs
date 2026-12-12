@@ -1,11 +1,15 @@
+{-# LANGUAGE CPP #-}
+
 module Gremlin.Repository
   ( Repository (..)
   , EventNamespace (..)
+  , RefMergeOrder (..)
   , discoverRepository
   , ensureRuntimeLayout
   , ensureReplica
   , replaceReplica
   , validReplicaId
+  , isInternalEventCommit
   , gitText
   , gitTextInput
   , listRefTips
@@ -15,20 +19,21 @@ module Gremlin.Repository
   , readRefDocuments
   , readRefDocumentsAt
   , writeRefDocument
+  , writeParentlessRefDocument
   , commitDescendsFrom
   , syncPullRefs
+  , syncPullRefsWith
   , syncPushRefs
   , updateRefsAtomically
   ) where
 
-import Control.Exception (IOException, finally, try)
+import Control.Exception (IOException, bracketOnError, finally, try)
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (forM, unless, void, when)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -44,6 +49,17 @@ import System.Directory
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, normalise, takeDirectory)
 import System.IO (hClose)
+#ifndef mingw32_HOST_OS
+import System.Posix.IO
+  ( OpenFileFlags (..)
+  , OpenMode (WriteOnly)
+  , closeFd
+  , defaultFileFlags
+  , fdToHandle
+  , openFd
+  )
+import System.IO (hPutStr)
+#endif
 import System.Process
   ( CreateProcess (..)
   , StdStream (CreatePipe)
@@ -64,6 +80,20 @@ data Repository = Repository
 
 data EventNamespace = DataEvents | TrustEvents
   deriving stock (Eq, Show)
+
+data RefMergeOrder
+  = KeepLocal
+  | TakeRemote
+  | DivergentRef
+  deriving stock (Eq, Show)
+
+internalCommitEmail, internalCommitSubject :: Text
+internalCommitEmail = "gremlin@localhost"
+internalCommitSubject = "gremlin event"
+
+isInternalEventCommit :: Text -> Text -> Bool
+isInternalEventCommit email subject =
+  email == internalCommitEmail && subject == internalCommitSubject
 
 namespaceText :: EventNamespace -> Text
 namespaceText DataEvents = "data"
@@ -117,7 +147,9 @@ ensureRuntimeLayout Repository {..} = do
   linePrefix value = if Text.last value == '\n' then "" else "\n"
 
 ensureReplica :: Repository -> Text -> IO Repository
-ensureReplica repo@Repository {repositoryReplicaId = Just _} _ = pure repo
+ensureReplica repo@Repository {repositoryReplicaId = Just existing} _
+  | validReplicaId existing = pure repo
+  | otherwise = ioError (userError "invalid Gremlin replica ID; run `gremlin doctor --repair`")
 ensureReplica repo@Repository {..} replicaId = do
   unless (validReplicaId replicaId) (ioError (userError "invalid Gremlin replica ID"))
   ensureRuntimeLayout repo
@@ -127,6 +159,8 @@ ensureReplica repo@Repository {..} replicaId = do
     Right () -> pure repo {repositoryReplicaId = Just replicaId}
     Left (_ :: IOException) -> do
       existing <- Text.strip <$> TextIO.readFile path
+      unless (validReplicaId existing) $
+        ioError (userError "invalid Gremlin replica ID; run `gremlin doctor --repair`")
       pure repo {repositoryReplicaId = Just existing}
 
 replaceReplica :: Repository -> Text -> IO Repository
@@ -148,10 +182,20 @@ validReplicaId value = not (Text.null value) && Text.length value <= 64 && Text.
     character == '-' || character == '_'
 
 writeFileExclusive :: FilePath -> String -> IO ()
+#ifdef mingw32_HOST_OS
 writeFileExclusive path content = do
   exists <- doesFileExist path
   when exists (ioError (userError "replica file already exists"))
   writeFile path content
+#else
+writeFileExclusive path content =
+  bracketOnError
+    (openFd path WriteOnly defaultFileFlags {creat = Just 0o644, exclusive = True})
+    closeFd
+    (\fd -> do
+      handle <- fdToHandle fd
+      hPutStr handle content `finally` hClose handle)
+#endif
 
 gitText :: Repository -> [String] -> IO Text
 gitText repo args = rawGit (repositoryRoot repo) args Nothing
@@ -193,13 +237,15 @@ listRefTips repo prefix = do
     , "--format=%(refname)%09%(objectname)"
     , Text.unpack prefix
     ]
-  pure $ catMaybes (fmap parseLine (Text.lines output))
+  traverse parseLine (Text.lines output)
  where
   parseLine line = case Text.breakOn "\t" line of
-    (refName, objectName)
-      | not (Text.null refName) && not (Text.null objectName) ->
-          Just (refName, Text.drop 1 objectName)
-    _ -> Nothing
+    (refName, rest)
+      | not (Text.null refName)
+      , Just ('\t', objectName) <- Text.uncons rest
+      , validObjectId objectName ->
+          pure (refName, objectName)
+    _ -> ioError (userError ("malformed git for-each-ref line: " <> Text.unpack line))
 
 readEvents :: Repository -> EventNamespace -> IO [(Text, BS.ByteString)]
 readEvents repo namespace = do
@@ -227,6 +273,8 @@ writeEventCommit :: Repository -> EventNamespace -> BS.ByteString -> IO Text
 writeEventCommit Repository {repositoryReplicaId = Nothing} _ _ =
   ioError (userError "Gremlin replica is not initialized")
 writeEventCommit repo@Repository {repositoryReplicaId = Just replicaId} namespace body = do
+  unless (validReplicaId replicaId) $
+    ioError (userError "invalid Gremlin replica ID; run `gremlin doctor --repair`")
   tips <- fmap snd <$> listRefTips repo ("refs/gremlin/" <> namespaceText namespace <> "/")
   commit <- createDocumentCommit repo tips body
   let refName = "refs/gremlin/" <> namespaceText namespace <> "/" <> replicaId
@@ -305,6 +353,18 @@ writeRefDocument repo refName body = do
     Just oldOid -> gitText repo
       ["update-ref", Text.unpack refName, Text.unpack commit, Text.unpack oldOid] >> pure commit
 
+-- | Write a single parentless snapshot commit and CAS-advance the ref to it.
+-- Used for ephemeral advisory leases so repeated renewals do not accumulate
+-- permanent commit chains in Git object storage.
+writeParentlessRefDocument :: Repository -> Text -> BS.ByteString -> IO Text
+writeParentlessRefDocument repo refName body = do
+  current <- lookup refName <$> listRefTips repo refName
+  commit <- createDocumentCommit repo [] body
+  case current of
+    Nothing -> gitText repo ["update-ref", Text.unpack refName, Text.unpack commit] >> pure commit
+    Just oldOid -> gitText repo
+      ["update-ref", Text.unpack refName, Text.unpack commit, Text.unpack oldOid] >> pure commit
+
 createDocumentCommit :: Repository -> [Text] -> BS.ByteString -> IO Text
 createDocumentCommit repo parents body = do
   blob <- Text.strip <$> gitTextInput repo ["hash-object", "-w", "--stdin"] body
@@ -312,12 +372,21 @@ createDocumentCommit repo parents body = do
     (Text.encodeUtf8 ("100644 blob " <> blob <> "\tevent.json\n"))
   let parentArgs = concatMap (\parent -> ["-p", Text.unpack parent]) parents
   Text.strip <$> gitTextInput repo
-    (["-c", "user.name=gremlin", "-c", "user.email=gremlin@localhost", "commit-tree", Text.unpack tree]
-      <> parentArgs)
-    "gremlin event\n"
+    ([ "-c", "user.name=gremlin"
+     , "-c", "user.email=" <> Text.unpack internalCommitEmail
+     , "commit-tree", Text.unpack tree
+     ] <> parentArgs)
+    (Text.encodeUtf8 (internalCommitSubject <> "\n"))
 
 syncPullRefs :: Repository -> Text -> IO Int
-syncPullRefs repo remote = do
+syncPullRefs = syncPullRefsWith (\_ _ _ -> pure DivergentRef)
+
+syncPullRefsWith
+  :: (Text -> BS.ByteString -> BS.ByteString -> IO RefMergeOrder)
+  -> Repository
+  -> Text
+  -> IO Int
+syncPullRefsWith resolveSnapshot repo remote = do
   let incomingPrefix = "refs/gremlin-incoming/"
       destination = incomingPrefix <> "*"
       refspec = "+refs/gremlin/*:" <> destination
@@ -342,18 +411,42 @@ syncPullRefs repo remote = do
               ["update-ref", Text.unpack localRef, Text.unpack remoteOid, Text.unpack localOid] >> pure True
             else if localAhead
               then pure False
-              else ioError (userError ("divergent Gremlin replica ref: " <> Text.unpack localRef))
+              else if "refs/gremlin/leases/" `Text.isPrefixOf` localRef
+                then do
+                  bodies <- readObjectBodies repo [localOid <> ":event.json", remoteOid <> ":event.json"]
+                  case bodies of
+                    [localBytes, remoteBytes] -> do
+                      order <- resolveSnapshot localRef localBytes remoteBytes
+                      case order of
+                        TakeRemote -> gitText repo
+                          ["update-ref", Text.unpack localRef, Text.unpack remoteOid, Text.unpack localOid] >> pure True
+                        KeepLocal -> pure False
+                        DivergentRef -> ioError (userError ("divergent Gremlin lease ref: " <> Text.unpack localRef))
+                    _ -> ioError (userError ("failed to read lease snapshot objects for " <> Text.unpack localRef))
+                else ioError (userError ("divergent Gremlin replica ref: " <> Text.unpack localRef))
     pure (length (filter id results))) `finally` cleanup
 
 syncPushRefs :: Repository -> Text -> IO Int
 syncPushRefs repo remote = do
   refs <- listRefTips repo "refs/gremlin/"
-  let publishable = filter (not . ("refs/gremlin/remotes/" `Text.isPrefixOf`) . fst) refs
-      specs = fmap (\(refName, _) -> Text.unpack refName <> ":" <> Text.unpack refName) publishable
+  let publishable = filter (isPublishableGremlinRef . fst) refs
+      toRefspec (refName, _)
+        | "refs/gremlin/leases/" `Text.isPrefixOf` refName =
+            "+" <> Text.unpack refName <> ":" <> Text.unpack refName
+        | otherwise =
+            Text.unpack refName <> ":" <> Text.unpack refName
+      specs = fmap toRefspec publishable
   unless (null specs) $ do
     _ <- gitText repo (["push", "--atomic", Text.unpack remote] <> specs)
     pure ()
   pure (length publishable)
+ where
+  isPublishableGremlinRef refName =
+    any (`Text.isPrefixOf` refName)
+      [ "refs/gremlin/trust/"
+      , "refs/gremlin/data/"
+      , "refs/gremlin/leases/"
+      ]
 
 isAncestor :: Repository -> Text -> Text -> IO Bool
 isAncestor repo old new = do

@@ -1,5 +1,15 @@
 module Gremlin.Lease
-  ( Lease (..)
+  ( Lease
+  , leaseId
+  , leaseRepository
+  , leaseIssue
+  , leaseFingerprint
+  , leaseAgentId
+  , leaseIssuedAt
+  , leaseExpiresAt
+  , leaseCounter
+  , leaseReleased
+  , leaseTrust
   , LeaseCache
   , newLeaseCache
   , activeLeasesCached
@@ -8,6 +18,7 @@ module Gremlin.Lease
   , claimState
   , claimIssue
   , releaseIssue
+  , compareLeaseRefDocuments
   ) where
 
 import Control.Concurrent (MVar, modifyMVar, newMVar)
@@ -15,6 +26,7 @@ import Control.Monad (forM, unless)
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.=))
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
+import Data.Char (isControl, isSpace)
 import qualified Data.Map.Strict as Map
 import Data.List (minimumBy)
 import Data.Ord (comparing)
@@ -32,23 +44,43 @@ import Data.Time
   )
 import Gremlin.Crypto (sha256)
 import Gremlin.Event
-  ( SignedDocument (..)
+  ( SignedDocument
+  , SigningDomain (DomainLease)
   , decodeSignedDocument
   , encodeSignedDocument
   , rejectUnknownFields
   , signDocument
   , signedDocumentId
+  , signedDocumentValue
   , verifyDocument
   )
-import Gremlin.Identity (Identity (..), PublicIdentity (..), encodeBase64Url, loadPublicIdentity)
-import Gremlin.Repository (Repository, listRefTips, readRefDocuments,
-  readRefDocumentsAt, writeRefDocument)
-import Gremlin.Trust
-  ( TrustContext (..)
-  , TrustMember (..)
-  , TrustState (..)
-  , ensureWriterCompatible
+import Gremlin.Identity
+  ( Identity
+  , encodeBase64Url
+  , identityPublic
+  , parsePublicIdentityText
+  , publicIdentityFingerprint
   )
+import Gremlin.Repository
+  ( RefMergeOrder (..)
+  , Repository
+  , listRefTips
+  , readRefDocuments
+  , readRefDocumentsAt
+  , writeParentlessRefDocument
+  )
+import Gremlin.Trust
+  ( TrustVerificationView
+  , ensureViewWriterCompatible
+  , trustMemberPublicKey
+  , trustStateId
+  , trustStateMembers
+  , trustStateProtocol
+  , trustStateRepository
+  , trustViewState
+  , trustViewStates
+  )
+import Gremlin.Types (ClaimState (..))
 
 data Lease = Lease
   { leaseId :: !Text
@@ -103,14 +135,14 @@ instance FromJSON LeaseWire where
       <*> value .: "issued_at" <*> value .: "expires_at"
       <*> value .: "counter" <*> value .: "released" <*> value .: "trust"
 
-activeLeases :: Repository -> TrustContext -> IO [Lease]
-activeLeases repo context = fst <$> activeLeasesWithCount repo context
+activeLeases :: Repository -> TrustVerificationView -> IO [Lease]
+activeLeases repo view = fst <$> activeLeasesWithCount repo view
 
-activeLeasesWithCount :: Repository -> TrustContext -> IO ([Lease], Int)
-activeLeasesWithCount repo context = do
+activeLeasesWithCount :: Repository -> TrustVerificationView -> IO ([Lease], Int)
+activeLeasesWithCount repo view = do
   documents <- readRefDocuments repo "refs/gremlin/leases/"
-  leases <- forM documents $ \(_refName, _oid, bytes) -> validateLease context bytes
-  live <- liveLeases context leases
+  leases <- forM documents $ \(refName, _oid, bytes) -> validateLease view refName bytes
+  live <- liveLeases view leases
   pure (live, length documents)
 
 -- Immutable object IDs are the cache keys. A trust-head change invalidates all
@@ -122,10 +154,10 @@ newtype LeaseCache = LeaseCache
 newLeaseCache :: IO LeaseCache
 newLeaseCache = LeaseCache <$> newMVar (Nothing, Map.empty)
 
-activeLeasesCached :: LeaseCache -> Repository -> TrustContext -> IO [Lease]
-activeLeasesCached (LeaseCache cache) repo context = do
+activeLeasesCached :: LeaseCache -> Repository -> TrustVerificationView -> IO [Lease]
+activeLeasesCached (LeaseCache cache) repo view = do
   leases <- modifyMVar cache $ \(basis, previous) -> do
-    let state = trustContextState context
+    let state = trustViewState view
         currentBasis = (trustStateRepository state, trustStateId state)
         known = if basis == Just currentBasis then previous else Map.empty
     tips <- listRefTips repo "refs/gremlin/leases/"
@@ -133,22 +165,22 @@ activeLeasesCached (LeaseCache cache) repo context = do
           maybe True ((/= oid) . fst) (Map.lookup refName known)]
     documents <- readRefDocumentsAt repo changed
     validated <- forM documents $ \(refName, oid, bytes) -> do
-      lease <- validateLease context bytes
+      lease <- validateLease view refName bytes
       pure (refName, (oid, lease))
     let available = Map.union (Map.fromList validated) known
         current = Map.fromList [(refName, entry) | (refName, _) <- tips,
           Just entry <- [Map.lookup refName available]]
     pure ((Just currentBasis, current), map (snd . snd) (Map.toAscList current))
-  liveLeases context leases
+  liveLeases view leases
 
-liveLeases :: TrustContext -> [Lease] -> IO [Lease]
-liveLeases context leases = do
+liveLeases :: TrustVerificationView -> [Lease] -> IO [Lease]
+liveLeases view leases = do
   now <- getCurrentTime
   -- Keep the time-dependent validation live even for cached objects (for
   -- example, after the host clock is moved backwards).
   unless (all ((<= addUTCTime 300 now) . leaseIssuedAt) leases) $
     ioError (userError "lease issue time is implausibly far in the future")
-  let currentMembers = trustStateMembers (trustContextState context)
+  let currentMembers = trustStateMembers (trustViewState view)
   pure [lease | lease <- leases, not (leaseReleased lease), leaseExpiresAt lease > now,
     Map.member (leaseFingerprint lease) currentMembers]
 
@@ -156,24 +188,24 @@ liveLeases context leases = do
 -- replicas create competing claims, every replica elects the same advisory
 -- winner from the stable claimant identity rather than whichever ref it read
 -- first.
-claimState :: [Lease] -> Lease -> Text
+claimState :: [Lease] -> Lease -> ClaimState
 claimState leases lease
-  | length contenders <= 1 = "active"
-  | claimant winner == claimant lease = "contested-winner"
-  | otherwise = "contested-loser"
+  | length contenders <= 1 = ClaimActive
+  | claimant winner == claimant lease = ClaimContestedWinner
+  | otherwise = ClaimContestedLoser
  where
   contenders = filter ((== leaseIssue lease) . leaseIssue) leases
   winner = minimumBy (comparing claimant) contenders
   claimant item = (leaseFingerprint item, leaseAgentId item)
 
-claimIssue :: Repository -> TrustContext -> Identity -> Text -> Text -> Int -> IO Lease
-claimIssue repo context identity agentId issueId durationSeconds = do
-  ensureWriterCompatible context
+claimIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO Lease
+claimIssue repo view identity agentId issueId durationSeconds = do
+  ensureViewWriterCompatible view
   validateClaimIdentity agentId issueId
   unless (durationSeconds > 0 && durationSeconds <= 86400) $
     ioError (userError "claim duration must be between 1 second and 24 hours")
   now <- getCurrentTime
-  leases <- activeLeases repo context
+  leases <- activeLeases repo view
   let fingerprint = publicIdentityFingerprint (identityPublic identity)
       own = [lease | lease <- leases, leaseIssue lease == issueId,
         (leaseFingerprint lease, leaseAgentId lease) == (fingerprint, agentId)]
@@ -192,7 +224,7 @@ claimIssue repo context identity agentId issueId durationSeconds = do
       ioError (userError ("issue is already claimed by " <> Text.unpack (leaseAgentId winner)))
     [] -> pure ()
   refName <- leaseRef issueId fingerprint agentId
-  previous <- currentLeaseAt repo context refName
+  previous <- currentLeaseAt repo view refName
   let counter = maybe 0 ((+ 1) . leaseCounter) previous
       wire = LeaseWire
         { wireRepository = trustStateRepository state
@@ -205,18 +237,18 @@ claimIssue repo context identity agentId issueId durationSeconds = do
         , wireReleased = False
         , wireTrust = trustStateId state
         }
-      state = trustContextState context
+      state = trustViewState view
   writeLease repo identity refName wire
 
-releaseIssue :: Repository -> TrustContext -> Identity -> Text -> Text -> IO Lease
-releaseIssue repo context identity agentId issueId = do
-  ensureWriterCompatible context
+releaseIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> IO Lease
+releaseIssue repo view identity agentId issueId = do
+  ensureViewWriterCompatible view
   validateClaimIdentity agentId issueId
   now <- getCurrentTime
   let fingerprint = publicIdentityFingerprint (identityPublic identity)
-      state = trustContextState context
+      state = trustViewState view
   refName <- leaseRef issueId fingerprint agentId
-  previous <- currentLeaseAt repo context refName >>= maybe
+  previous <- currentLeaseAt repo view refName >>= maybe
     (ioError (userError "this agent does not hold a claim on the issue")) pure
   let wire = LeaseWire
         { wireRepository = trustStateRepository state
@@ -231,44 +263,79 @@ releaseIssue repo context identity agentId issueId = do
         }
   writeLease repo identity refName wire
 
+-- | Compare two parentless lease snapshot blobs for the same ref during sync
+-- pull using monotonic lease counters. Full cryptographic verification runs
+-- immediately afterward via 'activeLeases'.
+compareLeaseRefDocuments :: Text -> BS.ByteString -> BS.ByteString -> IO RefMergeOrder
+compareLeaseRefDocuments refName localBytes remoteBytes = do
+  localWire <- decodeWire localBytes
+  remoteWire <- decodeWire remoteBytes
+  expectedLocal <- leaseRef (wireIssue localWire) (wireFingerprint localWire) (wireAgentId localWire)
+  expectedRemote <- leaseRef (wireIssue remoteWire) (wireFingerprint remoteWire) (wireAgentId remoteWire)
+  unless (expectedLocal == refName && expectedRemote == refName) $
+    ioError (userError ("lease ref path does not match its claimant and issue: " <> Text.unpack refName))
+  pure $ case compare (wireCounter remoteWire) (wireCounter localWire) of
+    GT -> TakeRemote
+    LT -> KeepLocal
+    EQ -> DivergentRef
+ where
+  decodeWire bytes = do
+    document <- either (ioError . userError) pure (decodeSignedDocument bytes)
+    either (ioError . userError) pure
+      (AesonTypes.parseEither parseJSON (signedDocumentValue document))
+
 validateClaimIdentity :: Text -> Text -> IO ()
 validateClaimIdentity agentId issueId = do
   unless (not (Text.null (Text.strip agentId))) $
     ioError (userError "lease agent ID must not be empty")
-  unless (not (Text.null (Text.strip issueId))) $
-    ioError (userError "lease issue ID must not be empty")
+  validateLeaseIssueId issueId
 
-currentLeaseAt :: Repository -> TrustContext -> Text -> IO (Maybe Lease)
-currentLeaseAt repo context refName = do
+validateLeaseIssueId :: Text -> IO ()
+validateLeaseIssueId issueId = do
+  let stripped = Text.strip issueId
+  unless (not (Text.null stripped) && stripped == issueId &&
+      not (".." `Text.isInfixOf` issueId) &&
+      not (Text.any invalidChar issueId)) $
+    ioError (userError "lease issue ID is invalid")
+ where
+  invalidChar c = c == '/' || c == '\\' || c == ':' || isControl c || isSpace c
+
+currentLeaseAt :: Repository -> TrustVerificationView -> Text -> IO (Maybe Lease)
+currentLeaseAt repo view refName = do
   documents <- readRefDocuments repo refName
   case documents of
     [] -> pure Nothing
-    [(_, _, bytes)] -> Just <$> validateLease context bytes
+    [(actualRef, _, bytes)] -> Just <$> validateLease view actualRef bytes
     _ -> ioError (userError "multiple refs matched one lease")
 
 writeLease :: Repository -> Identity -> Text -> LeaseWire -> IO Lease
 writeLease repo identity refName wire = do
-  document <- signDocument identity "gremlin/lease/v2\NUL" (toJSON wire)
-  _ <- writeRefDocument repo refName (encodeSignedDocument document)
+  document <- signDocument identity DomainLease (toJSON wire)
+  _ <- writeParentlessRefDocument repo refName (encodeSignedDocument document)
   wireToLease document wire
 
-validateLease :: TrustContext -> BS.ByteString -> IO Lease
-validateLease context bytes = do
+validateLease :: TrustVerificationView -> Text -> BS.ByteString -> IO Lease
+validateLease view refName bytes = do
   document <- either (ioError . userError) pure (decodeSignedDocument bytes)
   wire <- either (ioError . userError) pure
     (AesonTypes.parseEither parseJSON (signedDocumentValue document))
-  unless (wireRepository wire == trustStateRepository (trustContextState context))
+  unless (wireRepository wire == trustStateRepository (trustViewState view))
     (ioError (userError "lease belongs to another repository"))
   state <- maybe (ioError (userError "lease refers to an unknown trust state")) pure
-    (Map.lookup (wireTrust wire) (trustContextStates context))
-  unless (trustStateProtocol state == trustStateProtocol (trustContextState context)) $
+    (Map.lookup (wireTrust wire) (trustViewStates view))
+  unless (trustStateProtocol state == trustStateProtocol (trustViewState view)) $
     ioError (userError "lease uses an obsolete repository protocol")
   member <- maybe (ioError (userError "lease signer was not trusted at its trust state")) pure
     (Map.lookup (wireFingerprint wire) (trustStateMembers state))
-  public <- loadPublicIdentity (Text.unpack (trustMemberPublicKey member))
-  valid <- verifyDocument public "gremlin/lease/v2\NUL" document
+  public <- parsePublicIdentityText (trustMemberPublicKey member)
+    >>= either (ioError . userError) pure
+  valid <- verifyDocument public DomainLease document
   unless valid (ioError (userError "invalid lease signature"))
   lease <- wireToLease document wire
+  validateLeaseIssueId (leaseIssue lease)
+  expectedRef <- leaseRef (leaseIssue lease) (leaseFingerprint lease) (leaseAgentId lease)
+  unless (refName == expectedRef) $
+    ioError (userError "lease ref path does not match its signed claimant and issue")
   now <- getCurrentTime
   unless (not (Text.null (Text.strip (leaseAgentId lease)))) $
     ioError (userError "lease agent ID must not be empty")

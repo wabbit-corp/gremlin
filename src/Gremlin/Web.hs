@@ -54,28 +54,91 @@ import qualified Data.Text.Lazy as LazyText
 import qualified Data.Text.Lazy.Builder as Builder
 import Data.Time (UTCTime, defaultTimeLocale, diffUTCTime, formatTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601ParseM)
-import Gremlin.Config (ConfigEntry (..), RepoConfig (..), loadConfigEntries, loadRepoConfig)
+import Gremlin.Config
+  ( ConfigEntry (..)
+  , RepoConfig
+  , configKeyText
+  , configReviewsEnabled
+  , loadConfigEntries
+  , loadRepoConfig
+  )
 import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), ConversationIndexStats (..),
   ConversationLink (..), ConversationMention (..), ConversationTurn (..), clearRepoConversationIndex,
   conversationConfigPath, isRepoConversationsEnabled, loadConversationConfig, loadConversationDetailFocused,
   loadConversationStats, queryConversationMentions, refreshRepoConversationsWithMatcher, saveConversationConfig)
 import Gremlin.Crypto (hmacSha256, randomBytes, sha256)
 import Gremlin.Database
-import Gremlin.Event (DataEvent (..), decodeJsonStrict, rejectUnknownFields)
+import Gremlin.Event
+  ( DataEvent
+  , dataEventActor
+  , dataEventId
+  , dataEventPayload
+  , decodeJsonStrict
+  , rejectUnknownFields
+  )
 import Gremlin.FileIndex (FileMention (..), clearRepoFileIndex, isRepoMarkdownPath, loadFileIndexStats,
   loadRepoRefMatcher, queryFileMentions, refreshRepoFileIndexWithMatcher)
 import Gremlin.Health (HealthFinding (..), HealthGraph (..), HealthIssue (..), HealthReport (..),
   HealthSummary (..), WaitingOnUser (..), WhyDependency (..), WhyReport (..), analyzeHealth,
   computeUnblocksCounts, explainWhy, loadHealthGraphWithLeases, severityText)
-import Gremlin.Identity (Identity (..), PublicIdentity (..), encodeBase64Url, gremlinHomeDirectory, loadIdentity)
-import Gremlin.Lease (Lease (..), LeaseCache, activeLeasesCached, claimState, newLeaseCache, releaseIssue)
+import Gremlin.Identity
+  ( Identity
+  , encodeBase64Url
+  , gremlinHomeDirectory
+  , identityPath
+  , identityPublic
+  , loadIdentity
+  , publicIdentityFingerprint
+  )
+import Gremlin.Lease
+  ( Lease
+  , LeaseCache
+  , activeLeasesCached
+  , claimState
+  , leaseAgentId
+  , leaseExpiresAt
+  , leaseFingerprint
+  , leaseIssue
+  , newLeaseCache
+  , releaseIssue
+  )
 import Gremlin.Projection (ensureProjection, loadVerifiedEvents, newEntityId)
 import Gremlin.Projection.Schema (initializeSchema)
-import Gremlin.Repository (Repository (..), discoverRepository, gitText, gitTextInput, listRefTips)
+import Gremlin.Repository
+  ( Repository (..)
+  , discoverRepository
+  , gitText
+  , gitTextInput
+  , isInternalEventCommit
+  , listRefTips
+  )
 import Gremlin.TagExpression (TagExpression, matchesTagExpression, parseTagExpression)
-import Gremlin.Trust (RepositoryProtocol (..), TrustContext, TrustMember (..), TrustState (..),
-  deriveDatabaseKey, loadTrust, trustContextState, trustStateVisibility)
-import Gremlin.Types (HealthSeverity (..), Role (..), VisibilityMode (..))
+import Gremlin.Trust
+  ( TrustContext
+  , deriveDatabaseKey
+  , loadTrust
+  , protocolGeneration
+  , protocolMinimumReader
+  , protocolMinimumWriter
+  , trustContextState
+  , trustMemberFingerprint
+  , trustMemberPublicKey
+  , trustMemberRole
+  , trustStateEpoch
+  , trustStateMembers
+  , trustStateProtocol
+  , trustStateRepository
+  , trustStateRolesEnabled
+  , trustStateVisibility
+  , trustVerificationView
+  )
+import Gremlin.Types
+  ( ClaimState (..)
+  , HealthSeverity (..)
+  , Role (..)
+  , VisibilityMode (..)
+  , claimStateText
+  )
 import Gremlin.Watch
 import Gremlin.WebAssets (editorJavascript, editorStylesheet, gremlinIcon, katexFonts,
   liveJavascript, mermaidJavascriptGzip, pagellaBold, pagellaItalic, pagellaRegular, themeJavascript)
@@ -2553,7 +2616,7 @@ issueWebMutation selected csrfToken mutate request = do
                       withFileLock (repositoryCommonGitDir repo </> "gremlin" </> "writer.lock") Exclusive $ \_ -> do
                         context <- loadTrust repo identity
                         watchedValidation selected repo context
-                        void (releaseIssue repo context identity targetAgent identifier)
+                        void (releaseIssue repo (trustVerificationView context) identity targetAgent identifier)
                         invalidateRepositoryWatch (watchedFiles selected) False
                     case released of
                       Right () -> pure (Right (identifier, returnTo))
@@ -3792,18 +3855,18 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
         "<input type='hidden' name='csrf' value='" <> escape csrfToken <> "'>" <>
         "<button type='submit' class='btn-secondary'>Reindex repo files &amp; conversations now</button>" <>
         "</form></section>"
-      memberRow TrustMember {..} =
-        "<tr><td data-label='Fingerprint'><code>" <> escape trustMemberFingerprint <>
+      memberRow member =
+        "<tr><td data-label='Fingerprint'><code>" <> escape (trustMemberFingerprint member) <>
         "</code></td><td data-label='Role'><span class='status " <>
-        (if trustMemberRole == RoleAdmin then "status-in-progress" else "status-backlog") <> "'>" <>
-        (if trustMemberRole == RoleAdmin then "Admin" else "Member") <>
+        (if trustMemberRole member == RoleAdmin then "status-in-progress" else "status-backlog") <> "'>" <>
+        (if trustMemberRole member == RoleAdmin then "Admin" else "Member") <>
         "</span></td><td data-label='Ed25519 key'><code>" <>
-        escape (Text.take 24 trustMemberPublicKey) <> "…</code></td></tr>"
+        escape (Text.take 24 (trustMemberPublicKey member)) <> "…</code></td></tr>"
       configRow ConfigEntry {..} =
         let effJson = Text.decodeUtf8 (LBS.toStrict (encode configEntryValue))
             defJson = Text.decodeUtf8 (LBS.toStrict (encode configEntryDefault))
         in "<tr" <> (if configEntryOverridden then " class='config-overridden'" else "") <>
-           "><td data-label='Key'><code>" <> escape configEntryKey <>
+           "><td data-label='Key'><code>" <> escape (configKeyText configEntryKey) <>
            "</code></td><td data-label='Effective'><code>" <> escape effJson <>
            "</code></td><td data-label='Default'>" <>
            (if configEntryOverridden then "<code>" <> escape defJson <> "</code>"
@@ -4431,7 +4494,7 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
           case metaResult of
             Right metaText -> case Text.lines metaText of
               (fullSha : parentLine : authorName : authorEmail : authorDate : subject : bodyLines)
-                | not (authorEmail == "gremlin@localhost" && subject == "gremlin event") -> do
+                | not (isInternalEventCommit authorEmail subject) -> do
                     let bodyText = Text.strip (Text.unlines bodyLines)
                         parents = filter (not . Text.null) (Text.words parentLine)
                     workspace <- withResolvedCommits repo workspace0 [bodyText]
@@ -5021,7 +5084,7 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
         case metaRes of
           Right out -> case Text.lines out of
             (fullSha : authorName : authorEmail : authorDate : subject : bodyLines)
-              | not (authorEmail == "gremlin@localhost" && subject == "gremlin event") -> do
+              | not (isInternalEventCommit authorEmail subject) -> do
                   let bodyText = Text.strip (Text.unlines bodyLines)
                       excerpt = if Text.null bodyText then "" else summarize (markdownPlainText bodyText)
                   pure $ jsonResponse status200 $ object
@@ -5981,10 +6044,11 @@ issueCard workspace byIssue [SqlText identifier, SqlText title, SqlText body, Sq
       allLeases = workspaceClaims workspace
       issueLeases = filter ((== identifier) . leaseIssue) allLeases
       claimChips = foldMap (\lease ->
-        let contested = claimState allLeases lease /= "active"
+        let state = claimState allLeases lease
+            contested = state /= ClaimActive
             cls = if contested then "card-chip chip-contested" else "card-chip chip-claim"
         in "<span class='" <> cls <> "'><span class='claim-dot'></span>" <> escape (leaseAgentId lease) <>
-           (if contested then " · " <> escape (claimState allLeases lease) else "") <> "</span>") issueLeases
+           (if contested then " · " <> escape (claimStateText state) else "") <> "</span>") issueLeases
       unclaimedInProgressChip = if status == "in_progress" && null issueLeases
         then "<span class='card-chip chip-warn' title='In progress without an active agent claim'>Unclaimed</span>"
         else ""
@@ -6176,8 +6240,8 @@ detailSection title content = "<section class='detail-section'><h2>" <> escape t
 
 claimStateLabel :: [Lease] -> Lease -> Text
 claimStateLabel leases lease = case claimState leases lease of
-  "active" -> ""
-  state -> " · " <> escape state
+  ClaimActive -> ""
+  state -> " · " <> escape (claimStateText state)
 
 commentSection :: Workspace -> [[SqlValue]] -> Text
 commentSection workspace rows =
@@ -7325,7 +7389,7 @@ resolveCommitSummaries repo candidates = do
                         [ (sha, CommitSummary sha subject)
                         | line <- Text.lines metaOutput
                         , [sha, email, subject] <- [Text.splitOn "\t" line]
-                        , not (email == "gremlin@localhost" && subject == "gremlin event")
+                        , not (isInternalEventCommit email subject)
                         ]
                   pure $ Map.fromList
                     [ (cand, summary)
@@ -7425,7 +7489,7 @@ withLiveState watched action = do
           let updated = VerifiedLiveState refs validationKey loaded
           pure (updated, loaded)
     withLiveStateDatabase repo context $ \_ database -> do
-      leases <- activeLeasesCached (watchedLeaseCache watched) repo context
+      leases <- activeLeasesCached (watchedLeaseCache watched) repo (trustVerificationView context)
       markdown <- cachedMarkdownInventory (watchedFiles watched) (repositoryMarkdownFiles repo)
       action context refs database leases markdown
 

@@ -1,7 +1,25 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 
 module Gremlin.Crypto
-  ( randomBytes
+  ( Ed25519PublicKey
+  , mkEd25519PublicKey
+  , ed25519PublicKeyBytes
+  , Ed25519SecretKey
+  , mkEd25519SecretKey
+  , Ed25519Signature
+  , mkEd25519Signature
+  , ed25519SignatureBytes
+  , X25519PublicKey
+  , X25519SecretKey
+  , AeadKey
+  , mkAeadKey
+  , generateAeadKey
+  , AeadNonce
+  , mkAeadNonce
+  , generateAeadNonce
+  , aeadNonceBytes
+  , AssociatedData (..)
+  , randomBytes
   , sha256
   , hmacSha256
   , hkdfSha256
@@ -107,8 +125,72 @@ hmacSha256 key message = do
  where
   blockSize = 64
 
-signDetached :: BS.ByteString -> BS.ByteString -> IO BS.ByteString
-signDetached secretKey message = do
+newtype Ed25519PublicKey = Ed25519PublicKey {ed25519PublicKeyBytes :: BS.ByteString}
+  deriving stock (Eq, Show)
+
+mkEd25519PublicKey :: BS.ByteString -> Either String Ed25519PublicKey
+mkEd25519PublicKey bytes
+  | BS.length bytes == 32 = Right (Ed25519PublicKey bytes)
+  | otherwise = Left "Ed25519 public key must be 32 bytes"
+
+newtype Ed25519SecretKey = Ed25519SecretKey BS.ByteString
+  deriving stock (Eq)
+
+instance Show Ed25519SecretKey where
+  show _ = "<Ed25519SecretKey>"
+
+mkEd25519SecretKey :: BS.ByteString -> Either String Ed25519SecretKey
+mkEd25519SecretKey bytes
+  | BS.length bytes == 64 = Right (Ed25519SecretKey bytes)
+  | otherwise = Left "Ed25519 secret key must be 64 bytes"
+
+newtype Ed25519Signature = Ed25519Signature {ed25519SignatureBytes :: BS.ByteString}
+  deriving stock (Eq, Show)
+
+mkEd25519Signature :: BS.ByteString -> Either String Ed25519Signature
+mkEd25519Signature bytes
+  | BS.length bytes == 64 = Right (Ed25519Signature bytes)
+  | otherwise = Left "Ed25519 signature must be 64 bytes"
+
+newtype X25519PublicKey = X25519PublicKey BS.ByteString
+  deriving stock (Eq, Show)
+
+newtype X25519SecretKey = X25519SecretKey BS.ByteString
+  deriving stock (Eq)
+
+instance Show X25519SecretKey where
+  show _ = "<X25519SecretKey>"
+
+newtype AeadKey = AeadKey BS.ByteString
+  deriving stock (Eq)
+
+instance Show AeadKey where
+  show _ = "<AeadKey>"
+
+mkAeadKey :: BS.ByteString -> Either String AeadKey
+mkAeadKey bytes
+  | BS.length bytes == 32 = Right (AeadKey bytes)
+  | otherwise = Left "XChaCha20-Poly1305 key must be 32 bytes"
+
+generateAeadKey :: IO AeadKey
+generateAeadKey = AeadKey <$> randomBytes 32
+
+newtype AeadNonce = AeadNonce {aeadNonceBytes :: BS.ByteString}
+  deriving stock (Eq, Show)
+
+mkAeadNonce :: BS.ByteString -> Either String AeadNonce
+mkAeadNonce bytes
+  | BS.length bytes == 24 = Right (AeadNonce bytes)
+  | otherwise = Left "XChaCha20-Poly1305 nonce must be 24 bytes"
+
+generateAeadNonce :: IO AeadNonce
+generateAeadNonce = AeadNonce <$> randomBytes 24
+
+newtype AssociatedData = AssociatedData {associatedDataBytes :: BS.ByteString}
+  deriving stock (Eq, Show)
+
+signDetached :: Ed25519SecretKey -> BS.ByteString -> IO Ed25519Signature
+signDetached (Ed25519SecretKey secretKey) message = do
   ensureLength "Ed25519 secret key" 64 secretKey
   withBytes secretKey $ \secretPtr _ ->
     withBytes message $ \messagePtr messageLength ->
@@ -117,10 +199,10 @@ signDetached secretKey message = do
           c_signDetached output actualLength messagePtr (fromIntegral messageLength) secretPtr
         lengthValue <- peek actualLength
         unless (lengthValue == 64) (ioError (userError "libsodium returned an invalid signature length"))
-        pure signature
+        pure (Ed25519Signature signature)
 
-verifyDetached :: BS.ByteString -> BS.ByteString -> BS.ByteString -> IO Bool
-verifyDetached publicKey message signature = do
+verifyDetached :: Ed25519PublicKey -> BS.ByteString -> Ed25519Signature -> IO Bool
+verifyDetached (Ed25519PublicKey publicKey) message (Ed25519Signature signature) = do
   ensureSodium
   ensureLength "Ed25519 public key" 32 publicKey
   ensureLength "Ed25519 signature" 64 signature
@@ -129,26 +211,26 @@ verifyDetached publicKey message signature = do
       withBytes signature $ \signaturePtr _ ->
         (== 0) <$> c_verifyDetached signaturePtr messagePtr (fromIntegral messageLength) publicPtr
 
-ed25519PublicToX25519 :: BS.ByteString -> IO BS.ByteString
-ed25519PublicToX25519 publicKey = do
+ed25519PublicToX25519 :: Ed25519PublicKey -> IO X25519PublicKey
+ed25519PublicToX25519 (Ed25519PublicKey publicKey) = do
   ensureLength "Ed25519 public key" 32 publicKey
-  withBytes publicKey $ \input _ -> checkedCreate 32 (\output -> c_pkToCurve output input)
+  X25519PublicKey <$> withBytes publicKey (\input _ -> checkedCreate 32 (\output -> c_pkToCurve output input))
 
-ed25519SecretToX25519 :: BS.ByteString -> IO BS.ByteString
-ed25519SecretToX25519 secretKey = do
+ed25519SecretToX25519 :: Ed25519SecretKey -> IO X25519SecretKey
+ed25519SecretToX25519 (Ed25519SecretKey secretKey) = do
   ensureLength "Ed25519 secret key" 64 secretKey
-  withBytes secretKey $ \input _ -> checkedCreate 32 (\output -> c_skToCurve output input)
+  X25519SecretKey <$> withBytes secretKey (\input _ -> checkedCreate 32 (\output -> c_skToCurve output input))
 
-sealTo :: BS.ByteString -> BS.ByteString -> IO BS.ByteString
-sealTo recipientPublic plaintext = do
+sealTo :: X25519PublicKey -> BS.ByteString -> IO BS.ByteString
+sealTo (X25519PublicKey recipientPublic) plaintext = do
   ensureLength "X25519 public key" 32 recipientPublic
   withBytes recipientPublic $ \publicPtr _ ->
     withBytes plaintext $ \messagePtr messageLength ->
       checkedCreate (messageLength + 48) $ \output ->
         c_boxSeal output messagePtr (fromIntegral messageLength) publicPtr
 
-openSeal :: BS.ByteString -> BS.ByteString -> BS.ByteString -> IO (Maybe BS.ByteString)
-openSeal publicKey secretKey ciphertext = do
+openSeal :: X25519PublicKey -> X25519SecretKey -> BS.ByteString -> IO (Maybe BS.ByteString)
+openSeal (X25519PublicKey publicKey) (X25519SecretKey secretKey) ciphertext = do
   ensureSodium
   ensureLength "X25519 public key" 32 publicKey
   ensureLength "X25519 secret key" 32 secretKey
@@ -165,9 +247,9 @@ openSeal publicKey secretKey ciphertext = do
           pure (if ok then Just result else Nothing)
 
 aeadEncrypt
-  :: BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString
+  :: AeadKey -> AeadNonce -> AssociatedData -> BS.ByteString
   -> IO BS.ByteString
-aeadEncrypt key nonce associatedData plaintext = do
+aeadEncrypt (AeadKey key) (AeadNonce nonce) (AssociatedData associatedData) plaintext = do
   ensureLength "XChaCha20-Poly1305 key" 32 key
   ensureLength "XChaCha20-Poly1305 nonce" 24 nonce
   withBytes key $ \keyPtr _ -> withBytes nonce $ \noncePtr _ ->
@@ -183,9 +265,9 @@ aeadEncrypt key nonce associatedData plaintext = do
           pure ciphertext
 
 aeadDecrypt
-  :: BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString
+  :: AeadKey -> AeadNonce -> AssociatedData -> BS.ByteString
   -> IO (Maybe BS.ByteString)
-aeadDecrypt key nonce associatedData ciphertext = do
+aeadDecrypt (AeadKey key) (AeadNonce nonce) (AssociatedData associatedData) ciphertext = do
   ensureSodium
   ensureLength "XChaCha20-Poly1305 key" 32 key
   ensureLength "XChaCha20-Poly1305 nonce" 24 nonce

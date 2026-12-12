@@ -1,8 +1,34 @@
 module Gremlin.Trust
-  ( TrustMember (..)
-  , RepositoryProtocol (..)
-  , TrustState (..)
-  , TrustContext (..)
+  ( TrustMember
+  , trustMemberFingerprint
+  , trustMemberPublicKey
+  , trustMemberRole
+  , RepositoryProtocol
+  , protocolGeneration
+  , protocolMinimumReader
+  , protocolMinimumWriter
+  , protocolRequiredFeatures
+  , TrustState
+  , trustStateId
+  , trustStateRepository
+  , trustStateParents
+  , trustStateEpoch
+  , trustStateVisibility
+  , trustStateRolesEnabled
+  , trustStateMembers
+  , trustStateEnvelopes
+  , trustStateDataFrontier
+  , trustStateProtocol
+  , trustStateSigner
+  , TrustContext
+  , trustContextState
+  , trustContextStates
+  , trustContextEpochIds
+  , TrustVerificationView
+  , trustVerificationView
+  , trustViewState
+  , trustViewStates
+  , ensureViewWriterCompatible
   , initializeTrust
   , loadTrust
   , trustIdentity
@@ -14,7 +40,10 @@ module Gremlin.Trust
   , ensureWriterCompatible
   , deriveDatabaseKey
   , deriveEventKey
+  , deriveAllEventKeys
   , deriveSecretKey
+  , openVerifiedDataEvent
+  , simulateProtocolUpgradeForTest
   ) where
 
 import Control.Monad (foldM, forM_, unless, when)
@@ -32,29 +61,42 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Gremlin.Crypto
-  ( ed25519PublicToX25519
+  ( AeadKey
+  , ed25519PublicToX25519
   , ed25519SecretToX25519
   , hkdfSha256
+  , mkAeadKey
   , openSeal
   , randomBytes
   , sealTo
   )
 import Gremlin.Event
-  ( SignedDocument (..)
+  ( DataEvent
+  , SigningDomain (DomainTrustEvent)
+  , dataEventEpoch
+  , dataEventId
+  , dataEventRepository
   , decodeSignedDocument
   , decodeJsonStrict
   , encodeSignedDocument
+  , openDataEvent
   , rejectUnknownFields
   , signDocument
   , signedDocumentId
+  , signedDocumentValue
   , verifyDocument
   )
 import Gremlin.Identity
-  ( Identity (..)
-  , PublicIdentity (..)
+  ( Identity
+  , PublicIdentity
   , decodeBase64Url
   , encodeBase64Url
-  , loadPublicIdentity
+  , identityPublic
+  , identitySecretKey
+  , parsePublicIdentityText
+  , publicIdentityFingerprint
+  , publicIdentityKey
+  , publicIdentityText
   )
 import Gremlin.Repository
   ( EventNamespace (TrustEvents)
@@ -129,7 +171,35 @@ data TrustContext = TrustContext
   , trustContextEpochSecrets :: !(Map Int BS.ByteString)
   , trustContextStates :: !(Map Text TrustState)
   }
+  deriving stock (Eq)
+
+instance Show TrustContext where
+  show ctx = "TrustContext {trustContextState = " <> show (trustContextState ctx) <>
+    ", trustContextEpochIds = " <> show (trustContextEpochIds ctx) <> "}"
+
+trustContextEpochIds :: TrustContext -> [Int]
+trustContextEpochIds = Map.keys . trustContextEpochSecrets
+
+-- | Read-only, key-free capability view over verified trust history. Passed to
+-- subsystems (such as leases and health analysis) that verify signatures and
+-- membership without needing access to symmetric epoch secrets.
+data TrustVerificationView = TrustVerificationView
+  { trustViewState :: !TrustState
+  , trustViewStates :: !(Map Text TrustState)
+  }
   deriving stock (Eq, Show)
+
+trustVerificationView :: TrustContext -> TrustVerificationView
+trustVerificationView ctx = TrustVerificationView
+  { trustViewState = trustContextState ctx
+  , trustViewStates = trustContextStates ctx
+  }
+
+ensureViewWriterCompatible :: TrustVerificationView -> IO ()
+ensureViewWriterCompatible view = do
+  ensureReaderCompatible (trustViewState view)
+  when (protocolMinimumWriter (trustStateProtocol (trustViewState view)) > currentWriterLevel) $
+    ioError (userError "repository requires a newer Gremlin writer")
 
 data TrustWire = TrustWire
   { wireRepository :: !Text
@@ -248,7 +318,8 @@ loadTrust repo identity = do
     unless (Map.size members == length (wireMembers wire)) $
       ioError (userError "trust event contains duplicate member fingerprints")
     forM_ (Map.elems members) $ \member -> do
-      memberPublic <- loadPublicIdentity (Text.unpack (trustMemberPublicKey member))
+      memberPublic <- parsePublicIdentityText (trustMemberPublicKey member)
+        >>= either (ioError . userError) pure
       unless (publicIdentityFingerprint memberPublic == trustMemberFingerprint member) $
         ioError (userError "trust member fingerprint does not match its public key")
     parentStates <- traverse
@@ -265,8 +336,9 @@ loadTrust repo identity = do
         unless (all sameSigner otherParents) $
           ioError (userError "trust transition parents disagree about the signer identity")
         pure signer
-    signerPublic <- loadPublicIdentity (Text.unpack (trustMemberPublicKey signerMember))
-    signatureValid <- verifyDocument signerPublic "gremlin/trust-event/v2\NUL" document
+    signerPublic <- parsePublicIdentityText (trustMemberPublicKey signerMember)
+      >>= either (ioError . userError) pure
+    signatureValid <- verifyDocument signerPublic DomainTrustEvent document
     unless signatureValid (ioError (userError "invalid trust-event signature"))
     case wireParents wire of
       [] -> do
@@ -373,7 +445,7 @@ writeTransition
   -> Map Int BS.ByteString -> IO TrustContext
 writeTransition repo signer context members envelopes epoch rolesEnabled secrets = do
   let old = trustContextState context
-  frontier <- currentDataFrontier repo
+  frontier <- currentDataFrontier repo context
   state <- writeTrust repo signer TrustWire
     { wireRepository = trustStateRepository old
     , wireParents = [trustStateId old]
@@ -394,7 +466,7 @@ writeTransition repo signer context members envelopes epoch rolesEnabled secrets
 
 writeTrust :: Repository -> Identity -> TrustWire -> IO TrustState
 writeTrust repo identity wire = do
-  document <- signDocument identity "gremlin/trust-event/v2\NUL" (toJSON wire)
+  document <- signDocument identity DomainTrustEvent (toJSON wire)
   eventId <- signedDocumentId document
   _ <- writeEventCommit repo TrustEvents (encodeSignedDocument document)
   pure (stateFromWire eventId wire (Map.fromList
@@ -415,12 +487,37 @@ stateFromWire eventId TrustWire {..} members = TrustState
   , trustStateSigner = wireSigner
   }
 
-currentDataFrontier :: Repository -> IO [Text]
-currentDataFrontier repo = do
+-- | Read and cryptographically verify every current data-ref tip before
+-- signing it into a trust transition's @data_frontier@.
+currentDataFrontier :: Repository -> TrustContext -> IO [Text]
+currentDataFrontier repo context = do
   documents <- readRefDocuments repo "refs/gremlin/data/"
-  traverse (\(_, _, bytes) -> do
-    document <- either (ioError . userError) pure (decodeSignedDocument bytes)
-    signedDocumentId document) documents
+  eventKeys <- deriveAllEventKeys context
+  traverse (\(_, _, bytes) -> dataEventId <$> openVerifiedDataEvent context eventKeys bytes) documents
+
+openVerifiedDataEvent :: TrustContext -> Map Int AeadKey -> BS.ByteString -> IO DataEvent
+openVerifiedDataEvent context eventKeys bytes = do
+  let state = trustContextState context
+  document <- either (ioError . userError) pure (decodeSignedDocument bytes)
+  (actor, trustId) <- either (ioError . userError) pure
+    (AesonTypes.parseEither (withObject "data event" (\value -> (,)
+      <$> value .: "actor" <*> value .: "trust")) (signedDocumentValue document))
+  eventState <- maybe (ioError (userError "data event refers to an unknown trust state")) pure
+    (Map.lookup trustId (trustContextStates context))
+  member <- maybe (ioError (userError ("unknown event actor: " <> Text.unpack actor))) pure
+    (Map.lookup actor (trustStateMembers eventState))
+  public <- parsePublicIdentityText (trustMemberPublicKey member)
+    >>= either (ioError . userError) pure
+  result <- openDataEvent (trustStateVisibility state)
+    (\fingerprint -> if fingerprint == actor then Just public else Nothing)
+    (`Map.lookup` eventKeys)
+    document
+  event <- either (ioError . userError) pure result
+  unless (dataEventRepository event == trustStateRepository state) $
+    ioError (userError "data event belongs to another repository")
+  unless (dataEventEpoch event <= trustStateEpoch eventState) $
+    ioError (userError "data event uses an epoch newer than its trust state")
+  pure event
 
 validateState :: TrustState -> IO ()
 validateState state = do
@@ -456,7 +553,8 @@ wrapBundle members secrets = Map.fromList <$> traverse wrap (Map.elems members)
         | (epoch, secret) <- Map.toAscList secrets]
     ]))
   wrap member = do
-    public <- loadPublicIdentity (Text.unpack (trustMemberPublicKey member))
+    public <- parsePublicIdentityText (trustMemberPublicKey member)
+      >>= either (ioError . userError) pure
     curvePublic <- ed25519PublicToX25519 (publicIdentityKey public)
     envelope <- sealTo curvePublic encoded
     pure (trustMemberFingerprint member, encodeBase64Url envelope)
@@ -548,11 +646,34 @@ validateProtocolTransition old new = do
 deriveDatabaseKey :: TrustContext -> IO BS.ByteString
 deriveDatabaseKey = derivePurpose "gremlin/sqlcipher/v1"
 
-deriveEventKey :: TrustContext -> Int -> IO BS.ByteString
-deriveEventKey context epoch = derivePurposeAt context epoch "gremlin/events/v1"
+deriveEventKey :: TrustContext -> Int -> IO AeadKey
+deriveEventKey context epoch = do
+  bytes <- derivePurposeAt context epoch "gremlin/events/v1"
+  either (ioError . userError) pure (mkAeadKey bytes)
 
-deriveSecretKey :: TrustContext -> Int -> IO BS.ByteString
-deriveSecretKey context epoch = derivePurposeAt context epoch "gremlin/secrets/default/v1"
+deriveAllEventKeys :: TrustContext -> IO (Map Int AeadKey)
+deriveAllEventKeys context =
+  Map.traverseWithKey (\epoch _ -> deriveEventKey context epoch) (trustContextEpochSecrets context)
+
+deriveSecretKey :: TrustContext -> Int -> IO AeadKey
+deriveSecretKey context epoch = do
+  bytes <- derivePurposeAt context epoch "gremlin/secrets/default/v1"
+  either (ioError . userError) pure (mkAeadKey bytes)
+
+-- | Synthetic protocol-floor helper for unit testing protocol-evolution fences
+-- without exposing 'TrustContext' constructors or epoch secrets.
+simulateProtocolUpgradeForTest :: Int -> [Text] -> TrustContext -> TrustContext
+simulateProtocolUpgradeForTest writerLevel frontier context =
+  let base = trustContextState context
+      upgraded = base
+        { trustStateId = "synthetic-protocol-activation"
+        , trustStateProtocol = (trustStateProtocol base) {protocolMinimumWriter = writerLevel}
+        , trustStateDataFrontier = frontier
+        }
+  in context
+       { trustContextState = upgraded
+       , trustContextStates = Map.insert (trustStateId upgraded) upgraded (trustContextStates context)
+       }
 
 derivePurpose :: BS.ByteString -> TrustContext -> IO BS.ByteString
 derivePurpose purpose context = derivePurposeAt context (trustStateEpoch (trustContextState context)) purpose

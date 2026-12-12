@@ -28,7 +28,15 @@ import qualified Data.Text.IO as TextIO
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime,
   getCurrentTime, parseTimeM)
 import Gremlin.Config
-import Gremlin.Crypto (aeadDecrypt, aeadEncrypt, randomBytes, sha256)
+import Gremlin.Crypto
+  ( AssociatedData (..)
+  , aeadDecrypt
+  , aeadEncrypt
+  , aeadNonceBytes
+  , generateAeadNonce
+  , mkAeadNonce
+  , sha256
+  )
 import Gremlin.CLI (gremlinCommand)
 import Gremlin.CLI.Types
 import Gremlin.Database
@@ -237,7 +245,7 @@ dispatchCommand env = \case
   Init public roles -> runInit env public roles
   Status -> withContext env $ \repo identity context database -> do
     events <- ensureProjection repo context database
-    (leases, totalLeaseRefs) <- activeLeasesWithCount repo context
+    (leases, totalLeaseRefs) <- activeLeasesWithCount repo (trustVerificationView context)
     cfg <- loadRepoConfig database
     let bloat = leaseBloatFinding cfg (HealthGraph Map.empty totalLeaseRefs (length leases))
         warnings = maybe [] pure bloat
@@ -264,7 +272,7 @@ dispatchCommand env = \case
     count <- if preCommit
       then ensureProjection repo context database
       else rebuildProjection repo context database
-    (leases, totalLeaseRefs) <- activeLeasesWithCount repo context
+    (leases, totalLeaseRefs) <- activeLeasesWithCount repo (trustVerificationView context)
     cfg <- loadRepoConfig database
     let bloat = leaseBloatFinding cfg (HealthGraph Map.empty totalLeaseRefs (length leases))
         warnings = maybe [] pure bloat
@@ -460,7 +468,7 @@ runDoctorRepair env = withRepositoryLock env $ \repo0 -> do
   governanceRepairs <- repairGovernanceCheckpoint repo context
   daemonRepaired <- repairGremlinDaemonState
   count <- rebuildCacheAtomically repo context
-  _ <- activeLeases repo context
+  _ <- activeLeases repo (trustVerificationView context)
   key <- projectionKey context
   conflicts <- withFileLock (cacheLockPath repo) Shared $ \_ ->
     withDatabase (databasePath repo) key $ \database -> do
@@ -584,20 +592,22 @@ runConfig env command = case command of
       JsonLines -> forM_ entries (emit env . configEntryJson)
       _ -> forM_ entries $ \entry ->
         TextIO.putStrLn $ Text.intercalate "\t"
-          [ configEntryKey entry
+          [ configKeyText (configEntryKey entry)
           , Text.decodeUtf8 (canonicalJson (configEntryValue entry))
           , if configEntryOverridden entry then "overridden" else "default"
           ]
-  ConfigGet key -> withContext env $ \repo _ context database -> do
+  ConfigGet rawKey -> withContext env $ \repo _ context database -> do
     refresh repo context database
-    _ <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
     entries <- loadConfigEntries database
-    entry <- maybe (ioError (userError ("unknown config key: " <> Text.unpack key))) pure
+    entry <- maybe (ioError (userError ("unknown config key: " <> Text.unpack rawKey))) pure
       (find ((== key) . configEntryKey) entries)
     emit env (configEntryJson entry)
-  ConfigSet key rawValue -> withMutationIdentity env $ \repo identity context database -> do
+  ConfigSet rawKey rawValue -> withMutationIdentity env $ \repo identity context database -> do
     authorizeAdmin context identity
-    keyVersion <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    let keyVersion = currentKeyVersion key
+        keyName = configKeyText key
     parsedVal <- either (ioError . userError . Text.unpack) pure (parseConfigCliValue key rawValue)
     currentCfg <- loadRepoConfig database
     _ <- either (ioError . userError . Text.unpack) pure
@@ -606,7 +616,7 @@ runConfig env command = case command of
     now <- timestamp
     _ <- appendAndRefresh (globalAgentId (envOptions env)) repo identity context database (object
       [ "operation" .= ("config.set" :: Text)
-      , "key" .= key
+      , "key" .= keyName
       , "key_version" .= keyVersion
       , "reset" .= False
       , "value" .= parsedVal
@@ -614,14 +624,16 @@ runConfig env command = case command of
       , "updated_at" .= now
       ])
     emit env (object
-      [ "key" .= key
+      [ "key" .= keyName
       , "key_version" .= keyVersion
       , "value" .= parsedVal
       , "overridden" .= True
       ])
-  ConfigUnset key -> withMutationIdentity env $ \repo identity context database -> do
+  ConfigUnset rawKey -> withMutationIdentity env $ \repo identity context database -> do
     authorizeAdmin context identity
-    keyVersion <- either (ioError . userError . Text.unpack) pure (currentKeyVersion key)
+    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    let keyVersion = currentKeyVersion key
+        keyName = configKeyText key
     currentCfg <- loadRepoConfig database
     let defaultVal = configKeyDefaultJson key
     _ <- either (ioError . userError . Text.unpack) pure
@@ -629,7 +641,7 @@ runConfig env command = case command of
     baseRevision <- loadSettingRevision database key
     if isNothing baseRevision
       then emit env (object
-        [ "key" .= key
+        [ "key" .= keyName
         , "key_version" .= keyVersion
         , "value" .= defaultVal
         , "reset" .= True
@@ -639,7 +651,7 @@ runConfig env command = case command of
         now <- timestamp
         _ <- appendAndRefresh (globalAgentId (envOptions env)) repo identity context database (object
           [ "operation" .= ("config.set" :: Text)
-          , "key" .= key
+          , "key" .= keyName
           , "key_version" .= keyVersion
           , "reset" .= True
           , "value" .= Aeson.Null
@@ -647,7 +659,7 @@ runConfig env command = case command of
           , "updated_at" .= now
           ])
         emit env (object
-          [ "key" .= key
+          [ "key" .= keyName
           , "key_version" .= keyVersion
           , "value" .= defaultVal
           , "reset" .= True
@@ -655,7 +667,7 @@ runConfig env command = case command of
           ])
  where
   configEntryJson ConfigEntry {..} = object
-    [ "key" .= configEntryKey
+    [ "key" .= configKeyText configEntryKey
     , "key_version" .= configEntryVersion
     , "value" .= configEntryValue
     , "default" .= configEntryDefault
@@ -673,7 +685,7 @@ runSync env syncCommand = withRepositoryLock env $ \repo0 -> do
         context <- loadTrust repo identity
         validateAnchor repo context
         count <- rebuildCacheAtomically repo context
-        _ <- activeLeases repo context
+        _ <- activeLeases repo (trustVerificationView context)
         advanceGovernanceHead repo context
         writeAnchor repo context
         pure count
@@ -690,12 +702,12 @@ runSync env syncCommand = withRepositoryLock env $ \repo0 -> do
           unless (null localRefspecs) $
             void (gitText temporaryRepo
               (["fetch", "--atomic", repositoryRoot repo0] <> localRefspecs))
-          _ <- syncPullRefs temporaryRepo resolvedRemote
+          _ <- syncPullRefsWith compareLeaseRefDocuments temporaryRepo resolvedRemote
           stagedIdentity <- selectedIdentity options
           stagedContext <- loadTrust temporaryRepo stagedIdentity
           validateAnchor temporaryRepo stagedContext
           void (rebuildCacheAtomically temporaryRepo stagedContext)
-          _ <- activeLeases temporaryRepo stagedContext
+          _ <- activeLeases temporaryRepo (trustVerificationView stagedContext)
           desiredRefs <- listRefTips temporaryRepo "refs/gremlin/"
           stageId <- newEntityId
           let stagePrefix = "refs/gremlin-staging/" <> stageId <> "/"
@@ -814,7 +826,7 @@ runIssue env command = case command of
     anchors <- query database "SELECT path,snippet,predicate FROM issue_anchors WHERE issue_id=? ORDER BY path,snippet" [SqlText identifier]
     resolutions <- query database "SELECT event_id,actor,agent_id,forced,COALESCE(reason,''),failed_anchors,created_at FROM issue_resolutions WHERE issue_id=? ORDER BY created_at,event_id" [SqlText identifier]
     conflicts <- query database "SELECT event_id,operation,COALESCE(expected_revision,''),COALESCE(actual_revision,''),detail FROM conflicts WHERE entity_type='issue' AND entity_id=? ORDER BY event_id" [SqlText identifier]
-    claims <- filter ((== identifier) . leaseIssue) <$> activeLeases repo context
+    claims <- filter ((== identifier) . leaseIssue) <$> activeLeases repo (trustVerificationView context)
     emit env (issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims)
   IssueEdit reference title body bodyFile status force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
@@ -881,7 +893,7 @@ runIssue env command = case command of
         ioError (userError "cannot claim a done or cancelled issue")
       [[SqlText _]] -> pure ()
       _ -> ioError (userError "invalid issue projection")
-    lease <- claimIssue repo context identity agent identifier duration
+    lease <- claimIssue repo (trustVerificationView context) identity agent identifier duration
     emit env (leaseJson lease)
   IssueRelease reference force -> withLockedContext env $ \repo identity context database -> do
     let options = envOptions env
@@ -892,7 +904,7 @@ runIssue env command = case command of
     let fingerprint = publicIdentityFingerprint (identityPublic identity)
     warnings <- evaluatePendingHealth cfg repo context database force
       (virtReleaseClaim identifier fingerprint agent)
-    lease <- releaseIssue repo context identity agent identifier
+    lease <- releaseIssue repo (trustVerificationView context) identity agent identifier
     emitWithWarnings env (leaseJson lease) warnings
   IssueTag add reference tags force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
@@ -1003,7 +1015,7 @@ runIssue env command = case command of
       _ -> ioError (userError "invalid issue projection")
     unless (status `elem` ["done", "cancelled"]) $
       ioError (userError "an issue cannot be removed unless it is done or cancelled")
-    leases <- activeLeases repo context
+    leases <- activeLeases repo (trustVerificationView context)
     when (any ((== identifier) . leaseIssue) leases) $
       ioError (userError "a claimed issue cannot be removed; release its claim first")
     cfg <- loadRepoConfig database
@@ -1036,7 +1048,7 @@ runIssue env command = case command of
   IssueHealth tagFilterValue minSeverity archives checkMode -> withContext env $ \repo _ context database -> do
     refresh repo context database
     cfg <- loadRepoConfig database
-    graph <- loadHealthGraph repo context database
+    graph <- loadHealthGraph repo (trustVerificationView context) database
     let includeArchived = archives /= ExcludeArchived
         fullReport = analyzeHealthFiltered cfg (combinedTagExpression tagFilterValue) includeArchived True graph
         displayReport = filterReportBySeverity minSeverity fullReport
@@ -1051,7 +1063,7 @@ runIssue env command = case command of
     refresh repo context database
     identifier <- resolveAnyIssue database reference
     cfg <- loadRepoConfig database
-    (leases, totalRefs) <- activeLeasesWithCount repo context
+    (leases, totalRefs) <- activeLeasesWithCount repo (trustVerificationView context)
     graph <- loadHealthGraphWithLeases database leases totalRefs
     report <- maybe (ioError (userError ("unknown issue: " <> Text.unpack identifier))) pure
       (explainWhy cfg graph identifier)
@@ -1098,7 +1110,7 @@ runIssueArchive env archive references status before dryRun =
         | currentStatus `elem` ["done", "cancelled"] -> pure ()
         | otherwise -> ioError (userError "an issue cannot be archived unless it is done or cancelled")
       _ -> ioError (userError "invalid issue archive projection")
-    leases <- activeLeases repo context
+    leases <- activeLeases repo (trustVerificationView context)
     let claimed = [identifier | identifier <- identifiers,
           any ((== identifier) . leaseIssue) leases]
     when (archive && not (null claimed)) $ ioError (userError
@@ -1480,13 +1492,13 @@ runSecret env command = case command of
     plaintext <- Text.encodeUtf8 <$> readRequiredContent value file
     let state = trustContextState context
         epoch = trustStateEpoch state
-        associated = Text.encodeUtf8 (trustStateRepository state <> "\NUL" <> name)
-    nonce <- randomBytes 24
+        associated = AssociatedData (Text.encodeUtf8 (trustStateRepository state <> "\NUL" <> name))
+    nonce <- generateAeadNonce
     key <- deriveSecretKey context epoch
     ciphertext <- aeadEncrypt key nonce associated plaintext
     _ <- appendAndRefresh (globalAgentId options) repo identity context database (object
       ["operation" .= ("secret.set" :: Text), "name" .= name, "description" .= description,
-       "epoch" .= epoch, "nonce" .= encodeBase64Url nonce, "ciphertext" .= encodeBase64Url ciphertext,
+       "epoch" .= epoch, "nonce" .= encodeBase64Url (aeadNonceBytes nonce), "ciphertext" .= encodeBase64Url ciphertext,
        "cipher_suite" .= ("xchacha20-poly1305-ietf-v1" :: Text)])
     emit env (object ["name" .= name, "set" .= True])
   SecretGet name -> withContext env $ \repo _ context database -> do
@@ -1496,10 +1508,10 @@ runSecret env command = case command of
     rows <- query database "SELECT epoch,nonce,ciphertext FROM secrets WHERE name=?" [SqlText name]
     case rows of
       [[SqlInteger epoch, SqlText nonceText, SqlText ciphertextText]] -> do
-        nonce <- either (ioError . userError) pure (decodeBase64Url nonceText)
+        nonce <- either (ioError . userError) pure (decodeBase64Url nonceText >>= mkAeadNonce)
         ciphertext <- either (ioError . userError) pure (decodeBase64Url ciphertextText)
         key <- deriveSecretKey context (fromIntegral epoch)
-        let associated = Text.encodeUtf8 (trustStateRepository (trustContextState context) <> "\NUL" <> name)
+        let associated = AssociatedData (Text.encodeUtf8 (trustStateRepository (trustContextState context) <> "\NUL" <> name))
         plaintext <- aeadDecrypt key nonce associated ciphertext >>= maybe
           (ioError (userError "secret authentication failed")) pure
         BS.putStr plaintext
@@ -1807,7 +1819,7 @@ runBackup env backup = case backup of
         context <- loadTrust lockedRepo identity
         validateAnchor lockedRepo context
         void (rebuildCacheAtomically lockedRepo context)
-        _ <- activeLeases lockedRepo context
+        _ <- activeLeases lockedRepo (trustVerificationView context)
         void (ensureLocalReplica lockedRepo)
         advanceGovernanceHead lockedRepo context
         writeAnchor lockedRepo context) `onException` rollback
@@ -1831,7 +1843,7 @@ verifyBackup options path = do
     identity <- selectedIdentity options
     context <- loadTrust temporaryRepo identity
     count <- rebuildCacheAtomically temporaryRepo context
-    leases <- activeLeases temporaryRepo context
+    leases <- activeLeases temporaryRepo (trustVerificationView context)
     pure (object
       [ "verified" .= path
       , "refs" .= length refs
@@ -2185,7 +2197,7 @@ listIssues database status tagFilterValue archives readyOnly claimed limit = que
 
 readyIssues :: Repository -> TrustContext -> Database -> TagFilter -> Maybe Int -> IO [[SqlValue]]
 readyIssues repo context database tagFilterValue limit = do
-  claimed <- map leaseIssue <$> activeLeases repo context
+  claimed <- map leaseIssue <$> activeLeases repo (trustVerificationView context)
   listIssues database (Just "ready") tagFilterValue ExcludeArchived True claimed limit
 
 evaluatePendingHealth
@@ -2199,7 +2211,7 @@ evaluatePendingHealth
 evaluatePendingHealth cfg repo context database force transform = case configOnMutation cfg of
   HealthOff -> pure []
   mode -> do
-    graphBefore <- loadHealthGraph repo context database
+    graphBefore <- loadHealthGraph repo (trustVerificationView context) database
     let graphAfter = transform graphBefore
         beforeRep = analyzeHealthFiltered cfg Nothing False False graphBefore
         afterRep = analyzeHealthFiltered cfg Nothing False False graphAfter
@@ -2217,7 +2229,7 @@ loadBulkIssueMetadata
 loadBulkIssueMetadata repo context database = do
   tagRows <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY issue_id,tag" []
   relRows <- query database "SELECT source_id,kind,target_id FROM issue_relations ORDER BY source_id,kind,target_id" []
-  (leases, totalRefs) <- activeLeasesWithCount repo context
+  (leases, totalRefs) <- activeLeasesWithCount repo (trustVerificationView context)
   graph <- loadHealthGraphWithLeases database leases totalRefs
   let tagsByIssue = Map.fromListWith (<>) [(iid, [tag]) | [SqlText iid, SqlText tag] <- tagRows]
       outgoingByIssue = Map.fromListWith (<>)
@@ -2662,13 +2674,14 @@ renewOwnClaim options repo context identity identifier = do
   case globalAgentId options of
     Nothing -> pure Nothing
     Just agent -> do
-      leases <- activeLeases repo context
+      let view = trustVerificationView context
+      leases <- activeLeases repo view
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
           held = find (\lease -> leaseIssue lease == identifier &&
             leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
       case held of
-        Just lease | claimState leases lease /= "contested-loser" ->
-          Just <$> claimIssue repo context identity agent identifier 7200
+        Just lease | claimState leases lease /= ClaimContestedLoser ->
+          Just <$> claimIssue repo view identity agent identifier 7200
         _ -> pure Nothing
 
 releaseOwnClaim :: GlobalOptions -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
@@ -2676,11 +2689,12 @@ releaseOwnClaim options repo context identity identifier = do
   case globalAgentId options of
     Nothing -> pure Nothing
     Just agent -> do
-      leases <- activeLeases repo context
+      let view = trustVerificationView context
+      leases <- activeLeases repo view
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
           held = any (\lease -> leaseIssue lease == identifier &&
             leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
-      if held then Just <$> releaseIssue repo context identity agent identifier else pure Nothing
+      if held then Just <$> releaseIssue repo view identity agent identifier else pure Nothing
 
 timestamp :: IO Text
 timestamp = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
@@ -2698,7 +2712,7 @@ leaseJsonWith leases lease = object $
   , "expires_at" .= renderUtc (leaseExpiresAt lease)
   , "counter" .= leaseCounter lease
   , "released" .= leaseReleased lease
-  ] <> if null leases then [] else ["state" .= claimState leases lease]
+  ] <> if null leases then [] else ["state" .= claimStateText (claimState leases lease)]
  where
   renderUtc = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"
 

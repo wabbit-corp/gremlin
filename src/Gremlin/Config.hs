@@ -1,9 +1,20 @@
 module Gremlin.Config
-  ( RepoConfig (..)
-  , ConfigEntry (..)
-  , defaultRepoConfig
+  ( ConfigKey (..)
+  , configKeyText
+  , parseConfigKey
   , allConfigKeys
   , currentKeyVersion
+  , RepoConfig
+  , configMessageFormat
+  , configDecisionTag
+  , configUserWaitStatus
+  , configOnMutation
+  , configLeaseRefWarningThreshold
+  , configRelationAliases
+  , configAliasesFor
+  , configReviewsEnabled
+  , ConfigEntry (..)
+  , defaultRepoConfig
   , parseConfigCliValue
   , validateConfigEventValue
   , validateConfigCombination
@@ -24,6 +35,8 @@ import Control.Monad (foldM, unless)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AesonTypes
+import Data.List (find)
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -33,28 +46,96 @@ import Gremlin.Database (Database, SqlValue (..), query)
 import Gremlin.Event (decodeJsonStrict)
 import Gremlin.Types
   ( HealthOnMutation (..)
+  , IssueStatus (..)
   , MessageFormat (..)
   , RelationKind (..)
+  , allRelationKinds
+  , isUserWaitIssueStatus
+  , issueStatusText
+  , parseIssueStatus
   )
 import Text.Read (readMaybe)
+
+data ConfigKey
+  = CfgMessageFormat
+  | CfgDecisionTag
+  | CfgUserWaitStatus
+  | CfgOnMutation
+  | CfgLeaseRefWarningThreshold
+  | CfgRelationAliases !RelationKind
+  | CfgReviewsEnabled
+  deriving stock (Eq, Ord, Show)
+
+allConfigKeys :: [ConfigKey]
+allConfigKeys =
+  [ CfgMessageFormat
+  , CfgDecisionTag
+  , CfgUserWaitStatus
+  , CfgOnMutation
+  , CfgLeaseRefWarningThreshold
+  , CfgRelationAliases DependsOn
+  , CfgRelationAliases Blocks
+  , CfgRelationAliases DuplicateOf
+  , CfgRelationAliases RelatedTo
+  , CfgRelationAliases References
+  , CfgReviewsEnabled
+  ]
+
+configKeyText :: ConfigKey -> Text
+configKeyText = \case
+  CfgMessageFormat -> "output.message_format"
+  CfgDecisionTag -> "health.decision_tag"
+  CfgUserWaitStatus -> "health.user_wait_status"
+  CfgOnMutation -> "health.on_mutation"
+  CfgLeaseRefWarningThreshold -> "health.lease_ref_warning_threshold"
+  CfgRelationAliases DependsOn -> "relations.depends_on_aliases"
+  CfgRelationAliases Blocks -> "relations.blocks_aliases"
+  CfgRelationAliases DuplicateOf -> "relations.duplicate_of_aliases"
+  CfgRelationAliases RelatedTo -> "relations.related_to_aliases"
+  CfgRelationAliases References -> "relations.references_aliases"
+  CfgReviewsEnabled -> "reviews.enabled"
+
+parseConfigKey :: Text -> Either Text ConfigKey
+parseConfigKey raw = case raw of
+  "output.message_format" -> Right CfgMessageFormat
+  "health.decision_tag" -> Right CfgDecisionTag
+  "health.user_wait_status" -> Right CfgUserWaitStatus
+  "health.on_mutation" -> Right CfgOnMutation
+  "health.lease_ref_warning_threshold" -> Right CfgLeaseRefWarningThreshold
+  "relations.depends_on_aliases" -> Right (CfgRelationAliases DependsOn)
+  "relations.blocks_aliases" -> Right (CfgRelationAliases Blocks)
+  "relations.duplicate_of_aliases" -> Right (CfgRelationAliases DuplicateOf)
+  "relations.related_to_aliases" -> Right (CfgRelationAliases RelatedTo)
+  "relations.references_aliases" -> Right (CfgRelationAliases References)
+  "reviews.enabled" -> Right CfgReviewsEnabled
+  _ -> Left ("unknown config key: " <> raw)
+
+currentKeyVersion :: ConfigKey -> Int
+currentKeyVersion = \case
+  CfgMessageFormat -> 1
+  CfgDecisionTag -> 1
+  CfgUserWaitStatus -> 1
+  CfgOnMutation -> 1
+  CfgLeaseRefWarningThreshold -> 1
+  CfgRelationAliases _ -> 1
+  CfgReviewsEnabled -> 1
 
 data RepoConfig = RepoConfig
   { configMessageFormat :: !MessageFormat
   , configDecisionTag :: !(Maybe Text)
-  , configUserWaitStatus :: !Text
+  , configUserWaitStatus :: !IssueStatus
   , configOnMutation :: !HealthOnMutation
   , configLeaseRefWarningThreshold :: !Int
-  , configDependsOnAliases :: ![Text]
-  , configBlocksAliases :: ![Text]
-  , configDuplicateOfAliases :: ![Text]
-  , configRelatedToAliases :: ![Text]
-  , configReferencesAliases :: ![Text]
+  , configRelationAliases :: !(Map RelationKind [Text])
   , configReviewsEnabled :: !Bool
   }
   deriving stock (Eq, Show)
 
+configAliasesFor :: RepoConfig -> RelationKind -> [Text]
+configAliasesFor cfg kind = Map.findWithDefault [] kind (configRelationAliases cfg)
+
 data ConfigEntry = ConfigEntry
-  { configEntryKey :: !Text
+  { configEntryKey :: !ConfigKey
   , configEntryVersion :: !Int
   , configEntryValue :: !Value
   , configEntryDefault :: !Value
@@ -67,36 +148,18 @@ defaultRepoConfig :: RepoConfig
 defaultRepoConfig = RepoConfig
   { configMessageFormat = Human
   , configDecisionTag = Just "decision"
-  , configUserWaitStatus = "blocked"
+  , configUserWaitStatus = StatusBlocked
   , configOnMutation = HealthWarn
   , configLeaseRefWarningThreshold = 500
-  , configDependsOnAliases = ["depends-on", "blocked-by", "depends_on", "blocked_by"]
-  , configBlocksAliases = ["blocks"]
-  , configDuplicateOfAliases = ["duplicate-of", "duplicate_of"]
-  , configRelatedToAliases = ["related-to", "related_to"]
-  , configReferencesAliases = ["references"]
+  , configRelationAliases = Map.fromList
+      [ (DependsOn, ["depends-on", "blocked-by", "depends_on", "blocked_by"])
+      , (Blocks, ["blocks"])
+      , (DuplicateOf, ["duplicate-of", "duplicate_of"])
+      , (RelatedTo, ["related-to", "related_to"])
+      , (References, ["references"])
+      ]
   , configReviewsEnabled = False
   }
-
-allConfigKeys :: [Text]
-allConfigKeys =
-  [ "output.message_format"
-  , "health.decision_tag"
-  , "health.user_wait_status"
-  , "health.on_mutation"
-  , "health.lease_ref_warning_threshold"
-  , "relations.depends_on_aliases"
-  , "relations.blocks_aliases"
-  , "relations.duplicate_of_aliases"
-  , "relations.related_to_aliases"
-  , "relations.references_aliases"
-  , "reviews.enabled"
-  ]
-
-currentKeyVersion :: Text -> Either Text Int
-currentKeyVersion key
-  | key `elem` allConfigKeys = Right 1
-  | otherwise = Left ("unknown config key: " <> key)
 
 messageFormatText :: MessageFormat -> Text
 messageFormatText Human = "human"
@@ -124,124 +187,113 @@ parseOnMutationText raw = case Text.toLower (Text.strip raw) of
   "refuse" -> Right HealthRefuse
   _ -> Left "health.on_mutation must be warn, off, or refuse"
 
-parseConfigCliValue :: Text -> Text -> Either Text Value
+parseConfigCliValue :: ConfigKey -> Text -> Either Text Value
 parseConfigCliValue key raw = case key of
-  "output.message_format" ->
+  CfgMessageFormat ->
     Aeson.toJSON . messageFormatText <$> parseMessageFormatText raw
-  "health.decision_tag" ->
+  CfgDecisionTag ->
     let trimmed = Text.toLower (Text.strip raw)
     in if trimmed `elem` ["none", "null", ""]
          then Right Null
          else Right (String trimmed)
-  "health.user_wait_status" ->
-    validateUserWaitStatus (Text.toLower (Text.strip raw)) >>= Right . String
-  "health.on_mutation" ->
+  CfgUserWaitStatus ->
+    String . issueStatusText <$> validateUserWaitStatus (Text.toLower (Text.strip raw))
+  CfgOnMutation ->
     Aeson.toJSON . onMutationText <$> parseOnMutationText raw
-  "health.lease_ref_warning_threshold" ->
+  CfgLeaseRefWarningThreshold ->
     case readMaybe (Text.unpack (Text.strip raw)) :: Maybe Int of
       Just value | value >= 0 -> Right (Aeson.toJSON value)
       _ -> Left "health.lease_ref_warning_threshold must be a non-negative integer"
-  "reviews.enabled" ->
+  CfgRelationAliases _ ->
+    Aeson.toJSON <$> parseAliasListCli (configKeyText key) raw
+  CfgReviewsEnabled ->
     Aeson.toJSON <$> parseBoolCli raw
-  aliasKey | aliasKey `elem` relationAliasKeys ->
-    Aeson.toJSON <$> parseAliasListCli aliasKey raw
-  _ -> Left ("unknown config key: " <> key)
 
 parseAliasListCli :: Text -> Text -> Either Text [Text]
-parseAliasListCli key raw = do
+parseAliasListCli keyName raw = do
   let stripped = Text.strip raw
   items <- if "[" `Text.isPrefixOf` stripped
     then case decodeJsonStrict (TextEncoding.encodeUtf8 stripped) :: Either String [Text] of
       Right parsed -> Right parsed
-      Left err -> Left (key <> " must be a JSON string array or comma-separated list: " <> Text.pack err)
+      Left err -> Left (keyName <> " must be a JSON string array or comma-separated list: " <> Text.pack err)
     else Right (Text.splitOn "," stripped)
-  validateAliasList key items
+  validateAliasList keyName items
 
-validateConfigEventValue :: Text -> Int -> Value -> Either Text Value
-validateConfigEventValue key version value = case (key, version) of
-  ("output.message_format", 1) -> do
-    raw <- expectText key value
-    fmt <- parseMessageFormatText raw
-    Right (String (messageFormatText fmt))
-  ("health.decision_tag", 1) -> case value of
-    Null -> Right Null
-    String raw ->
-      let normalized = Text.toLower (Text.strip raw)
-      in if Text.null normalized
-           then Left "health.decision_tag must be a non-empty tag name or null"
-           else Right (String normalized)
-    _ -> Left "health.decision_tag must be a string or null"
-  ("health.user_wait_status", 1) -> do
-    raw <- expectText key value
-    String <$> validateUserWaitStatus (Text.toLower (Text.strip raw))
-  ("health.on_mutation", 1) -> do
-    raw <- expectText key value
-    mode <- parseOnMutationText raw
-    Right (String (onMutationText mode))
-  ("health.lease_ref_warning_threshold", 1) -> do
-    number <- expectInt key value
-    if number >= 0
-      then Right (Aeson.toJSON number)
-      else Left "health.lease_ref_warning_threshold must be a non-negative integer"
-  ("reviews.enabled", 1) ->
-    Aeson.toJSON <$> expectBool key value
-  (aliasKey, 1) | aliasKey `elem` relationAliasKeys -> do
-    items <- expectTextList aliasKey value
-    Aeson.toJSON <$> validateAliasList aliasKey items
-  _ -> Left ("config key '" <> key <> "' (version " <> Text.pack (show version) <>
-    ") requires a newer version of Gremlin")
+validateConfigEventValue :: ConfigKey -> Int -> Value -> Either Text Value
+validateConfigEventValue key version value
+  | version /= currentKeyVersion key =
+      Left ("config key '" <> configKeyText key <> "' (version " <> Text.pack (show version) <>
+        ") requires a newer version of Gremlin")
+  | otherwise = case key of
+      CfgMessageFormat -> do
+        raw <- expectText keyName value
+        fmt <- parseMessageFormatText raw
+        Right (String (messageFormatText fmt))
+      CfgDecisionTag -> case value of
+        Null -> Right Null
+        String raw ->
+          let normalized = Text.toLower (Text.strip raw)
+          in if Text.null normalized
+               then Left "health.decision_tag must be a non-empty tag name or null"
+               else Right (String normalized)
+        _ -> Left "health.decision_tag must be a string or null"
+      CfgUserWaitStatus -> do
+        raw <- expectText keyName value
+        String . issueStatusText <$> validateUserWaitStatus (Text.toLower (Text.strip raw))
+      CfgOnMutation -> do
+        raw <- expectText keyName value
+        mode <- parseOnMutationText raw
+        Right (String (onMutationText mode))
+      CfgLeaseRefWarningThreshold -> do
+        number <- expectInt keyName value
+        if number >= 0
+          then Right (Aeson.toJSON number)
+          else Left "health.lease_ref_warning_threshold must be a non-negative integer"
+      CfgRelationAliases _ -> do
+        items <- expectTextList keyName value
+        Aeson.toJSON <$> validateAliasList keyName items
+      CfgReviewsEnabled ->
+        Aeson.toJSON <$> expectBool keyName value
+ where
+  keyName = configKeyText key
 
-applyConfigSetting :: Text -> Int -> Value -> RepoConfig -> Either Text RepoConfig
+applyConfigSetting :: ConfigKey -> Int -> Value -> RepoConfig -> Either Text RepoConfig
 applyConfigSetting key version value cfg = do
   normalized <- validateConfigEventValue key version value
-  case (key, version) of
-    ("output.message_format", 1) -> do
-      raw <- expectText key normalized
+  case key of
+    CfgMessageFormat -> do
+      raw <- expectText keyName normalized
       fmt <- parseMessageFormatText raw
       Right cfg {configMessageFormat = fmt}
-    ("health.decision_tag", 1) -> case normalized of
+    CfgDecisionTag -> case normalized of
       Null -> Right cfg {configDecisionTag = Nothing}
       String tag -> Right cfg {configDecisionTag = Just tag}
       _ -> Left "invalid health.decision_tag"
-    ("health.user_wait_status", 1) -> do
-      raw <- expectText key normalized
-      Right cfg {configUserWaitStatus = raw}
-    ("health.on_mutation", 1) -> do
-      raw <- expectText key normalized
+    CfgUserWaitStatus -> do
+      raw <- expectText keyName normalized
+      status <- validateUserWaitStatus raw
+      Right cfg {configUserWaitStatus = status}
+    CfgOnMutation -> do
+      raw <- expectText keyName normalized
       mode <- parseOnMutationText raw
       Right cfg {configOnMutation = mode}
-    ("health.lease_ref_warning_threshold", 1) -> do
-      number <- expectInt key normalized
+    CfgLeaseRefWarningThreshold -> do
+      number <- expectInt keyName normalized
       Right cfg {configLeaseRefWarningThreshold = number}
-    ("relations.depends_on_aliases", 1) -> do
-      items <- expectTextList key normalized
-      Right cfg {configDependsOnAliases = items}
-    ("relations.blocks_aliases", 1) -> do
-      items <- expectTextList key normalized
-      Right cfg {configBlocksAliases = items}
-    ("relations.duplicate_of_aliases", 1) -> do
-      items <- expectTextList key normalized
-      Right cfg {configDuplicateOfAliases = items}
-    ("relations.related_to_aliases", 1) -> do
-      items <- expectTextList key normalized
-      Right cfg {configRelatedToAliases = items}
-    ("relations.references_aliases", 1) -> do
-      items <- expectTextList key normalized
-      Right cfg {configReferencesAliases = items}
-    ("reviews.enabled", 1) -> do
-      enabled <- expectBool key normalized
+    CfgRelationAliases kind -> do
+      items <- expectTextList keyName normalized
+      Right cfg {configRelationAliases = Map.insert kind items (configRelationAliases cfg)}
+    CfgReviewsEnabled -> do
+      enabled <- expectBool keyName normalized
       Right cfg {configReviewsEnabled = enabled}
-    _ -> Left ("config key '" <> key <> "' (version " <> Text.pack (show version) <>
-      ") requires a newer version of Gremlin")
+ where
+  keyName = configKeyText key
 
 validateConfigCombination :: RepoConfig -> Either Text ()
 validateConfigCombination cfg = do
   let groups =
-        [ ("relations.depends_on_aliases", configDependsOnAliases cfg)
-        , ("relations.blocks_aliases", configBlocksAliases cfg)
-        , ("relations.duplicate_of_aliases", configDuplicateOfAliases cfg)
-        , ("relations.related_to_aliases", configRelatedToAliases cfg)
-        , ("relations.references_aliases", configReferencesAliases cfg)
+        [ (configKeyText (CfgRelationAliases kind), configAliasesFor cfg kind)
+        | kind <- allRelationKinds
         ]
       checkGroup seen (groupName, aliases) = foldM (insertOne groupName) seen aliases
       insertOne groupName seen alias = case Map.lookup alias seen of
@@ -257,33 +309,32 @@ loadRepoConfig database = do
   cfg <- foldM applyRow defaultRepoConfig rows
   either (ioError . userError . Text.unpack) (const (pure cfg)) (validateConfigCombination cfg)
  where
-  applyRow cfg [SqlText key, SqlInteger version, SqlText encoded] = do
+  applyRow cfg [SqlText rawKey, SqlInteger version, SqlText encoded] = do
+    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
     val <- either (ioError . userError) pure
       (decodeJsonStrict (TextEncoding.encodeUtf8 encoded) :: Either String Value)
     either (ioError . userError . Text.unpack) pure
       (applyConfigSetting key (fromIntegral version) val cfg)
   applyRow _ _ = ioError (userError "invalid settings projection")
 
-loadSettingRevision :: Database -> Text -> IO (Maybe Text)
+loadSettingRevision :: Database -> ConfigKey -> IO (Maybe Text)
 loadSettingRevision database key = do
-  rows <- query database "SELECT revision FROM settings WHERE key=?" [SqlText key]
+  rows <- query database "SELECT revision FROM settings WHERE key=?" [SqlText (configKeyText key)]
   case rows of
     [] -> pure Nothing
     [[SqlText revision]] -> pure (Just revision)
-    _ -> ioError (userError ("invalid settings projection for key: " <> Text.unpack key))
+    _ -> ioError (userError ("invalid settings projection for key: " <> Text.unpack (configKeyText key)))
 
 loadConfigEntries :: Database -> IO [ConfigEntry]
 loadConfigEntries database = do
   cfg <- loadRepoConfig database
   rows <- query database "SELECT key,key_version,updated_at FROM settings" []
-  let overrides = Map.fromList
-        [(key, (fromIntegral version, updatedAt))
-        | [SqlText key, SqlInteger version, SqlText updatedAt] <- rows
-        ]
+  parsed <- traverse parseRow rows
+  let overrides = Map.fromList parsed
   pure
     [ ConfigEntry
         { configEntryKey = key
-        , configEntryVersion = maybe 1 fst (Map.lookup key overrides)
+        , configEntryVersion = maybe (currentKeyVersion key) fst (Map.lookup key overrides)
         , configEntryValue = configKeyEffectiveJson cfg key
         , configEntryDefault = configKeyDefaultJson key
         , configEntryOverridden = Map.member key overrides
@@ -291,65 +342,48 @@ loadConfigEntries database = do
         }
     | key <- allConfigKeys
     ]
+ where
+  parseRow [SqlText rawKey, SqlInteger version, SqlText updatedAt] = do
+    key <- either (ioError . userError . Text.unpack) pure (parseConfigKey rawKey)
+    pure (key, (fromIntegral version, updatedAt))
+  parseRow _ = ioError (userError "invalid settings projection")
 
 resolveRelationKind :: RepoConfig -> Text -> Either Text RelationKind
 resolveRelationKind cfg raw =
   let token = Text.toLower (Text.strip raw)
-  in if token `elem` configDependsOnAliases cfg then Right DependsOn
-     else if token `elem` configBlocksAliases cfg then Right Blocks
-     else if token `elem` configDuplicateOfAliases cfg then Right DuplicateOf
-     else if token `elem` configRelatedToAliases cfg then Right RelatedTo
-     else if token `elem` configReferencesAliases cfg then Right References
-     else Left ("unsupported relation kind '" <> raw <> "'; accepted values: " <>
-       Text.intercalate ", " (allConfiguredAliases cfg))
+  in case find (\kind -> token `elem` configAliasesFor cfg kind) allRelationKinds of
+       Just kind -> Right kind
+       Nothing -> Left ("unsupported relation kind '" <> raw <> "'; accepted values: " <>
+         Text.intercalate ", " (allConfiguredAliases cfg))
 
 allConfiguredAliases :: RepoConfig -> [Text]
 allConfiguredAliases cfg =
-  configBlocksAliases cfg
-    <> configDependsOnAliases cfg
-    <> configDuplicateOfAliases cfg
-    <> configRelatedToAliases cfg
-    <> configReferencesAliases cfg
+  concatMap (configAliasesFor cfg) [Blocks, DependsOn, DuplicateOf, RelatedTo, References]
 
-configKeyDefaultJson :: Text -> Value
+configKeyDefaultJson :: ConfigKey -> Value
 configKeyDefaultJson = configKeyEffectiveJson defaultRepoConfig
 
-configKeyEffectiveJson :: RepoConfig -> Text -> Value
+configKeyEffectiveJson :: RepoConfig -> ConfigKey -> Value
 configKeyEffectiveJson cfg = \case
-  "output.message_format" -> Aeson.toJSON (messageFormatText (configMessageFormat cfg))
-  "health.decision_tag" -> maybe Null String (configDecisionTag cfg)
-  "health.user_wait_status" -> String (configUserWaitStatus cfg)
-  "health.on_mutation" -> Aeson.toJSON (onMutationText (configOnMutation cfg))
-  "health.lease_ref_warning_threshold" -> Aeson.toJSON (configLeaseRefWarningThreshold cfg)
-  "relations.depends_on_aliases" -> Aeson.toJSON (configDependsOnAliases cfg)
-  "relations.blocks_aliases" -> Aeson.toJSON (configBlocksAliases cfg)
-  "relations.duplicate_of_aliases" -> Aeson.toJSON (configDuplicateOfAliases cfg)
-  "relations.related_to_aliases" -> Aeson.toJSON (configRelatedToAliases cfg)
-  "relations.references_aliases" -> Aeson.toJSON (configReferencesAliases cfg)
-  "reviews.enabled" -> Aeson.toJSON (configReviewsEnabled cfg)
-  _ -> Null
+  CfgMessageFormat -> Aeson.toJSON (messageFormatText (configMessageFormat cfg))
+  CfgDecisionTag -> maybe Null String (configDecisionTag cfg)
+  CfgUserWaitStatus -> String (issueStatusText (configUserWaitStatus cfg))
+  CfgOnMutation -> Aeson.toJSON (onMutationText (configOnMutation cfg))
+  CfgLeaseRefWarningThreshold -> Aeson.toJSON (configLeaseRefWarningThreshold cfg)
+  CfgRelationAliases kind -> Aeson.toJSON (configAliasesFor cfg kind)
+  CfgReviewsEnabled -> Aeson.toJSON (configReviewsEnabled cfg)
 
-relationAliasKeys :: [Text]
-relationAliasKeys =
-  [ "relations.depends_on_aliases"
-  , "relations.blocks_aliases"
-  , "relations.duplicate_of_aliases"
-  , "relations.related_to_aliases"
-  , "relations.references_aliases"
-  , "reviews.enabled"
-  ]
-
-validateUserWaitStatus :: Text -> Either Text Text
-validateUserWaitStatus status
-  | status `elem` ["blocked", "backlog", "ready", "in_progress"] = Right status
-  | otherwise = Left "health.user_wait_status must be blocked, backlog, ready, or in_progress"
+validateUserWaitStatus :: Text -> Either Text IssueStatus
+validateUserWaitStatus raw = case parseIssueStatus raw of
+  Just status | isUserWaitIssueStatus status -> Right status
+  _ -> Left "health.user_wait_status must be blocked, backlog, ready, or in_progress"
 
 validateAliasList :: Text -> [Text] -> Either Text [Text]
-validateAliasList key items = do
+validateAliasList keyName items = do
   let normalized = uniqueTexts (map (Text.toLower . Text.strip) items)
-  unless (not (null normalized)) (Left (key <> " must contain at least one alias"))
-  unless (all (not . Text.null) normalized) (Left (key <> " must not contain empty aliases"))
-  unless (all (not . Text.any (== ' ')) normalized) (Left (key <> " aliases must not contain spaces"))
+  unless (not (null normalized)) (Left (keyName <> " must contain at least one alias"))
+  unless (all (not . Text.null) normalized) (Left (keyName <> " must not contain empty aliases"))
+  unless (all (not . Text.any (== ' ')) normalized) (Left (keyName <> " aliases must not contain spaces"))
   Right normalized
 
 uniqueTexts :: [Text] -> [Text]
@@ -362,17 +396,17 @@ uniqueTexts = go Set.empty
 
 expectText :: Text -> Value -> Either Text Text
 expectText _ (String value) = Right value
-expectText key _ = Left (key <> " must be a string")
+expectText keyName _ = Left (keyName <> " must be a string")
 
 expectInt :: Text -> Value -> Either Text Int
-expectInt key value = case AesonTypes.parseEither Aeson.parseJSON value of
+expectInt keyName value = case AesonTypes.parseEither Aeson.parseJSON value of
   Right number -> Right number
-  Left _ -> Left (key <> " must be an integer")
+  Left _ -> Left (keyName <> " must be an integer")
 
 expectTextList :: Text -> Value -> Either Text [Text]
-expectTextList key value = case AesonTypes.parseEither Aeson.parseJSON value of
+expectTextList keyName value = case AesonTypes.parseEither Aeson.parseJSON value of
   Right items -> Right items
-  Left _ -> Left (key <> " must be an array of strings")
+  Left _ -> Left (keyName <> " must be an array of strings")
 
 parseBoolCli :: Text -> Either Text Bool
 parseBoolCli raw = case Text.toLower (Text.strip raw) of
@@ -388,4 +422,4 @@ parseBoolCli raw = case Text.toLower (Text.strip raw) of
 
 expectBool :: Text -> Value -> Either Text Bool
 expectBool _ (Bool flag) = Right flag
-expectBool key _ = Left (key <> " must be a boolean")
+expectBool keyName _ = Left (keyName <> " must be a boolean")
