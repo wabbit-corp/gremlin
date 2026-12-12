@@ -12,7 +12,6 @@ import Data.Aeson (FromJSON (..), Value, object, withObject, (.:), (.:?), (.!=),
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AesonKey
 import qualified Data.Aeson.KeyMap as AesonKeyMap
-import Data.Aeson.Types (Pair)
 import qualified Data.Aeson.Types as AesonTypes
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
@@ -62,14 +61,17 @@ import Gremlin.Anchors
   , issueAnchorsJson
   )
 import Gremlin.Commands
-  ( HealthRefused (..)
+  ( BatchIssueWrite (..)
+  , BatchRelationWrite (..)
+  , DomainWrite (..)
+  , HealthRefused (..)
   , ReviewTargetInput (..)
-  , appendAndRefreshWithEnv
-  , cmdOpenReview
-  , cmdReopenReview
-  , cmdReplyReview
-  , cmdResolveReview
+  , cmdOpenReviewWithEnv
+  , cmdReopenReviewWithEnv
+  , cmdReplyReviewWithEnv
+  , cmdResolveReviewWithEnv
   , evaluatePendingHealth
+  , executeDomainWrite
   , looksCompound
   , normalizeDocPath
   , normalizeIssueBody
@@ -584,15 +586,8 @@ runConfig env command = case command of
       (applyConfigSetting key keyVersion parsedVal currentCfg >>= validateConfigCombination)
     baseRevision <- loadSettingRevision database key
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId (envOptions env)) repo identity context database (object
-      [ "operation" .= ("config.set" :: Text)
-      , "key" .= keyName
-      , "key_version" .= keyVersion
-      , "reset" .= False
-      , "value" .= parsedVal
-      , "base_revision" .= baseRevision
-      , "updated_at" .= now
-      ])
+    _ <- executeDomainWrite (envHost env) (globalAgentId (envOptions env)) repo identity context database
+      (WriteConfigSet key keyVersion False parsedVal baseRevision now)
     emit env (object
       [ "key" .= keyName
       , "key_version" .= keyVersion
@@ -619,15 +614,8 @@ runConfig env command = case command of
         ])
       else do
         now <- timestamp env
-        _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId (envOptions env)) repo identity context database (object
-          [ "operation" .= ("config.set" :: Text)
-          , "key" .= keyName
-          , "key_version" .= keyVersion
-          , "reset" .= True
-          , "value" .= Aeson.Null
-          , "base_revision" .= baseRevision
-          , "updated_at" .= now
-          ])
+        _ <- executeDomainWrite (envHost env) (globalAgentId (envOptions env)) repo identity context database
+          (WriteConfigSet key keyVersion True Aeson.Null baseRevision now)
         emit env (object
           [ "key" .= keyName
           , "key_version" .= keyVersion
@@ -737,14 +725,8 @@ runIssue env command = case command of
       (virtAddIssue identifier issueTitle initialStatus normalizedTags)
     now <- timestamp env
     state <- repositoryState repo
-    let payloadFields =
-          [ "operation" .= ("issue.add" :: Text), "id" .= identifier, "title" .= issueTitle
-          , "body" .= issueBody, "tags" .= normalizedTags, "anchors" .= issueAnchors issueBody
-          , "created_at" .= now, "repository_state" .= state
-          ] <> if initialStatus == "backlog"
-                 then []
-                 else ["schema" .= (2 :: Int), "status" .= initialStatus]
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object payloadFields)
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueAdd identifier issueTitle issueBody initialStatus normalizedTags (issueAnchors issueBody) now state)
     emitWithWarnings env (object ["id" .= identifier, "title" .= issueTitle, "status" .= initialStatus]) warnings
   IssueBatch path force -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
@@ -757,8 +739,8 @@ runIssue env command = case command of
     identifiers <- traverse (const newEntityId) issues
     let names = [name | BatchIssue name _ _ _ _ <- issues]
         identifierMap = Map.fromList (zip names identifiers)
-    issueOperations <- traverse (batchIssueValue repo now state identifierMap) issues
-    relationOperations <- traverse (batchRelationValue identifierMap) resolvedRelations
+    issueWrites <- traverse (buildBatchIssueWrite repo now state identifierMap) issues
+    relationWrites <- traverse (buildBatchRelationWrite identifierMap) resolvedRelations
     let virtualTransform graph0 =
           let withIssues = foldl' (\g (BatchIssue name title _ mStatus tags) ->
                 case Map.lookup name identifierMap of
@@ -770,9 +752,8 @@ runIssue env command = case command of
                   (Just sId, Just tId, Blocks) -> virtLink True tId sId g
                   _ -> g) withIssues resolvedRelations
     warnings <- evaluatePendingHealth cfg repo context database force virtualTransform
-    let items = issueOperations <> relationOperations
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database
-      (object ["operation" .= ("issue.batch" :: Text), "items" .= items])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueBatch issueWrites relationWrites)
     emitWithWarnings env (object ["created" .= length issues, "relations" .= length relations,
       "issues" .= object [AesonKey.fromText name .= identifier | (name, identifier) <- Map.toList identifierMap]]) warnings
   IssueList status tagFilterValue archives limit sortMode -> withContext env $ \repo _ context database -> do
@@ -817,10 +798,8 @@ runIssue env command = case command of
         (virtSetStatus identifier newStatus False)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("issue.edit" :: Text), "id" .= identifier, "title" .= title,
-       "body" .= changedBody, "anchors" .= fmap issueAnchors changedBody,
-       "status" .= status, "base_revision" .= baseRevision, "updated_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueEdit identifier title changedBody (fmap issueAnchors changedBody) status baseRevision now)
     renewed <- renewOwnClaim env repo context identity identifier
     currentStatus <- query database "SELECT status FROM issues WHERE id=?" [SqlText identifier]
     statusValue <- case currentStatus of
@@ -839,9 +818,8 @@ runIssue env command = case command of
     body <- readRequiredContent bodyOption file
     comment <- newEntityId
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("issue.comment" :: Text), "id" .= identifier,
-       "comment_id" .= comment, "body" .= body, "created_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueComment identifier comment body now)
     renewed <- renewOwnClaim env repo context identity identifier
     emit env (object
       [ "comment_id" .= comment
@@ -889,9 +867,8 @@ runIssue env command = case command of
       (virtTag add identifier normalizedTags)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("issue.tag" :: Text), "id" .= identifier, "base_revision" .= baseRevision,
-       "updated_at" .= now, "add" .= add, "tags" .= normalizedTags])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueTag identifier add normalizedTags baseRevision now)
     renewed <- renewOwnClaim env repo context identity identifier
     emitWithWarnings env (object
       [ "id" .= identifier
@@ -919,9 +896,8 @@ runIssue env command = case command of
       then evaluatePendingHealth cfg repo context database force (virtLink add sourceId normalizedTarget)
       else pure []
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("issue.link" :: Text), "id" .= sourceId, "add" .= add,
-       "kind" .= Text.pack (show normalizedKind), "target" .= normalizedTarget, "updated_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueLink sourceId add normalizedKind normalizedTarget now)
     renewed <- renewOwnClaim env repo context identity sourceId
     emitWithWarnings env (object
       [ "id" .= identifier
@@ -945,11 +921,8 @@ runIssue env command = case command of
         (virtSetStatus identifier "done" False)
       baseRevision <- entityRevision database "issues" identifier
       now <- timestamp env
-      _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-        ["operation" .= ("issue.resolve" :: Text), "id" .= identifier,
-         "base_revision" .= baseRevision,
-         "updated_at" .= now, "force" .= force, "reason" .= reason,
-         "failed_anchors" .= failures])
+      _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+        (WriteIssueResolve identifier baseRevision now force reason failures)
       released <- releaseOwnClaim env repo context identity identifier
       emitWithWarnings env (object
         [ "id" .= identifier
@@ -966,9 +939,8 @@ runIssue env command = case command of
       (virtSetStatus identifier "ready" True)
     baseRevision <- entityRevision database "issues" identifier
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("issue.reopen" :: Text), "id" .= identifier,
-       "base_revision" .= baseRevision, "updated_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueReopen identifier baseRevision now)
     renewed <- renewOwnClaim env repo context identity identifier
     emitWithWarnings env (object
       [ "id" .= identifier
@@ -995,11 +967,8 @@ runIssue env command = case command of
     cfg <- loadRepoConfig database
     warnings <- evaluatePendingHealth cfg repo context database force (virtRemove identifier)
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      [ "operation" .= ("issue.remove" :: Text), "id" .= identifier
-      , "base_revision" .= baseRevision, "removed_at" .= now
-      , "reason" .= Text.strip reason
-      ])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteIssueRemove identifier baseRevision now (Text.strip reason))
     emitWithWarnings env (object ["id" .= identifier, "removed" .= True,
       "removed_at" .= now, "reason" .= Text.strip reason]) warnings
   IssueLint reference -> withContext env $ \repo _ context database -> do
@@ -1094,14 +1063,9 @@ runIssueArchive env archive references status before dryRun =
       then emit env (archiveResult archive dryRun candidates)
       else do
         now <- timestamp env
-        let operation = if archive then ("issue.archive" :: Text) else "issue.unarchive"
-            items = [object
-              [ "schema" .= (1 :: Int), "operation" .= operation
-              , "id" .= identifier, "base_revision" .= revision
-              , "updated_at" .= now
-              ] | [SqlText identifier, _, _, _, SqlText revision, _] <- candidates]
-        _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database
-          (object ["operation" .= ("issue.lifecycle.batch" :: Text), "items" .= items])
+        let targets = [(identifier, revision) | [SqlText identifier, _, _, _, SqlText revision, _] <- candidates]
+        _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+          (WriteIssueLifecycleBatch archive targets now)
         emit env (archiveResult archive False candidates)
  where
   matchesArchiveState True [_, _, _, SqlNull, _, _] = True
@@ -1180,13 +1144,8 @@ runTagMutation env includeArchived old replacement force =
             Nothing -> virtTagRemove oldTag issueIds
       warnings <- evaluatePendingHealth cfg repo context database force virtualTransform
       now <- timestamp env
-      let operation = maybe ("tag.remove" :: Text) (const "tag.rename") newTag
-          replacementField = maybe [] (\tag -> ["replacement" .= tag]) newTag
-      _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-        ([ "operation" .= operation, "tag" .= oldTag
-         , "issue_ids" .= issueIds, "document_ids" .= documentIds
-         , "updated_at" .= now
-         ] <> replacementField))
+      _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+        (WriteTagMutation oldTag newTag issueIds documentIds now)
       emitWithWarnings env (tagMutationResult oldTag newTag issueIds documentIds) warnings
  where
   tagMutationResult oldTag newTag issueIds documentIds = object
@@ -1214,9 +1173,8 @@ runDoc env command = case command of
     content <- maybe (readStdinOrEmpty) TextIO.readFile file
     identifier <- newEntityId
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("doc.add" :: Text), "id" .= identifier, "path" .= virtualPath,
-       "title" .= title, "content" .= content, "tags" .= normalizeTags tags, "updated_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteDocAdd identifier virtualPath title content (normalizeTags tags) now)
     emit env (object ["id" .= identifier, "path" .= virtualPath])
   DocList tagFilterValue limit -> withContext env $ \repo _ context database -> do
     refresh repo context database
@@ -1240,9 +1198,8 @@ runDoc env command = case command of
     newContent <- readRequiredContent content file
     baseRevision <- entityRevision database "documents" identifier
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("doc.edit" :: Text), "id" .= identifier, "content" .= newContent,
-       "base_revision" .= baseRevision, "updated_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteDocEdit identifier newContent baseRevision now)
     emit env (object ["id" .= identifier, "updated" .= True])
   DocMove reference path -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
@@ -1253,12 +1210,25 @@ runDoc env command = case command of
     unless (null duplicate) (throwGremlinError ErrValidation "a document already exists at that virtual path")
     baseRevision <- entityRevision database "documents" identifier
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("doc.move" :: Text), "id" .= identifier, "path" .= virtualPath,
-       "base_revision" .= baseRevision, "updated_at" .= now])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteDocMove identifier virtualPath baseRevision now)
     emit env (object ["id" .= identifier, "path" .= virtualPath])
-  DocRemove reference -> docSimple env reference "doc.remove" []
-  DocTag add reference tags -> docSimple env reference "doc.tag" ["add" .= add, "tags" .= normalizeTags tags]
+  DocRemove reference -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    identifier <- resolveDocument database reference
+    baseRevision <- entityRevision database "documents" identifier
+    now <- timestamp env
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteDocRemove identifier baseRevision now)
+    emit env (object ["id" .= identifier, "updated" .= True])
+  DocTag add reference tags -> withMutationIdentity env $ \repo identity context database -> do
+    let options = envOptions env
+    identifier <- resolveDocument database reference
+    baseRevision <- entityRevision database "documents" identifier
+    now <- timestamp env
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteDocTag identifier add (normalizeTags tags) baseRevision now)
+    emit env (object ["id" .= identifier, "updated" .= True])
   DocLink add reference rawRelation target -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
     cfg <- loadRepoConfig database
@@ -1269,22 +1239,9 @@ runDoc env command = case command of
     identifier <- resolveDocument database reference
     baseRevision <- entityRevision database "documents" identifier
     now <- timestamp env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      [ "operation" .= ("doc.link" :: Text), "id" .= identifier, "base_revision" .= baseRevision
-      , "updated_at" .= now, "add" .= add, "kind" .= Text.pack (show normalizedKind), "target" .= target
-      ])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteDocLink identifier add normalizedKind target baseRevision now)
     emit env (object ["id" .= identifier, "updated" .= True])
-
-docSimple :: AppEnv -> Text -> Text -> [Pair] -> IO ()
-docSimple env reference operation fields = withMutationIdentity env $ \repo identity context database -> do
-  let options = envOptions env
-  identifier <- resolveDocument database reference
-  baseRevision <- entityRevision database "documents" identifier
-  now <- timestamp env
-  _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-    (["operation" .= operation, "id" .= identifier, "base_revision" .= baseRevision,
-      "updated_at" .= now] <> fields))
-  emit env (object ["id" .= identifier, "updated" .= True])
 
 runReview :: AppEnv -> ReviewCommand -> IO ()
 runReview env command = case command of
@@ -1306,7 +1263,7 @@ runReview env command = case command of
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
     identity <- selectedIdentity env
-    (rid, tkind, tid) <- cmdOpenReview (globalLockTimeoutSeconds options) repo identity
+    (rid, tkind, tid) <- cmdOpenReviewWithEnv (envHost env) (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) (ReviewTargetAuto rawTarget)
       quote (fromMaybe "" maybePrefix) (fromMaybe "" maybeSuffix) body
     emit env (object
@@ -1320,21 +1277,21 @@ runReview env command = case command of
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
     identity <- selectedIdentity env
-    (replyId, rid, _, _) <- cmdReplyReview (globalLockTimeoutSeconds options) repo identity
+    (replyId, rid, _, _) <- cmdReplyReviewWithEnv (envHost env) (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) reference body
     emit env (object ["id" .= replyId, "review_id" .= rid, "replied" .= True])
   ReviewResolve reference note -> do
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
     identity <- selectedIdentity env
-    (rid, _, _) <- cmdResolveReview (globalLockTimeoutSeconds options) repo identity
+    (rid, _, _) <- cmdResolveReviewWithEnv (envHost env) (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) reference note
     emit env (object ["id" .= rid, "status" .= ("resolved" :: Text), "resolved" .= True])
   ReviewReopen reference -> do
     let options = envOptions env
     repo <- discoverRepository (globalRepo options)
     identity <- selectedIdentity env
-    (rid, _, _) <- cmdReopenReview (globalLockTimeoutSeconds options) repo identity
+    (rid, _, _) <- cmdReopenReviewWithEnv (envHost env) (globalLockTimeoutSeconds options) repo identity
       (globalAgentId options) reference
     emit env (object ["id" .= rid, "status" .= ("open" :: Text), "reopened" .= True])
 
@@ -1351,10 +1308,8 @@ runSecret env command = case command of
     nonce <- generateAeadNonce
     key <- deriveSecretKey context epoch
     ciphertext <- aeadEncrypt key nonce associated plaintext
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database (object
-      ["operation" .= ("secret.set" :: Text), "name" .= name, "description" .= description,
-       "epoch" .= epoch, "nonce" .= encodeBase64Url (aeadNonceBytes nonce), "ciphertext" .= encodeBase64Url ciphertext,
-       "cipher_suite" .= ("xchacha20-poly1305-ietf-v1" :: Text)])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteSecretSet name description epoch (encodeBase64Url (aeadNonceBytes nonce)) (encodeBase64Url ciphertext))
     emit env (object ["name" .= name, "set" .= True])
   SecretGet name -> withContext env $ \repo _ context database -> do
     when (globalMessageFormat (envOptions env) `elem` [Just Json, Just JsonLines]) $
@@ -1377,8 +1332,8 @@ runSecret env command = case command of
       emitRows env ["name", "description", "epoch"]
   SecretRemove name -> withMutationIdentity env $ \repo identity context database -> do
     let options = envOptions env
-    _ <- appendAndRefreshWithEnv (envHost env) (globalAgentId options) repo identity context database
-      (object ["operation" .= ("secret.remove" :: Text), "name" .= name])
+    _ <- executeDomainWrite (envHost env) (globalAgentId options) repo identity context database
+      (WriteSecretRemove name)
     emit env (object ["name" .= name, "removed" .= True])
 
 runAdmin :: AppEnv -> AdminCommand -> IO ()
@@ -2078,32 +2033,33 @@ validateBatch cfg issues relations = do
   cyclic (CyclicSCC _) = True
   cyclic (AcyclicSCC _) = False
 
-batchIssueValue :: Repository -> Text -> Value -> Map.Map Text Text -> BatchIssue -> IO Value
-batchIssueValue repo now state identifiers (BatchIssue name title body statusOpt tags) = do
+buildBatchIssueWrite :: Repository -> Text -> Value -> Map.Map Text Text -> BatchIssue -> IO BatchIssueWrite
+buildBatchIssueWrite repo now state identifiers (BatchIssue name title body statusOpt tags) = do
   normalized <- normalizeIssueBody repo body
   identifier <- maybe (throwGremlinError ErrValidation "invalid batch issue name") pure (Map.lookup name identifiers)
-  let initialStatus = fromMaybe "backlog" statusOpt
-      fields =
-        [ "operation" .= ("issue.add" :: Text), "id" .= identifier
-        , "title" .= title, "body" .= normalized, "tags" .= normalizeTags tags
-        , "anchors" .= issueAnchors normalized, "created_at" .= now, "repository_state" .= state
-        ] <> if initialStatus == "backlog"
-               then ["schema" .= (1 :: Int)]
-               else ["schema" .= (2 :: Int), "status" .= initialStatus]
-  pure (object fields)
+  pure BatchIssueWrite
+    { biwId = identifier
+    , biwTitle = title
+    , biwBody = normalized
+    , biwStatus = fromMaybe "backlog" statusOpt
+    , biwTags = normalizeTags tags
+    , biwAnchors = issueAnchors normalized
+    , biwCreatedAt = now
+    , biwRepoState = state
+    }
 
 repositoryState :: Repository -> IO Value
 repositoryState = repositoryGitState
 
-batchRelationValue :: Map.Map Text Text -> (Text, RelationKind, Text) -> IO Value
-batchRelationValue identifiers (source, kind, target) = do
+buildBatchRelationWrite :: Map.Map Text Text -> (Text, RelationKind, Text) -> IO BatchRelationWrite
+buildBatchRelationWrite identifiers (source, kind, target) = do
   sourceId <- lookupName source
   targetId <- lookupName target
-  let (normalizedSource, normalizedKind, normalizedTarget) = case kind of
-        Blocks -> (targetId, "depends-on" :: Text, sourceId)
-        other -> (sourceId, Text.pack (show other), targetId)
-  pure (object ["schema" .= (1 :: Int), "operation" .= ("issue.link" :: Text), "id" .= normalizedSource,
-    "add" .= True, "kind" .= normalizedKind, "target" .= normalizedTarget])
+  pure BatchRelationWrite
+    { brwSourceId = sourceId
+    , brwKind = kind
+    , brwTargetId = targetId
+    }
  where
   lookupName name = maybe (throwGremlinError ErrValidation "invalid batch relation") pure (Map.lookup name identifiers)
 

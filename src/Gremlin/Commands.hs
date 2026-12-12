@@ -4,6 +4,11 @@ module Gremlin.Commands
   , SaveIssueBodyOutcome (..)
   , IssueAction (..)
   , ReviewTargetInput (..)
+  , BatchIssueWrite (..)
+  , BatchRelationWrite (..)
+  , DomainWrite (..)
+  , encodeDomainWrite
+  , executeDomainWrite
   , utcTimestamp
   , utcTimestampWithEnv
   , withLockedMutation
@@ -25,9 +30,13 @@ module Gremlin.Commands
   , cmdLinkUnlinkedMention
   , cmdIssueAction
   , cmdOpenReview
+  , cmdOpenReviewWithEnv
   , cmdReplyReview
+  , cmdReplyReviewWithEnv
   , cmdResolveReview
+  , cmdResolveReviewWithEnv
   , cmdReopenReview
+  , cmdReopenReviewWithEnv
   ) where
 
 import Control.Exception (Exception, onException, throwIO)
@@ -97,11 +106,13 @@ import Gremlin.Trust
   , trustVerificationView
   )
 import Gremlin.Types
-  ( ErrorCode (..)
+  ( ConfigKey
+  , ErrorCode (..)
   , HealthOnMutation (..)
   , HealthSeverity (..)
   , RelationKind (..)
   , ReviewTargetKind
+  , configKeyText
   , isEditableIssueStatus
   , parseIssueStatus
   , parseReviewTargetKind
@@ -885,21 +896,35 @@ cmdOpenReview
   -> Text
   -> Text
   -> IO (Text, ReviewTargetKind, Text)
-cmdOpenReview timeoutSeconds repo identity agentId targetInput quote prefix suffix body = do
+cmdOpenReview = cmdOpenReviewWithEnv defaultHostEnv
+
+cmdOpenReviewWithEnv
+  :: HostEnv
+  -> Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> ReviewTargetInput
+  -> Text
+  -> Text
+  -> Text
+  -> Text
+  -> IO (Text, ReviewTargetKind, Text)
+cmdOpenReviewWithEnv hostEnv timeoutSeconds repo identity agentId targetInput quote prefix suffix body = do
   let cleanQuote = Text.strip quote
       cleanBody = Text.strip body
   when (Text.null cleanQuote) $
     throwGremlinError ErrValidation "Review quote must not be empty."
   when (Text.null cleanBody) $
     throwGremlinError ErrValidation "Review comment body must not be empty."
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+  withLockedMutationWithEnv hostEnv timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
     requireReviewsEnabled database
     (tkind, tid) <- case targetInput of
       ReviewTargetAuto rawTarget -> resolveReviewTarget lockedRepo database rawTarget
       ReviewTargetExplicit kind targetId -> resolveTypedReviewTarget lockedRepo database kind targetId
     rid <- newEntityId
-    now <- utcTimestamp
-    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+    now <- utcTimestampWithEnv hostEnv
+    void (appendAndRefreshWithEnv hostEnv agentId lockedRepo lockedIdentity context database (object
       [ "operation" .= ("review.open" :: Text)
       , "id" .= rid
       , "target_kind" .= reviewTargetKindText tkind
@@ -930,17 +955,28 @@ cmdReplyReview
   -> Text
   -> Text
   -> IO (Text, Text, ReviewTargetKind, Text)
-cmdReplyReview timeoutSeconds repo identity agentId reviewRef body = do
+cmdReplyReview = cmdReplyReviewWithEnv defaultHostEnv
+
+cmdReplyReviewWithEnv
+  :: HostEnv
+  -> Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Text
+  -> IO (Text, Text, ReviewTargetKind, Text)
+cmdReplyReviewWithEnv hostEnv timeoutSeconds repo identity agentId reviewRef body = do
   let cleanBody = Text.strip body
   when (Text.null cleanBody) $
     throwGremlinError ErrValidation "Reply body must not be empty."
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+  withLockedMutationWithEnv hostEnv timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
     requireReviewsEnabled database
     rid <- resolveReviewRef database reviewRef
     (tkind, tid) <- lookupReviewTargetKind database rid
     replyId <- newEntityId
-    now <- utcTimestamp
-    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+    now <- utcTimestampWithEnv hostEnv
+    void (appendAndRefreshWithEnv hostEnv agentId lockedRepo lockedIdentity context database (object
       [ "operation" .= ("review.reply" :: Text)
       , "id" .= replyId
       , "review_id" .= rid
@@ -957,16 +993,27 @@ cmdResolveReview
   -> Text
   -> Maybe Text
   -> IO (Text, ReviewTargetKind, Text)
-cmdResolveReview timeoutSeconds repo identity agentId reviewRef maybeNote =
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+cmdResolveReview = cmdResolveReviewWithEnv defaultHostEnv
+
+cmdResolveReviewWithEnv
+  :: HostEnv
+  -> Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> Maybe Text
+  -> IO (Text, ReviewTargetKind, Text)
+cmdResolveReviewWithEnv hostEnv timeoutSeconds repo identity agentId reviewRef maybeNote =
+  withLockedMutationWithEnv hostEnv timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
     requireReviewsEnabled database
     rid <- resolveReviewRef database reviewRef
     (tkind, tid) <- lookupReviewTargetKind database rid
-    now <- utcTimestamp
+    now <- utcTimestampWithEnv hostEnv
     let cleanNote = case fmap Text.strip maybeNote of
           Just t | not (Text.null t) -> Just t
           _ -> Nothing
-    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+    void (appendAndRefreshWithEnv hostEnv agentId lockedRepo lockedIdentity context database (object
       [ "operation" .= ("review.resolve" :: Text)
       , "id" .= rid
       , "resolution_note" .= cleanNote
@@ -981,15 +1028,275 @@ cmdReopenReview
   -> Maybe Text
   -> Text
   -> IO (Text, ReviewTargetKind, Text)
-cmdReopenReview timeoutSeconds repo identity agentId reviewRef =
-  withLockedMutation timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
+cmdReopenReview = cmdReopenReviewWithEnv defaultHostEnv
+
+cmdReopenReviewWithEnv
+  :: HostEnv
+  -> Int
+  -> Repository
+  -> Identity
+  -> Maybe Text
+  -> Text
+  -> IO (Text, ReviewTargetKind, Text)
+cmdReopenReviewWithEnv hostEnv timeoutSeconds repo identity agentId reviewRef =
+  withLockedMutationWithEnv hostEnv timeoutSeconds repo identity $ \lockedRepo lockedIdentity context database -> do
     requireReviewsEnabled database
     rid <- resolveReviewRef database reviewRef
     (tkind, tid) <- lookupReviewTargetKind database rid
-    now <- utcTimestamp
-    void (appendAndRefresh agentId lockedRepo lockedIdentity context database (object
+    now <- utcTimestampWithEnv hostEnv
+    void (appendAndRefreshWithEnv hostEnv agentId lockedRepo lockedIdentity context database (object
       [ "operation" .= ("review.reopen" :: Text)
       , "id" .= rid
       , "reopened_at" .= now
       ]))
     pure (rid, tkind, tid)
+
+-- ---------------------------------------------------------------------------
+-- Typed canonical domain writes (single wire-format authority for CLI & Web)
+-- ---------------------------------------------------------------------------
+
+data BatchIssueWrite = BatchIssueWrite
+  { biwId :: !Text
+  , biwTitle :: !Text
+  , biwBody :: !Text
+  , biwStatus :: !Text
+  , biwTags :: ![Text]
+  , biwAnchors :: ![Value]
+  , biwCreatedAt :: !Text
+  , biwRepoState :: !Value
+  }
+  deriving stock (Eq, Show)
+
+data BatchRelationWrite = BatchRelationWrite
+  { brwSourceId :: !Text
+  , brwKind :: !RelationKind
+  , brwTargetId :: !Text
+  }
+  deriving stock (Eq, Show)
+
+data DomainWrite
+  = WriteConfigSet !ConfigKey !Int !Bool !Value !(Maybe Text) !Text
+  | WriteIssueAdd !Text !Text !Text !Text ![Text] ![Value] !Text !Value
+  | WriteIssueBatch ![BatchIssueWrite] ![BatchRelationWrite]
+  | WriteIssueEdit !Text !(Maybe Text) !(Maybe Text) !(Maybe [Value]) !(Maybe Text) !Text !Text
+  | WriteIssueComment !Text !Text !Text !Text
+  | WriteIssueTag !Text !Bool ![Text] !Text !Text
+  | WriteIssueLink !Text !Bool !RelationKind !Text !Text
+  | WriteIssueResolve !Text !Text !Text !Bool !(Maybe Text) ![Text]
+  | WriteIssueReopen !Text !Text !Text
+  | WriteIssueRemove !Text !Text !Text !Text
+  | WriteIssueLifecycleBatch !Bool ![(Text, Text)] !Text
+  | WriteTagMutation !Text !(Maybe Text) ![Text] ![Text] !Text
+  | WriteDocAdd !Text !FilePath !(Maybe Text) !Text ![Text] !Text
+  | WriteDocEdit !Text !Text !Text !Text
+  | WriteDocMove !Text !FilePath !Text !Text
+  | WriteDocRemove !Text !Text !Text
+  | WriteDocTag !Text !Bool ![Text] !Text !Text
+  | WriteDocLink !Text !Bool !RelationKind !Text !Text !Text
+  | WriteSecretSet !Text !(Maybe Text) !Int !Text !Text
+  | WriteSecretRemove !Text
+  deriving stock (Eq, Show)
+
+encodeDomainWrite :: DomainWrite -> Value
+encodeDomainWrite = \case
+  WriteConfigSet key keyVersion isReset rawValue baseRevision now -> object
+    [ "operation" .= ("config.set" :: Text)
+    , "key" .= configKeyText key
+    , "key_version" .= keyVersion
+    , "reset" .= isReset
+    , "value" .= rawValue
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    ]
+  WriteIssueAdd identifier title body initialStatus tags anchors now state -> object $
+    [ "operation" .= ("issue.add" :: Text)
+    , "id" .= identifier
+    , "title" .= title
+    , "body" .= body
+    , "tags" .= tags
+    , "anchors" .= anchors
+    , "created_at" .= now
+    , "repository_state" .= state
+    ] <> if initialStatus == "backlog"
+           then []
+           else ["schema" .= (2 :: Int), "status" .= initialStatus]
+  WriteIssueBatch issues relations ->
+    let issueItems =
+          [ object $
+              [ "operation" .= ("issue.add" :: Text)
+              , "id" .= biwId
+              , "title" .= biwTitle
+              , "body" .= biwBody
+              , "tags" .= biwTags
+              , "anchors" .= biwAnchors
+              , "created_at" .= biwCreatedAt
+              , "repository_state" .= biwRepoState
+              ] <> if biwStatus == "backlog"
+                     then ["schema" .= (1 :: Int)]
+                     else ["schema" .= (2 :: Int), "status" .= biwStatus]
+          | BatchIssueWrite {..} <- issues
+          ]
+        relationItems =
+          [ let (src, kindTxt, dst) = case brwKind of
+                  Blocks -> (brwTargetId, "depends-on" :: Text, brwSourceId)
+                  other -> (brwSourceId, Text.pack (show other), brwTargetId)
+            in object
+              [ "schema" .= (1 :: Int)
+              , "operation" .= ("issue.link" :: Text)
+              , "id" .= src
+              , "add" .= True
+              , "kind" .= kindTxt
+              , "target" .= dst
+              ]
+          | BatchRelationWrite {..} <- relations
+          ]
+    in object ["operation" .= ("issue.batch" :: Text), "items" .= (issueItems <> relationItems)]
+  WriteIssueEdit identifier title body anchors status baseRevision now -> object
+    [ "operation" .= ("issue.edit" :: Text)
+    , "id" .= identifier
+    , "title" .= title
+    , "body" .= body
+    , "anchors" .= anchors
+    , "status" .= status
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    ]
+  WriteIssueComment identifier commentId body now -> object
+    [ "operation" .= ("issue.comment" :: Text)
+    , "id" .= identifier
+    , "comment_id" .= commentId
+    , "body" .= body
+    , "created_at" .= now
+    ]
+  WriteIssueTag identifier add tags baseRevision now -> object
+    [ "operation" .= ("issue.tag" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    , "add" .= add
+    , "tags" .= tags
+    ]
+  WriteIssueLink sourceId add kind targetId now -> object
+    [ "operation" .= ("issue.link" :: Text)
+    , "id" .= sourceId
+    , "add" .= add
+    , "kind" .= Text.pack (show kind)
+    , "target" .= targetId
+    , "updated_at" .= now
+    ]
+  WriteIssueResolve identifier baseRevision now force reason failedAnchors -> object
+    [ "operation" .= ("issue.resolve" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    , "force" .= force
+    , "reason" .= reason
+    , "failed_anchors" .= failedAnchors
+    ]
+  WriteIssueReopen identifier baseRevision now -> object
+    [ "operation" .= ("issue.reopen" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    ]
+  WriteIssueRemove identifier baseRevision now reason -> object
+    [ "operation" .= ("issue.remove" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "removed_at" .= now
+    , "reason" .= reason
+    ]
+  WriteIssueLifecycleBatch isArchive targets now ->
+    let op = if isArchive then ("issue.archive" :: Text) else "issue.unarchive"
+        items =
+          [ object
+              [ "schema" .= (1 :: Int)
+              , "operation" .= op
+              , "id" .= identifier
+              , "base_revision" .= revision
+              , "updated_at" .= now
+              ]
+          | (identifier, revision) <- targets
+          ]
+    in object ["operation" .= ("issue.lifecycle.batch" :: Text), "items" .= items]
+  WriteTagMutation oldTag replacement issueIds docIds now ->
+    let op = maybe ("tag.remove" :: Text) (const "tag.rename") replacement
+        replacementField = maybe [] (\tag -> ["replacement" .= tag]) replacement
+    in object $
+      [ "operation" .= op
+      , "tag" .= oldTag
+      , "issue_ids" .= issueIds
+      , "document_ids" .= docIds
+      , "updated_at" .= now
+      ] <> replacementField
+  WriteDocAdd identifier virtualPath title content tags now -> object
+    [ "operation" .= ("doc.add" :: Text)
+    , "id" .= identifier
+    , "path" .= virtualPath
+    , "title" .= title
+    , "content" .= content
+    , "tags" .= tags
+    , "updated_at" .= now
+    ]
+  WriteDocEdit identifier content baseRevision now -> object
+    [ "operation" .= ("doc.edit" :: Text)
+    , "id" .= identifier
+    , "content" .= content
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    ]
+  WriteDocMove identifier virtualPath baseRevision now -> object
+    [ "operation" .= ("doc.move" :: Text)
+    , "id" .= identifier
+    , "path" .= virtualPath
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    ]
+  WriteDocRemove identifier baseRevision now -> object
+    [ "operation" .= ("doc.remove" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    ]
+  WriteDocTag identifier add tags baseRevision now -> object
+    [ "operation" .= ("doc.tag" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    , "add" .= add
+    , "tags" .= tags
+    ]
+  WriteDocLink identifier add kind target baseRevision now -> object
+    [ "operation" .= ("doc.link" :: Text)
+    , "id" .= identifier
+    , "base_revision" .= baseRevision
+    , "updated_at" .= now
+    , "add" .= add
+    , "kind" .= Text.pack (show kind)
+    , "target" .= target
+    ]
+  WriteSecretSet name description epoch nonceB64 cipherB64 -> object
+    [ "operation" .= ("secret.set" :: Text)
+    , "name" .= name
+    , "description" .= description
+    , "epoch" .= epoch
+    , "nonce" .= nonceB64
+    , "ciphertext" .= cipherB64
+    , "cipher_suite" .= ("xchacha20-poly1305-ietf-v1" :: Text)
+    ]
+  WriteSecretRemove name -> object
+    [ "operation" .= ("secret.remove" :: Text)
+    , "name" .= name
+    ]
+
+executeDomainWrite
+  :: HostEnv
+  -> Maybe Text
+  -> Repository
+  -> Identity
+  -> TrustContext
+  -> Database
+  -> DomainWrite
+  -> IO Text
+executeDomainWrite hostEnv agentId repo identity context database writeCmd =
+  appendAndRefreshWithEnv hostEnv agentId repo identity context database (encodeDomainWrite writeCmd)
