@@ -265,7 +265,7 @@ export function createSmartEditingExtensions({ cfg, shell, onToast }) {
           changes: { from: sel.from, to: sel.to, insert: md },
           selection: { anchor: sel.from + md.length },
         });
-        if (onToast) onToast('Converted pasted table into interactive Markdown table.', { tone: 'ok' });
+        if (onToast) onToast('Pasted as Markdown table.', { tone: 'ok' });
         return true;
       }
 

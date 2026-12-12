@@ -256,8 +256,8 @@ export function createSelectionBubbleController({
       if (onToast) {
         onToast(
           saved
-            ? 'Issue kept in local draft — not written to Gremlin yet.'
-            : 'Browser storage is full — draft could not be cached locally.',
+            ? 'Draft saved.'
+            : 'Browser storage is full — draft could not be saved.',
           { tone: saved ? 'info' : 'warn' }
         );
       }

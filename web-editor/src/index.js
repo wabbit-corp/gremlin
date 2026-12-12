@@ -283,7 +283,7 @@ function createEditorController(host, cfg) {
   dimBtn.type = 'button';
   dimBtn.className = 'ged-footer-btn';
   dimBtn.textContent = 'Dim inactive';
-  dimBtn.title = 'Softly dim non-active lines while writing (typewriter focus)';
+  dimBtn.title = 'Dim inactive lines';
   dimBtn.setAttribute('aria-pressed', 'false');
   footerRight.append(slashHint, dimBtn);
   footerBar.append(statsEl, footerRight);
@@ -317,7 +317,7 @@ function createEditorController(host, cfg) {
   draftIssueBtn.type = 'button';
   draftIssueBtn.className = 'ged-btn ged-btn-draft-issue';
   draftIssueBtn.textContent = 'Draft issue';
-  draftIssueBtn.title = 'Resume unsaved issue draft (kept locally until saved)';
+  draftIssueBtn.title = 'Resume issue draft';
   draftIssueBtn.hidden = true;
 
   const historyBtn = document.createElement('button');

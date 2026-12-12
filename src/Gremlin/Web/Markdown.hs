@@ -427,7 +427,7 @@ renderLink resolve rawLabel labelInlines target
       el "a"
         [ class_ "missing-file-link"
         , href_ href
-        , title_ "Not in current checkout — click to search branches, history, or worktrees"
+        , title_ "Not in current checkout"
         ]
         labelHtml
   | otherwise =

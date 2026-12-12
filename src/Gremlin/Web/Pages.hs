@@ -249,7 +249,7 @@ data NavLocation
   | NavDocDetail !Text
   | NavFileDetail !Text
   | NavNewDoc
-  | NavSecrets ![WebSecretSummary] !Int
+  | NavSecrets ![WebSecretSummary]
   | NavCommits !(Maybe Text) !Bool ![(Text, Text)]
   | NavCommitDetail !Text ![(Text, Text)]
   | NavConversations !(Maybe Text) !(Maybe Text) !ConversationIndexStats
@@ -269,7 +269,7 @@ navPillar = \case
   NavDocDetail _ -> PillarDocuments
   NavFileDetail _ -> PillarDocuments
   NavNewDoc -> PillarDocuments
-  NavSecrets _ _ -> PillarSecrets
+  NavSecrets _ -> PillarSecrets
   NavCommits _ _ _ -> PillarCommits
   NavCommitDetail _ _ -> PillarCommits
   NavConversations _ _ _ -> PillarConversations
@@ -1350,8 +1350,8 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
       members = sortOn (\m -> (roleSort (trustMemberRole m), trustMemberFingerprint m))
         (Map.elems (trustStateMembers state))
       visibilityText = case trustStateVisibility state of
-        Private -> "Private (encrypted SQLCipher cache + XChaCha20-Poly1305 refs)"
-        Public -> "Public (signed plaintext refs)"
+        Private -> "Private (encrypted)"
+        Public -> "Public"
       countPrefix prefix = length (filter ((prefix `Text.isPrefixOf`) . fst) refs)
       repoConvEnabled = repositoryId `notElem` convDisabledRepos convCfg
       noticeHtml = case maybeNotice of
@@ -1360,7 +1360,7 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
             (text "Saved local indexing settings to " <> el "code" [] (text (Text.pack cfgPath)) <> text ".")
         Just "reindexing" ->
           el "p" [class_ "notice-banner"]
-            (text "Cleared local index caches for this repository; background reindexing has started.")
+            (text "Reindexing started.")
         _ -> mempty
       sourceBreakdownHtml = if null (cisBySource convStats)
         then el "span" [class_ "muted-cell"] (text "None indexed yet")
@@ -1379,10 +1379,7 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
           ( el "h2" [] (text "Local search & conversation indexing") <>
             noticeHtml <>
             el "p" [class_ "section-note"]
-              ( text "Machine-local settings stored in " <> el "code" [] (text (Text.pack cfgPath)) <>
-                text " and " <> el "code" [] (text "~/.gremlin/conversations-index.sqlite3") <>
-                text ". Never written to " <> el "code" [] (text ".gremlin/") <> text " or Git refs."
-              ) <>
+              (text "Stored locally in " <> el "code" [] (text (Text.pack cfgPath)) <> text ".") <>
             el "div" [class_ "health-summary ref-inventory"]
               ( refStat fileScanCount "Indexed repo files" <>
                 refStat fileMentionCount "Repo file mentions" <>
@@ -1499,15 +1496,14 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
     el "div" [class_ "health-metric"] (el "strong" [] (ttext count) <> el "span" [] (text label))
 
 secretsPage
-  :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> Database -> [LiveLease]
+  :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease]
   -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> Maybe Text
   -> Maybe (Status, SecretFormFailure) -> IO Response
-secretsPage repos csrfToken repo context database leases refs markdown revisionRef repositoryId request maybeNotice failure = do
+secretsPage repos csrfToken repo database leases refs markdown revisionRef repositoryId request maybeNotice failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace repo repositoryId database leases refs markdown noFilters
   allSecrets <- loadWebSecrets database
-  let currentEpoch = trustStateEpoch (trustContextState context)
-      needle = mfilter (not . Text.null) (Text.strip <$> queryText "q" request)
+  let needle = mfilter (not . Text.null) (Text.strip <$> queryText "q" request)
       matches WebSecretSummary {..} = case needle of
         Nothing -> True
         Just val ->
@@ -1518,8 +1514,8 @@ secretsPage repos csrfToken repo context database leases refs markdown revisionR
       initialName = maybe "" secretFailureName formFailure
       initialDesc = maybe "" secretFailureDescription formFailure
       noticeHtml = case maybeNotice of
-        Just "saved" -> el "p" [class_ "notice-banner"] (text "Encrypted secret saved to Gremlin refs.")
-        Just "removed" -> el "p" [class_ "notice-banner"] (text "Secret removed from Gremlin.")
+        Just "saved" -> el "p" [class_ "notice-banner"] (text "Secret saved.")
+        Just "removed" -> el "p" [class_ "notice-banner"] (text "Secret removed.")
         _ -> mempty
       errBanner = maybeHtml formFailure (\f ->
         el "p" [class_ "form-error", role_ "alert"] (text (secretFailureMessage f)))
@@ -1578,19 +1574,14 @@ secretsPage repos csrfToken repo context database leases refs markdown revisionR
           ) <>
         noticeHtml <>
         errBanner <>
-        el "aside" [class_ "file-notice file-notice-info", role_ "note"]
-          ( text "Secrets are encrypted at rest with XChaCha20-Poly1305 (epoch " <> ttext currentEpoch <>
-            text ") in Gremlin’s signed event log and never included in rendered HTML. Values decrypt only when you click Reveal or Copy, or via " <>
-            el "code" [] (text "gremlin secret get <name>") <> text "."
-          ) <>
         whenHtml (not (null allSecrets))
           (listFilter repositoryId "/secrets" [] needle "Filter secrets by name or description") <>
         (if null secrets
           then if isJust needle
             then emptyState False "No matching secrets"
               (text "No secret matches that filter. " <> el "a" [href_ "/secrets"] (text "Clear filter"))
-            else emptyState False "No secrets stored yet"
-              (text "Store encrypted credentials below or with " <> el "code" [] (text "gremlin secret set NAME") <> text ".")
+            else emptyState False "No secrets yet"
+              (text "Add one below or with " <> el "code" [] (text "gremlin secret set NAME") <> text ".")
           else el "div" [class_ "secret-list"] (foldMap renderSecret secrets)) <>
         el "section" [class_ "paper create-issue-panel secret-form-panel", id_ "add-secret"]
           ( el "h2" [] (text "Add or update secret") <>
@@ -1632,15 +1623,15 @@ secretsPage repos csrfToken repo context database leases refs markdown revisionR
                       , attr "rows" "3"
                       , attr "autocomplete" "off"
                       , attr "spellcheck" "false"
-                      , placeholder_ "Paste secret value (encrypted before writing to Git refs)…"
+                      , placeholder_ "Secret value…"
                       ]
                       mempty
                   ) <>
                 el "div" [class_ "form-actions"]
-                  (el "button" [type_ "submit", class_ "btn-primary"] (text "Save encrypted secret"))
+                  (el "button" [type_ "submit", class_ "btn-primary"] (text "Save secret"))
               )
           )
-  pure (html pageStatus (page revision repositoryId "Secrets" repos repo workspace (NavSecrets allSecrets currentEpoch) content))
+  pure (html pageStatus (page revision repositoryId "Secrets" repos repo workspace (NavSecrets allSecrets) content))
 
 commitsPage
   :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text]
@@ -1739,8 +1730,8 @@ commitsPage repos repo database leases refs markdown revisionRef repositoryId re
           then if isJust needle || mentionedOnly
             then emptyState False "No matching commits"
               (text "Try clearing filters to view recent source commits. " <> el "a" [href_ "/commits"] (text "Reset"))
-            else emptyState False "No source commits yet"
-              (text "Regular Git commits in this repository will appear here (internal Gremlin event commits are hidden).")
+            else emptyState False "No commits yet"
+              (text "Commits in this repository will appear here.")
           else el "div" [class_ "commit-list"] (foldMap renderCommit shown)) <>
         paginationHtml
   pure (html status200 (page revision repositoryId headingText repos repo workspace (NavCommits validBranch mentionedOnly branches) content))
@@ -1852,7 +1843,7 @@ conversationsPage repos repo database leases refs markdown revisionRef repositor
                 then emptyState False "No matching conversations"
                   (text "Try clearing your filters. " <> el "a" [href_ "/conversations"] (text "Clear filters"))
                 else emptyState False "No indexed conversations yet"
-                  ( text "Local coding-agent transcripts that touch this repository are indexed in the background. You can trigger a refresh from " <>
+                  ( text "Configure or refresh indexing in " <>
                     el "a" [href_ "/repo#indexing"] (text "Settings → Local indexing") <> text "."
                   )
               else el "div" [class_ "conv-list"] (foldMap renderConv shown))
@@ -2332,8 +2323,7 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                 case result of
                   Right content ->
                     let banner = fileNotice "info" $
-                          text "Gitignored local file — present in this checkout, excluded from " <>
-                          el "code" [] (text "/docs") <> text " by " <> el "code" [] (text ".gitignore") <> text "."
+                          text "Ignored by " <> el "code" [] (text ".gitignore") <> text "."
                     in renderMarkdownDoc True "Local file (gitignored)" path banner content
                   Left message -> pure (missing status422 "File cannot be shown" (text message))
               else do
@@ -2450,8 +2440,6 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
           , if null matchingWorktrees then [] else
               [ el "section" [class_ "file-fallback-card"]
                   ( el "h2" [] (text ("Found in sibling worktree" <> if length matchingWorktrees == 1 then "" else "s")) <>
-                    el "p" [class_ "section-note"]
-                      (text "These are uncommitted or branch-local copies in other Git worktrees of this repository. Open explicitly to inspect.") <>
                     el "ul" [class_ "file-fallback-list"]
                       ( foldMap (\wt ->
                           let branchLabel = maybe "detached HEAD" (\b -> "branch " <> b) (worktreeBranch wt)
@@ -2506,7 +2494,7 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
         breadcrumb "/docs" "Documents" <>
         emptyState False "File not found"
           ( el "code" [] (text path) <>
-            text " was not found in this checkout (tracked or gitignored), sibling worktrees, local branches, Git history, or project memory."
+            text " was not found in this repository or project memory."
           )
       else renderWith workspace0 status200 (lastPathPart path <> " (not in checkout)") $
         breadcrumb "/docs" "Documents" <>
@@ -3193,7 +3181,7 @@ conversationPage repos repo database leases refs markdown revisionRef repository
                        userHtml <> traceHtml <> launchedHtml ctLaunched <> ansHtml
                      )
               turnsHtml = if null visibleTurns
-                then emptyState False "No readable turns found" (text "The local transcript may have been removed or contains only tool telemetry.")
+                then emptyState False "No readable turns found" (text "No messages found in this transcript.")
                 else focusBar <> ellipsisBar cdWindowClippedBefore hiddenBefore "earlier" <>
                      foldMap renderTurn visibleTurns <>
                      ellipsisBar cdWindowClippedAfter hiddenAfter "later"
@@ -3526,24 +3514,16 @@ documentsSidebar workspace location =
 
 secretsSidebar :: NavLocation -> Html
 secretsSidebar location =
-  let (secrets, epoch) = case location of
-        NavSecrets ss ep -> (ss, ep)
-        _ -> ([], 0)
+  let secrets = case location of
+        NavSecrets ss -> ss
+        _ -> []
   in sidebarHeader "Secrets" (Just ("#add-secret", "Add secret")) <>
-     el "div" [class_ "side-meta-card"]
-       ( el "span" [] (text "XChaCha20-Poly1305") <>
-         el "strong" [] (text ("Epoch " <> tshow epoch <> " · " <> tshow (length secrets) <> " stored"))
-       ) <>
-     (if null secrets
+     if null secrets
        then el "p" [class_ "empty compact"] (text "No secrets yet.")
        else el "nav" [class_ "primary-nav side-secret-nav", aria_ "label" "Secret names"]
               (foldMap (\WebSecretSummary {..} ->
                 el "a" [class_ "nav-link", href_ ("#secret-" <> urlComponent wssName)]
-                  (el "code" [] (text wssName))) secrets)) <>
-     el "div" [class_ "side-section"]
-       ( el "div" [class_ "side-heading"] (el "h2" [] (text "CLI access")) <>
-         el "p" [class_ "side-cli-tip"] (el "code" [] (text "gremlin secret get NAME"))
-       )
+                  (el "code" [] (text wssName))) secrets)
 
 commitsSidebar :: NavLocation -> Html
 commitsSidebar location =

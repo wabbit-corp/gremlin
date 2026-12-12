@@ -287,7 +287,7 @@ export function createMarginReviewsController({ cfg, onToast, onEscalateToIssue,
     const textarea = document.createElement('textarea');
     textarea.className = 'gmrev-textarea';
     textarea.rows = 4;
-    textarea.placeholder = 'Leave specific feedback on this passage (agents can read & resolve via `gremlin review`)…';
+    textarea.placeholder = 'Leave feedback on this passage…';
     textarea.required = true;
 
     const actions = document.createElement('div');

@@ -228,8 +228,8 @@
       head.className = 'secret-reveal-head';
       const note = document.createElement('span');
       note.textContent = data.encoding === 'base64url'
-        ? 'Decrypted binary secret (base64url) · auto-hides in 20s'
-        : 'Decrypted value · auto-hides in 20s';
+        ? 'Base64url · hides in 20s'
+        : 'Hides in 20s';
       const hideBtn = document.createElement('button');
       hideBtn.type = 'button';
       hideBtn.className = 'btn-secondary secret-hide-btn';
