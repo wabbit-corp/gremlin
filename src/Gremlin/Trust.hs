@@ -83,7 +83,7 @@ import Gremlin.Event
   , rejectUnknownFields
   , signDocument
   , signedDocumentId
-  , signedDocumentValue
+  , unverifiedDocumentValue
   , verifyDocument
   )
 import Gremlin.Identity
@@ -315,10 +315,8 @@ loadTrust repo identity = do
  where
   validateOne (known, parentIds) (_gitOid, bytes) = do
     document <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeSignedDocument bytes)
-    wire <- either (throwGremlinError ErrTrust . Text.pack) pure (AesonTypes.parseEither parseJSON (signedDocumentValue document))
-    eventId <- signedDocumentId document
+    wire <- either (throwGremlinError ErrTrust . Text.pack) pure (AesonTypes.parseEither parseJSON (unverifiedDocumentValue document))
     let members = Map.fromList [(trustMemberFingerprint member, member) | member <- wireMembers wire]
-        candidate = stateFromWire eventId wire members
     unless (Map.size members == length (wireMembers wire)) $
       throwGremlinError ErrTrust "trust event contains duplicate member fingerprints"
     forM_ (Map.elems members) $ \member -> do
@@ -342,8 +340,10 @@ loadTrust repo identity = do
         pure signer
     signerPublic <- parsePublicIdentityText (trustMemberPublicKey signerMember)
       >>= either (throwGremlinError ErrTrust . Text.pack) pure
-    signatureValid <- verifyDocument signerPublic DomainTrustEvent document
-    unless signatureValid (throwGremlinError ErrTrust "invalid trust-event signature")
+    verifiedDoc <- verifyDocument signerPublic DomainTrustEvent document >>= maybe
+      (throwGremlinError ErrTrust "invalid trust-event signature") pure
+    eventId <- signedDocumentId verifiedDoc
+    let candidate = stateFromWire eventId wire members
     case wireParents wire of
       [] -> do
         unless (Map.size members == 1 && wireSigner wire == trustMemberFingerprint signerMember &&
@@ -505,7 +505,7 @@ openVerifiedDataEvent context eventKeys bytes = do
   document <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeSignedDocument bytes)
   (actor, trustId) <- either (throwGremlinError ErrValidation . Text.pack) pure
     (AesonTypes.parseEither (withObject "data event" (\value -> (,)
-      <$> value .: "actor" <*> value .: "trust")) (signedDocumentValue document))
+      <$> value .: "actor" <*> value .: "trust")) (unverifiedDocumentValue document))
   eventState <- maybe (throwGremlinError ErrTrust "data event refers to an unknown trust state") pure
     (Map.lookup trustId (trustContextStates context))
   member <- maybe (throwGremlinError ErrTrust ("unknown event actor: " <> actor)) pure

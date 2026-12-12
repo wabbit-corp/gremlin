@@ -1,7 +1,14 @@
 module Gremlin.Event
-  ( SignedDocument
+  ( Unverified
+  , Verified
+  , SignedDocument
+  , UnverifiedDocument
+  , VerifiedDocument
   , signedDocumentValue
   , signedDocumentSignature
+  , unverifiedDocumentValue
+  , unverifiedDocumentId
+  , unverifyDocument
   , DataEvent
   , dataEventId
   , dataEventRepository
@@ -111,22 +118,45 @@ data EventVisibility
   | PrivateEvent !AeadKey
   deriving stock (Eq, Show)
 
-data SignedDocument = SignedDocument
-  { signedDocumentValue :: !Value
-  , signedDocumentSignature :: !Text
+data Unverified
+data Verified
+
+data SignedDocument phase = SignedDocument
+  { sdValue :: !Value
+  , sdSignature :: !Text
   }
   deriving stock (Eq, Show)
 
-instance ToJSON SignedDocument where
-  toJSON SignedDocument {..} = object
+type UnverifiedDocument = SignedDocument Unverified
+type VerifiedDocument = SignedDocument Verified
+
+signedDocumentValue :: SignedDocument Verified -> Value
+signedDocumentValue = sdValue
+
+signedDocumentSignature :: SignedDocument phase -> Text
+signedDocumentSignature = sdSignature
+
+-- | Explicitly inspect the raw payload of an unverified document solely to
+-- extract routing headers (e.g. signer fingerprint / trust ID) prior to
+-- signature verification.
+unverifiedDocumentValue :: SignedDocument Unverified -> Value
+unverifiedDocumentValue = sdValue
+
+-- | Downgrade any signed document to the 'Unverified' phase (e.g., to re-run
+-- the full verification boundary).
+unverifyDocument :: SignedDocument phase -> SignedDocument Unverified
+unverifyDocument (SignedDocument v s) = SignedDocument v s
+
+instance ToJSON (SignedDocument Verified) where
+  toJSON (SignedDocument val sig) = object
     [ "format" .= (1 :: Int)
-    , "signed" .= signedDocumentValue
-    , "signature" .= signedDocumentSignature
+    , "signed" .= val
+    , "signature" .= sig
     , "canonicalization" .= ("rfc8785" :: Text)
     , "signature_suite" .= ("ed25519-v1" :: Text)
     ]
 
-instance FromJSON SignedDocument where
+instance FromJSON (SignedDocument Unverified) where
   parseJSON = withObject "signed document" $ \objectValue -> do
     rejectUnknownFields "signed document"
       ["format", "signed", "signature", "canonicalization", "signature_suite"] objectValue
@@ -593,31 +623,42 @@ operationFields = Map.fromList
  where
   common fields = "schema" : "operation" : "agent_id" : fields
 
-encodeSignedDocument :: SignedDocument -> BS.ByteString
+encodeSignedDocument :: SignedDocument Verified -> BS.ByteString
 encodeSignedDocument = LBS.toStrict . Aeson.encode
 
-decodeSignedDocument :: BS.ByteString -> Either String SignedDocument
+decodeSignedDocument :: BS.ByteString -> Either String (SignedDocument Unverified)
 decodeSignedDocument = decodeJsonStrict
 
-signDocument :: Identity -> SigningDomain -> Value -> IO SignedDocument
+signDocument :: Identity -> SigningDomain -> Value -> IO (SignedDocument Verified)
 signDocument identity domain signedValue = do
   signature <- signDetached (identitySecretKey identity) (signatureTranscript domain signedValue)
   pure SignedDocument
-    { signedDocumentValue = signedValue
-    , signedDocumentSignature = encodeBase64Url (ed25519SignatureBytes signature)
+    { sdValue = signedValue
+    , sdSignature = encodeBase64Url (ed25519SignatureBytes signature)
     }
 
-verifyDocument :: PublicIdentity -> SigningDomain -> SignedDocument -> IO Bool
-verifyDocument publicIdentity domain SignedDocument {..} =
-  case decodeBase64Url signedDocumentSignature >>= mkEd25519Signature of
-    Left _ -> pure False
-    Right signature -> verifyDetached
-      (publicIdentityKey publicIdentity)
-      (signatureTranscript domain signedDocumentValue)
-      signature
+verifyDocument
+  :: PublicIdentity
+  -> SigningDomain
+  -> SignedDocument Unverified
+  -> IO (Maybe (SignedDocument Verified))
+verifyDocument publicIdentity domain (SignedDocument val sig) =
+  case decodeBase64Url sig >>= mkEd25519Signature of
+    Left _ -> pure Nothing
+    Right signature -> do
+      ok <- verifyDetached (publicIdentityKey publicIdentity) (signatureTranscript domain val) signature
+      pure (if ok then Just (SignedDocument val sig) else Nothing)
 
-signedDocumentId :: SignedDocument -> IO Text
-signedDocumentId document = do
+signedDocumentId :: SignedDocument Verified -> IO Text
+signedDocumentId = computeDocumentId
+
+-- | Compute the content-addressed ID of an unverified document (for local Git
+-- parent-pointer chaining and rollback-reachability lookup).
+unverifiedDocumentId :: SignedDocument Unverified -> IO Text
+unverifiedDocumentId = computeDocumentId
+
+computeDocumentId :: SignedDocument phase -> IO Text
+computeDocumentId document = do
   digest <- encodeBase64Url <$> sha256
     ("gremlin/signed-document-id/sha256/v1\NUL" <> documentCanonicalJson document)
   pure ("sha256:" <> digest)
@@ -630,7 +671,7 @@ createDataEvent
   -> Text
   -> Int
   -> Value
-  -> IO SignedDocument
+  -> IO (SignedDocument Verified)
 createDataEvent identity repository visibility parents trustHead epoch payload = do
   payloadValue <- case visibility of
     PublicEvent -> pure (object ["mode" .= ("public" :: Text), "value" .= payload])
@@ -659,45 +700,47 @@ openDataEvent
   :: VisibilityMode
   -> (Text -> Maybe PublicIdentity)
   -> (Int -> Maybe AeadKey)
-  -> SignedDocument
+  -> SignedDocument Unverified
   -> IO (Either String DataEvent)
-openDataEvent expectedVisibility findActor findEpoch document@SignedDocument {signedDocumentValue = value} =
-  case AesonTypes.parseEither parseHeader value of
+openDataEvent expectedVisibility findActor findEpoch document =
+  case AesonTypes.parseEither parseHeader (unverifiedDocumentValue document) of
     Left message -> pure (Left message)
     Right (repository, parents, trustHead, actor, epoch, payloadWire) -> case findActor actor of
       Nothing -> pure (Left ("unknown event actor: " <> Text.unpack actor))
       Just publicIdentity -> do
-        verified <- verifyDocument publicIdentity DomainDataEvent document
-        if not verified then pure (Left "invalid data-event signature") else do
-          opened <- case (expectedVisibility, payloadWire) of
-            (Public, Left plaintext) -> pure (Right plaintext)
-            (Public, Right _) ->
-              pure (Left "encrypted data event is not allowed in a public repository")
-            (Private, Left _) ->
-              pure (Left "plaintext data event is not allowed in a private repository")
-            (Private, Right (nonceText, cipherText)) ->
-              case (decodeBase64Url nonceText >>= mkAeadNonce, decodeBase64Url cipherText) of
-                (Right nonce, Right ciphertext) -> case findEpoch epoch of
-                  Nothing -> pure (Left ("missing epoch key: " <> show epoch))
-                  Just key -> do
-                    let associated = eventAssociatedData repository parents trustHead actor epoch nonceText
-                    plaintext <- aeadDecrypt key nonce (AssociatedData associated) ciphertext
-                    pure $ maybe (Left "event payload authentication failed") decodeJsonStrict plaintext
-                (Left message, _) -> pure (Left message)
-                (_, Left message) -> pure (Left message)
-          case opened >>= parseEventPayload of
-            Left message -> pure (Left message)
-            Right payload -> do
-              eventId <- signedDocumentId document
-              pure (Right DataEvent
-                { dataEventId = eventId
-                , dataEventRepository = repository
-                , dataEventParents = parents
-                , dataEventTrust = trustHead
-                , dataEventActor = actor
-                , dataEventEpoch = epoch
-                , dataEventPayload = payload
-                })
+        mVerified <- verifyDocument publicIdentity DomainDataEvent document
+        case mVerified of
+          Nothing -> pure (Left "invalid data-event signature")
+          Just verifiedDoc -> do
+            opened <- case (expectedVisibility, payloadWire) of
+              (Public, Left plaintext) -> pure (Right plaintext)
+              (Public, Right _) ->
+                pure (Left "encrypted data event is not allowed in a public repository")
+              (Private, Left _) ->
+                pure (Left "plaintext data event is not allowed in a private repository")
+              (Private, Right (nonceText, cipherText)) ->
+                case (decodeBase64Url nonceText >>= mkAeadNonce, decodeBase64Url cipherText) of
+                  (Right nonce, Right ciphertext) -> case findEpoch epoch of
+                    Nothing -> pure (Left ("missing epoch key: " <> show epoch))
+                    Just key -> do
+                      let associated = eventAssociatedData repository parents trustHead actor epoch nonceText
+                      plaintext <- aeadDecrypt key nonce (AssociatedData associated) ciphertext
+                      pure $ maybe (Left "event payload authentication failed") decodeJsonStrict plaintext
+                  (Left message, _) -> pure (Left message)
+                  (_, Left message) -> pure (Left message)
+            case opened >>= parseEventPayload of
+              Left message -> pure (Left message)
+              Right payload -> do
+                eventId <- signedDocumentId verifiedDoc
+                pure (Right DataEvent
+                  { dataEventId = eventId
+                  , dataEventRepository = repository
+                  , dataEventParents = parents
+                  , dataEventTrust = trustHead
+                  , dataEventActor = actor
+                  , dataEventEpoch = epoch
+                  , dataEventPayload = payload
+                  })
  where
   parseHeader = withObject "data event" $ \eventObject -> do
     rejectUnknownFields "data event"
@@ -733,8 +776,8 @@ eventAssociatedData repository parents trustHead actor epoch nonce = canonicalJs
   , "nonce" .= nonce
   ])
 
-documentCanonicalJson :: SignedDocument -> BS.ByteString
-documentCanonicalJson = canonicalJson . signedDocumentValue
+documentCanonicalJson :: SignedDocument phase -> BS.ByteString
+documentCanonicalJson = canonicalJson . sdValue
 
 signatureTranscript :: SigningDomain -> Value -> BS.ByteString
 signatureTranscript domain value =

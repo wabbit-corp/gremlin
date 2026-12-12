@@ -3310,7 +3310,7 @@ testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
   privRes <- openDataEvent Private
     (\fp -> if fp == publicIdentityFingerprint (identityPublic id1) then Just (identityPublic id1) else Nothing)
     (const Nothing)
-    plaintextDoc
+    (unverifyDocument plaintextDoc)
   assert "openDataEvent rejects plaintext payload in Private repo"
     (case privRes of Left _ -> True; Right _ -> False)
   eventKey <- deriveEventKey ctxPriv 0
@@ -3319,7 +3319,7 @@ testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
   pubRes <- openDataEvent Public
     (\fp -> if fp == publicIdentityFingerprint (identityPublic id1) then Just (identityPublic id1) else Nothing)
     (const (Just eventKey))
-    encDoc
+    (unverifyDocument encDoc)
   assert "openDataEvent rejects encrypted payload in Public repo"
     (case pubRes of Left _ -> True; Right _ -> False)
 
@@ -3865,10 +3865,10 @@ testPass1bEventPayload = withScratch "pass1b-payload" $ \directory -> do
         , "unexpected_field" .= True
         ]
   signedBad <- createDataEvent id1 (trustStateRepository state) PublicEvent [] (trustStateId state) 0 badPayload
-  openedBad <- openDataEvent Public findActor (const Nothing) signedBad
+  openedBad <- openDataEvent Public findActor (const Nothing) (unverifyDocument signedBad)
   assert "openDataEvent rejects payload with unknown fields" (isLeft openedBad)
   signedGood <- createDataEvent id1 (trustStateRepository state) PublicEvent [] (trustStateId state) 0 validDoc
-  openedGood <- openDataEvent Public findActor (const Nothing) signedGood
+  openedGood <- openDataEvent Public findActor (const Nothing) (unverifyDocument signedGood)
   case openedGood of
     Right ev -> case eventPayloadOp (dataEventPayload ev) of
       OpDocAdd d -> assertEqual "openDataEvent yields typed DocAddPayload" "doc-1" (daId d)

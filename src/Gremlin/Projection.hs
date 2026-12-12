@@ -64,7 +64,7 @@ appendPayload wrepo identity context payload = do
   tipDocuments <- readRefDocuments repo "refs/gremlin/data/"
   parents <- traverse (\(_, _, bytes) -> do
     document <- either (throwGremlinError ErrValidation . Text.pack) pure (decodeSignedDocument bytes)
-    signedDocumentId document) tipDocuments
+    unverifiedDocumentId document) tipDocuments
   visibility <- case trustStateVisibility state of
     Public -> pure PublicEvent
     Private -> PrivateEvent <$> deriveEventKey context epoch

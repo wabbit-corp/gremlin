@@ -66,7 +66,7 @@ import Gremlin.Event
   , decodeJsonStrict
   , decodeSignedDocument
   , rejectUnknownFields
-  , signedDocumentId
+  , unverifiedDocumentId
   )
 import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Identity (encodeBase64Url)
@@ -540,13 +540,13 @@ currentDataFrontier repo = do
   traverse location documents
  where
   location (_refName, objectId, value) = (, objectId) <$> documentId value
-  documentId bytes = either (throwGremlinError ErrTrust . Text.pack) signedDocumentId (decodeSignedDocument bytes)
+  documentId bytes = either (throwGremlinError ErrTrust . Text.pack) unverifiedDocumentId (decodeSignedDocument bytes)
 
 currentDataEvents :: Repository -> IO [(Text, Text)]
 currentDataEvents repo = readEvents repo DataEvents >>= traverse location
  where
   location (objectId, bytes) = (, objectId) <$> documentId bytes
-  documentId bytes = either (throwGremlinError ErrTrust . Text.pack) signedDocumentId (decodeSignedDocument bytes)
+  documentId bytes = either (throwGremlinError ErrTrust . Text.pack) unverifiedDocumentId (decodeSignedDocument bytes)
 
 validateReachabilityCache :: HostEnv -> Repository -> TrustContext -> RollbackAnchor -> IO Bool
 validateReachabilityCache hostEnv repo context anchored = do
@@ -566,7 +566,7 @@ verifyReachabilityCache repo cache = do
   stored <- readRefDocumentsAt repo [(eventId, objectId) | (eventId, objectId) <- locations]
   identifiers <- traverse (\(eventId, _objectId, bytes) -> do
     document <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeSignedDocument bytes)
-    actual <- signedDocumentId document
+    actual <- unverifiedDocumentId document
     pure (eventId == actual)) stored
   if not (and identifiers) then pure False else do
     currentTips <- map snd <$> listRefTips repo "refs/gremlin/data/"

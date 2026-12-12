@@ -51,12 +51,13 @@ import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Event
   ( SignedDocument
   , SigningDomain (DomainLease)
+  , Verified
   , decodeSignedDocument
   , encodeSignedDocument
   , rejectUnknownFields
   , signDocument
   , signedDocumentId
-  , signedDocumentValue
+  , unverifiedDocumentValue
   , verifyDocument
   )
 import Gremlin.Identity
@@ -303,7 +304,7 @@ compareLeaseRefDocuments refName localBytes remoteBytes = do
   decodeWire bytes = do
     document <- either (throwGremlinError ErrValidation . Text.pack) pure (decodeSignedDocument bytes)
     either (throwGremlinError ErrValidation . Text.pack) pure
-      (AesonTypes.parseEither parseJSON (signedDocumentValue document))
+      (AesonTypes.parseEither parseJSON (unverifiedDocumentValue document))
 
 validateClaimIdentity :: Text -> Text -> IO ()
 validateClaimIdentity agentId issueId = do
@@ -339,7 +340,7 @@ validateLease :: HostEnv -> TrustVerificationView -> Text -> BS.ByteString -> IO
 validateLease env view refName bytes = do
   document <- either (throwGremlinError ErrTrust . Text.pack) pure (decodeSignedDocument bytes)
   wire <- either (throwGremlinError ErrTrust . Text.pack) pure
-    (AesonTypes.parseEither parseJSON (signedDocumentValue document))
+    (AesonTypes.parseEither parseJSON (unverifiedDocumentValue document))
   unless (wireRepository wire == trustStateRepository (trustViewState view))
     (throwGremlinError ErrTrust "lease belongs to another repository")
   state <- maybe (throwGremlinError ErrTrust "lease refers to an unknown trust state") pure
@@ -350,9 +351,9 @@ validateLease env view refName bytes = do
     (Map.lookup (wireFingerprint wire) (trustStateMembers state))
   public <- parsePublicIdentityText (trustMemberPublicKey member)
     >>= either (throwGremlinError ErrTrust . Text.pack) pure
-  valid <- verifyDocument public DomainLease document
-  unless valid (throwGremlinError ErrTrust "invalid lease signature")
-  lease <- wireToLease document wire
+  verifiedDoc <- verifyDocument public DomainLease document >>= maybe
+    (throwGremlinError ErrTrust "invalid lease signature") pure
+  lease <- wireToLease verifiedDoc wire
   validateLeaseIssueId (leaseIssue lease)
   expectedRef <- leaseRef (leaseIssue lease) (leaseFingerprint lease) (leaseAgentId lease)
   unless (refName == expectedRef) $
@@ -368,7 +369,7 @@ validateLease env view refName bytes = do
     throwGremlinError ErrValidation "lease issue time is implausibly far in the future"
   pure lease
 
-wireToLease :: SignedDocument -> LeaseWire -> IO Lease
+wireToLease :: SignedDocument Verified -> LeaseWire -> IO Lease
 wireToLease document LeaseWire {..} = do
   issued <- parseTime wireIssuedAt
   expires <- parseTime wireExpiresAt
