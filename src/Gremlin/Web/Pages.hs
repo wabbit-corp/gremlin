@@ -31,14 +31,12 @@ import Data.Char (isHexDigit)
 import Data.IORef (IORef)
 import Data.List (find, groupBy, nub, sort, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import qualified Data.Text.Lazy as LazyText
-import qualified Data.Text.Lazy.Builder as Builder
 import Gremlin.Anchors (AnchorCheckResult (..), checkSourceAnchor)
 import Gremlin.Config
   ( ConfigEntry (..)
@@ -146,11 +144,43 @@ import Gremlin.Web.Api
   )
 import Gremlin.Web.Daemon (Revisions, pageRevision)
 import Gremlin.Web.GitFiles
+import Gremlin.Web.Html
+  ( Html
+  , action_
+  , aria_
+  , attr
+  , boolAttr
+  , class_
+  , data_
+  , doctype
+  , el
+  , for_
+  , href_
+  , id_
+  , intercalateHtml
+  , maybeHtml
+  , method_
+  , name_
+  , placeholder_
+  , rawHtml
+  , rel_
+  , renderHtml
+  , role_
+  , src_
+  , target_
+  , text
+  , title_
+  , ttext
+  , type_
+  , value_
+  , voidEl
+  , whenAttr
+  , whenHtml
+  )
 import Gremlin.Web.Markdown
   ( CommitSummary (..)
   , MarkdownLinkResolver (..)
   , RefTarget (..)
-  , escape
   , extractHexCandidates
   , extractMarkdownCandidates
   , extractMarkdownHeadings
@@ -162,13 +192,12 @@ import Gremlin.Web.Markdown
   , normalizePortablePath
   , orElse
   , renderCodeSpan
-  , renderMarkdownWithOffset
+  , renderMarkdownHtmlWithOffset
   , renderPlainWithAutolinks
   , resolveCommitSummaries
   , resolveMarkdownPath
   , splitLinkFragment
   , stripDuplicateLeadingHeading
-  , textBuilder
   , tshow
   , urlComponent
   )
@@ -266,9 +295,9 @@ editorRefsJson repositoryId workspace =
       , "files" .= object fileEntries
       ]
 
-editorBootstrapScript :: Value -> Text
+editorBootstrapScript :: Value -> Html
 editorBootstrapScript cfg =
-  "<script type='application/json' class='editor-bootstrap'>" <> safeJsonForScriptTag cfg <> "</script>"
+  el "script" [type_ "application/json", class_ "editor-bootstrap"] (rawHtml (safeJsonForScriptTag cfg))
 
 -- Extracts outbound links/mentions inside Markdown prose (issues, docs, repo .md)
 -- and merges them with explicit relations & backlinks for the Local Graph widget.
@@ -343,17 +372,33 @@ backlinkGraphEdges items fileMentions =
 noRepositoriesPage :: IORef Revisions -> [WatchedRepoView] -> IO Response
 noRepositoriesPage revisionRef repos = do
   revision <- pageRevision revisionRef Nothing
-  pure $ html status200 $ "<!doctype html><html lang='en'><head><meta charset='utf-8'>" <>
-    "<meta name='viewport' content='width=device-width,initial-scale=1'><title>Gremlin</title>" <>
-    "<script src='/theme.js'></script><style>" <>
-    styles <> "</style><script src='/live.js' data-revision='" <> escape revision <> "' data-repository='" <>
-    "' defer></script></head><body><main class='empty-daemon'><img src='/assets/gremlin-icon.png' alt=''>" <>
-    (if null repos then
-      "<h1>No repositories watched</h1><p>Run <code>gremlin serve</code> in a repository to add it.</p>"
-    else "<h1>Repository no longer watched</h1><p>Choose another repository:</p><nav>" <>
-      foldMap (\watched -> "<p><a href='/select?repo=" <> urlComponent (watchedViewId watched) <> "'>" <>
-        escape (Text.pack (repositoryRoot (watchedViewRepository watched))) <> "</a></p>") repos <> "</nav>") <>
-    "<p>The daemon will stop after 15 minutes without an attached browser.</p></main></body></html>"
+  pure $ html status200 $
+    doctype <>
+    el "html" [attr "lang" "en"]
+      ( el "head" []
+          ( voidEl "meta" [attr "charset" "utf-8"] <>
+            voidEl "meta" [name_ "viewport", attr "content" "width=device-width,initial-scale=1"] <>
+            el "title" [] (text "Gremlin") <>
+            el "script" [src_ "/theme.js"] mempty <>
+            el "style" [] (rawHtml styles) <>
+            el "script" [src_ "/live.js", data_ "revision" revision, data_ "repository" "", boolAttr "defer" True] mempty
+          ) <>
+        el "body" []
+          ( el "main" [class_ "empty-daemon"]
+              ( voidEl "img" [src_ "/assets/gremlin-icon.png", attr "alt" ""] <>
+                (if null repos
+                  then el "h1" [] (text "No repositories watched") <>
+                       el "p" [] (text "Run " <> el "code" [] (text "gremlin serve") <> text " in a repository to add it.")
+                  else el "h1" [] (text "Repository no longer watched") <>
+                       el "p" [] (text "Choose another repository:") <>
+                       el "nav" [] (foldMap (\watched ->
+                         el "p" [] $
+                           el "a" [href_ ("/select?repo=" <> urlComponent (watchedViewId watched))]
+                             (text (Text.pack (repositoryRoot (watchedViewRepository watched))))) repos)) <>
+                el "p" [] (text "The daemon will stop after 15 minutes without an attached browser.")
+              )
+          )
+      )
 
 
 dashboard :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
@@ -418,16 +463,23 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
           SortByImpact -> issueFlatList workspace tagMap issues
           SortByUpdated -> issueGroups workspace showGroupHeadings tagMap issues
       content =
-        "<div class='workspace-heading workspace-heading-row'><div><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>" <> escape title <> "</h1></div><a class='btn-primary new-issue-btn' href='/new'>+ New issue</a></div>" <>
-        "<div class='filter-toolbar'>" <>
-        listFilter repositoryId "/" hidden (filterQuery filters) "Filter by text, ID, tag, or tags:(a AND b)" <>
-        sortToggle issueView filters <> "</div>" <>
+        el "div" [class_ "workspace-heading workspace-heading-row"]
+          ( el "div" []
+              ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+                el "h1" [] (text title)
+              ) <>
+            el "a" [class_ "btn-primary new-issue-btn", href_ "/new"] (text "+ New issue")
+          ) <>
+        el "div" [class_ "filter-toolbar"]
+          ( listFilter repositoryId "/" hidden (filterQuery filters) "Filter by text, ID, tag, or tags:(a AND b)" <>
+            sortToggle issueView filters
+          ) <>
         quickFilterBar issueView filters <>
-        maybe "" (\err -> "<p class='form-error filter-error' role='alert'>Invalid tag expression: " <> escape err <> "</p>") filterNotice <>
+        maybeHtml filterNotice (\err ->
+          el "p" [class_ "form-error filter-error", role_ "alert"] (text ("Invalid tag expression: " <> err))) <>
         resultSummary issueView filters finalTotal (length issues) finalPage <>
         (case issueView of
-          StateIssues _ _ -> ""
+          StateIssues _ _ -> mempty
           _ -> statusSummary issueView filters finalStatusCounts) <>
         listHtml <>
         issuePagination issueView filters finalTotal finalPage
@@ -441,18 +493,20 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
   countRowStatuses rows =
     Map.toList $ Map.fromListWith (+) [(wiStatus row, 1 :: Int) | row <- rows]
 
-quickFilterBar :: IssueView -> IssueFilters -> Text
+quickFilterBar :: IssueView -> IssueFilters -> Html
 quickFilterBar view filters =
-  "<div class='quick-filters' aria-label='Quick filters'>" <>
-  chip "claimed" "Claimed" <> chip "unclaimed" "Unclaimed" <> chip "blocking" "Blocking others" <>
-  "</div>"
+  el "div" [class_ "quick-filters", aria_ "label" "Quick filters"] $
+    chip "claimed" "Claimed" <> chip "unclaimed" "Unclaimed" <> chip "blocking" "Blocking others"
  where
   chip key label =
     let active = filterQuick filters == Just key
         href = issuesHref view (filters {filterQuick = if active then Nothing else Just key})
-    in "<a class='quick-chip" <> (if active then " selected" else "") <> "'" <>
-       (if active then " aria-current='true'" else "") <> " href='" <> escape href <>
-       "'>" <> label <> "</a>"
+    in el "a"
+         ( [class_ ("quick-chip" <> if active then " selected" else "")] <>
+           whenAttr active (aria_ "current" "true") <>
+           [href_ href]
+         )
+         (text label)
 
 parseQueryTagExpression :: Maybe Text -> Maybe (Either Text TagExpression)
 parseQueryTagExpression Nothing = Nothing
@@ -462,16 +516,15 @@ parseQueryTagExpression (Just raw) =
        then Just (either (Left . renderTagParseError) Right (parseTagExpression (Text.strip (Text.drop 5 stripped))))
        else Nothing
 
-sortToggle :: IssueView -> IssueFilters -> Text
+sortToggle :: IssueView -> IssueFilters -> Html
 sortToggle view filters =
-  "<nav class='sort-toggle' aria-label='Sort issues'>" <>
-  sortLink SortByUpdated "Updated" <> sortLink SortByImpact "Impact" <> "</nav>"
+  el "nav" [class_ "sort-toggle", aria_ "label" "Sort issues"] $
+    sortLink SortByUpdated "Updated" <> sortLink SortByImpact "Impact"
  where
   sortLink mode label =
     let active = filterSort filters == mode
         href = issuesHref view (filters {filterSort = mode})
-    in "<a href='" <> escape href <> "'" <> (if active then " aria-current='true'" else "") <>
-       ">" <> label <> "</a>"
+    in el "a" ([href_ href] <> whenAttr active (aria_ "current" "true")) (text label)
 
 issueLimit :: Int
 issueLimit = 300
@@ -484,33 +537,35 @@ readPositivePage value = case reads (Text.unpack value) of
   [(number, "")] | number > (0 :: Integer) && number <= 1000000000 -> Just (fromInteger number)
   _ -> Nothing
 
-issuePagination :: IssueView -> IssueFilters -> Int -> Int -> Text
+issuePagination :: IssueView -> IssueFilters -> Int -> Int -> Html
 issuePagination view filters total current
-  | total <= issueLimit = ""
-  | otherwise = "<nav class='pagination result-summary' aria-label='Issue pages'>" <>
-      (if current > 1 then link (current - 1) "← Previous" else "") <>
-      " <span>Page " <> tshow current <> " of " <> tshow pages <> "</span> " <>
-      (if current < pages then link (current + 1) "Next →" else "") <> "</nav>"
- where
-  pages = (total + issueLimit - 1) `div` issueLimit
-  base = issuesHref view filters
-  link number label = "<a href='" <> escape (base <> (if "?" `Text.isInfixOf` base then "&" else "?") <>
-    "page=" <> tshow number) <> "'>" <> label <> "</a>"
-
-topPaginationInline :: IssueView -> IssueFilters -> Int -> Int -> Text
-topPaginationInline view filters total current
-  | total <= issueLimit = ""
+  | total <= issueLimit = mempty
   | otherwise =
-      " <span class='top-pagination'>" <>
-      (if current > 1 then link (current - 1) "← Prev" else "<span class='page-disabled'>← Prev</span>") <>
-      " <span>" <> tshow current <> "/" <> tshow pages <> "</span> " <>
-      (if current < pages then link (current + 1) "Next →" else "<span class='page-disabled'>Next →</span>") <>
-      "</span>"
+      el "nav" [class_ "pagination result-summary", aria_ "label" "Issue pages"] $
+        whenHtml (current > 1) (link (current - 1) "← Previous") <>
+        text " " <> el "span" [] (text ("Page " <> tshow current <> " of " <> tshow pages)) <> text " " <>
+        whenHtml (current < pages) (link (current + 1) "Next →")
  where
   pages = (total + issueLimit - 1) `div` issueLimit
   base = issuesHref view filters
-  link number label = "<a href='" <> escape (base <> (if "?" `Text.isInfixOf` base then "&" else "?") <>
-    "page=" <> tshow number) <> "'>" <> label <> "</a>"
+  link number label =
+    el "a" [href_ (base <> (if "?" `Text.isInfixOf` base then "&" else "?") <> "page=" <> tshow number)] (text label)
+
+topPaginationInline :: IssueView -> IssueFilters -> Int -> Int -> Html
+topPaginationInline view filters total current
+  | total <= issueLimit = mempty
+  | otherwise =
+      text " " <>
+      el "span" [class_ "top-pagination"]
+        ( (if current > 1 then link (current - 1) "← Prev" else el "span" [class_ "page-disabled"] (text "← Prev")) <>
+          text " " <> el "span" [] (text (tshow current <> "/" <> tshow pages)) <> text " " <>
+          (if current < pages then link (current + 1) "Next →" else el "span" [class_ "page-disabled"] (text "Next →"))
+        )
+ where
+  pages = (total + issueLimit - 1) `div` issueLimit
+  base = issuesHref view filters
+  link number label =
+    el "a" [href_ (base <> (if "?" `Text.isInfixOf` base then "&" else "?") <> "page=" <> tshow number)] (text label)
 
 toWebIssueScope :: IssueView -> WebIssueScope
 toWebIssueScope = \case
@@ -582,25 +637,37 @@ queryHref parameters = "?" <> Text.intercalate "&"
 -- A plain GET form, so filtering works without JavaScript; live.js applies it
 -- while typing. The repository selector is a field because a GET submission
 -- replaces the action's query string.
-listFilter :: Text -> Text -> [(Text, Text)] -> Maybe Text -> Text -> Text
+listFilter :: Text -> Text -> [(Text, Text)] -> Maybe Text -> Text -> Html
 listFilter repositoryId action hidden current label =
-  "<form class='list-filter' role='search' method='get' action='" <> action <> "'>" <>
-  foldMap (uncurry hiddenField) (("repo", repositoryId) : hidden) <>
-  "<label class='visually-hidden' for='list-filter-q'>" <> label <> "</label>" <>
-  "<input id='list-filter-q' type='search' name='q' value='" <> escape (fromMaybe "" current) <>
-  "' placeholder='" <> label <> "…' autocomplete='off' spellcheck='false'>" <>
-  "<button type='submit'>Filter</button></form>"
+  el "form" [class_ "list-filter", role_ "search", method_ "get", action_ action] $
+    foldMap (uncurry hiddenField) (("repo", repositoryId) : hidden) <>
+    el "label" [class_ "visually-hidden", for_ "list-filter-q"] (text label) <>
+    voidEl "input"
+      [ id_ "list-filter-q"
+      , type_ "search"
+      , name_ "q"
+      , value_ (fromMaybe "" current)
+      , placeholder_ (label <> "…")
+      , attr "autocomplete" "off"
+      , attr "spellcheck" "false"
+      ] <>
+    el "button" [type_ "submit"] (text "Filter")
 
-hiddenField :: Text -> Text -> Text
-hiddenField name value = "<input type='hidden' name='" <> name <> "' value='" <> escape value <> "'>"
+hiddenField :: Text -> Text -> Html
+hiddenField name value = voidEl "input" [type_ "hidden", name_ name, value_ value]
 
-resultSummary :: IssueView -> IssueFilters -> Int -> Int -> Int -> Text
+resultSummary :: IssueView -> IssueFilters -> Int -> Int -> Int -> Html
 resultSummary issueView filters total shown pageNumber
-  | not (filtered filters) && shown >= total = ""
-  | otherwise = "<div class='result-summary-row'><p class='result-summary'>" <> count <>
-      (if filtered filters
-        then " · <a href='" <> escape (issuesHref issueView noFilters) <> "'>Clear filters</a>"
-        else "") <> "</p>" <> topPaginationInline issueView filters total pageNumber <> "</div>"
+  | not (filtered filters) && shown >= total = mempty
+  | otherwise =
+      el "div" [class_ "result-summary-row"]
+        ( el "p" [class_ "result-summary"]
+            ( text count <>
+              whenHtml (filtered filters)
+                (text " · " <> el "a" [href_ (issuesHref issueView noFilters)] (text "Clear filters"))
+            ) <>
+          topPaginationInline issueView filters total pageNumber
+        )
  where
   count
     | shown < total = "Showing " <> tshow ((pageNumber - 1) * issueLimit + 1) <> "–" <>
@@ -608,30 +675,32 @@ resultSummary issueView filters total shown pageNumber
     | total == 1 = "1 matching issue"
     | otherwise = tshow total <> " matching issues"
 
-statusSummary :: IssueView -> IssueFilters -> [(Text, Int)] -> Text
+statusSummary :: IssueView -> IssueFilters -> [(Text, Int)] -> Html
 statusSummary view filters counts
-  | null present = ""
-  | otherwise = "<nav class='status-summary' aria-label='Issues by status'>" <>
-      foldMap item present <> "</nav>"
+  | null present = mempty
+  | otherwise = el "nav" [class_ "status-summary", aria_ "label" "Issues by status"] (foldMap item present)
  where
   present = sortOn (statusRank . fst) (filter ((> 0) . snd) counts)
   archived = case view of ArchivedIssues -> True; StateIssues _ value -> value; _ -> False
-  item (status, count) = "<a href='" <> escape (issuesHref (StateIssues status archived) filters) <> "'><strong>" <> tshow count <>
-    "</strong><span><i class='status-dot status-" <> statusClass status <> "'></i>" <>
-    escape (statusLabel status) <> "</span></a>"
+  item (status, count) =
+    el "a" [href_ (issuesHref (StateIssues status archived) filters)] $
+      el "strong" [] (ttext count) <>
+      el "span" [] (el "i" [class_ ("status-dot status-" <> statusClass status)] mempty <> text (statusLabel status))
 
-issueEmptyState :: IssueView -> IssueFilters -> Text
+issueEmptyState :: IssueView -> IssueFilters -> Html
 issueEmptyState issueView filters
   | filtered filters = emptyState False "No matching issues"
-      ("Nothing in " <> Text.toLower (viewName issueView) <> " matches these filters. <a href='" <>
-       escape (issuesHref issueView noFilters) <> "'>Clear filters</a>")
+      ( text ("Nothing in " <> Text.toLower (viewName issueView) <> " matches these filters. ") <>
+        el "a" [href_ (issuesHref issueView noFilters)] (text "Clear filters")
+      )
   | otherwise = case issueView of
-      OpenIssues -> emptyState True "Clear for now" "No open work."
-      CurrentIssues -> emptyState False "No issues yet" "Create one with <code>gremlin issue add</code>."
+      OpenIssues -> emptyState True "Clear for now" (text "No open work.")
+      CurrentIssues -> emptyState False "No issues yet"
+        (text "Create one with " <> el "code" [] (text "gremlin issue add") <> text ".")
       ArchivedIssues -> emptyState False "Nothing archived"
-        "Issues archived with <code>gremlin issue archive</code> appear here."
+        (text "Issues archived with " <> el "code" [] (text "gremlin issue archive") <> text " appear here.")
       StateIssues state _ -> emptyState False ("No " <> Text.toLower (statusLabel state) <> " issues")
-        "Choose Open work or All issues to see other states."
+        (text "Choose Open work or All issues to see other states.")
 
 issuePage :: [WatchedRepoView] -> Text -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Text -> Maybe (Status, FormFailure) -> IO Response
@@ -685,13 +754,24 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
     Just (WebIssueRemoved WebIssueRemovedRecord {..}) ->
         render pageStatus "Removed issue" $
           breadcrumb "/" "Open work" <>
-          "<header class='record-header'><div class='record-title'><p class='eyebrow'>Issue tombstone</p>" <>
-          "<h1>Removed issue</h1></div><div class='record-status'><span class='status status-cancelled'>Removed</span></div>" <>
-          "<p class='record-meta'><code>" <> escape wirId <> "</code><span>Removed " <>
-          timeElement displayTimestamp wirRemovedAt <> " by " <> escape wirActor <>
-          maybe "" (\value -> " (" <> escape value <> ")") wirAgentId <> "</span></p></header>" <>
-          "<article class='markdown paper'><p>" <> escape wirReason <> "</p></article>" <>
-          maybe "" unsentResponse formFailure
+          el "header" [class_ "record-header"]
+            ( el "div" [class_ "record-title"]
+                ( el "p" [class_ "eyebrow"] (text "Issue tombstone") <>
+                  el "h1" [] (text "Removed issue")
+                ) <>
+              el "div" [class_ "record-status"]
+                (el "span" [class_ "status status-cancelled"] (text "Removed")) <>
+              el "p" [class_ "record-meta"]
+                ( el "code" [] (text wirId) <>
+                  el "span" []
+                    ( text "Removed " <> timeElement displayTimestamp wirRemovedAt <>
+                      text (" by " <> wirActor) <>
+                      maybeHtml wirAgentId (\value -> text (" (" <> value <> ")"))
+                    )
+                )
+            ) <>
+          el "article" [class_ "markdown paper"] (el "p" [] (text wirReason)) <>
+          maybeHtml formFailure unsentResponse
     Just (WebIssueActive WebIssueActiveRecord {..}) ->
         let issueId = wiaId
             title = wiaTitle
@@ -706,26 +786,32 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
             issueRevision = wiaRevision
             blockerCount = Map.findWithDefault 0 issueId (workspaceBlockerCounts workspace)
             whyHtml = if archived || status `elem` ["done", "cancelled"]
-              then ""
-              else maybe "" (whyPanel workspace) (explainWhy (workspaceConfig workspace) (workspaceHealthGraph workspace) issueId)
-            waitingBadge = if status == "ready" && blockerCount > 0 && not archived
-              then "<span class='status status-waiting' title='Status is ready, but " <> tshow blockerCount <>
-                   " prerequisite(s) are not done yet'>Waiting on " <> tshow blockerCount <> "</span>"
-              else ""
+              then mempty
+              else maybeHtml (explainWhy (workspaceConfig workspace) (workspaceHealthGraph workspace) issueId) (whyPanel workspace)
+            waitingBadge = whenHtml (status == "ready" && blockerCount > 0 && not archived) $
+              el "span"
+                [ class_ "status status-waiting"
+                , title_ ("Status is ready, but " <> tshow blockerCount <> " prerequisite(s) are not done yet")
+                ]
+                (text ("Waiting on " <> tshow blockerCount))
             unblocksCount = Map.findWithDefault 0 issueId (workspaceUnblocks workspace)
-            unblocksBadge = if unblocksCount > 0
-              then "<span class='status status-impact' title='Unblocks " <> tshow unblocksCount <>
-                   " downstream issue(s) including transitive dependents'>Unblocks " <> tshow unblocksCount <> "</span>"
-              else ""
+            unblocksBadge = whenHtml (unblocksCount > 0) $
+              el "span"
+                [ class_ "status status-impact"
+                , title_ ("Unblocks " <> tshow unblocksCount <> " downstream issue(s) including transitive dependents")
+                ]
+                (text ("Unblocks " <> tshow unblocksCount))
             showJumpBar = length comments >= 3 || Text.length body > 1500
-            jumpBar = if showJumpBar
-              then "<nav class='jump-bar' aria-label='Issue sections'>" <>
-                   "<a href='#triage'>Triage</a>" <>
-                   (if null outgoing && null incoming then "" else "<a href='#relations'>Relations (" <> tshow (length outgoing + length incoming) <> ")</a>") <>
-                   (if totalBacklinks == 0 then "" else "<a href='#backlinks'>Mentioned in (" <> tshow totalBacklinks <> ")</a>") <>
-                   "<a href='#comments'>Comments (" <> tshow (length comments) <> ")</a>" <>
-                   (if archived then "" else "<a href='#respond'>Respond</a>") <> "</nav>"
-              else ""
+            jumpBar = whenHtml showJumpBar $
+              el "nav" [class_ "jump-bar", aria_ "label" "Issue sections"]
+                ( el "a" [href_ "#triage"] (text "Triage") <>
+                  whenHtml (not (null outgoing && null incoming))
+                    (el "a" [href_ "#relations"] (text ("Relations (" <> tshow (length outgoing + length incoming) <> ")"))) <>
+                  whenHtml (totalBacklinks > 0)
+                    (el "a" [href_ "#backlinks"] (text ("Mentioned in (" <> tshow totalBacklinks <> ")"))) <>
+                  el "a" [href_ "#comments"] (text ("Comments (" <> tshow (length comments) <> ")")) <>
+                  whenHtml (not archived) (el "a" [href_ "#respond"] (text "Respond"))
+                )
             repoQuery = "?repo=" <> urlComponent repositoryId
             relOutEdges =
               [ (wirOtherId, "issue", Text.take 8 wirOtherId, if Text.null wirOtherTitle then Text.take 8 wirOtherId else wirOtherTitle, wirRelKind, wirRelKind)
@@ -765,47 +851,61 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
               , "reviewTargetId" .= issueId
               ]
             bodyPaper = if archived
-              then "<article class='markdown paper'>" <> renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article>"
-              else "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-issue-" <>
-                   escape issueId <> "'>" <> editorBootstrapScript issueEditorCfg <>
-                   "<article class='markdown' data-gremlin-ssr='true'>" <>
-                   renderWorkspaceMarkdownAt 1 workspace Nothing body <> "</article></div>"
+              then el "article" [class_ "markdown paper"] (renderWorkspaceMarkdownAt 1 workspace Nothing body)
+              else el "div" [class_ "paper ged-host", data_ "gremlin-editor" "true", data_ "live-key" ("gremlin-editor-issue-" <> issueId)]
+                     ( editorBootstrapScript issueEditorCfg <>
+                       el "article" [class_ "markdown", data_ "gremlin-ssr" "true"]
+                         (renderWorkspaceMarkdownAt 1 workspace Nothing body)
+                     )
         in render pageStatus title $
-          "<div class='doc-layout'><div class='doc-main'>" <>
-          breadcrumb "/" "Open work" <>
-          "<header class='record-header'><div class='record-title'><p class='eyebrow'>Issue</p><h1>" <>
-          escape title <> "</h1></div><div class='record-status'>" <> statusBadge status <> waitingBadge <> unblocksBadge <>
-          (if archived then "<span class='status status-archived'>Archived</span>" else "") <> "</div>" <>
-          editableTagRow csrfToken archived (workspaceAllTags workspace) tags <>
-          "<p class='record-meta'><span class='id-with-copy'><code>" <> escape issueId <> "</code>" <>
-          copyButton issueId "Copy full issue ID" <> "</span><span>Created " <>
-          timeElement displayTimestamp created <> "</span><span>Updated " <>
-          timeElement displayTimestamp updated <> "</span>" <> renderRepositoryState branch commit dirty <>
-          "</p>" <> claimSummary csrfToken localFingerprint claims formFailure <> jumpBar <> "</header>" <>
-          whyHtml <>
-          bodyPaper <>
-          triageSection csrfToken title body status archived (not (null claims)) failingAnchorCount formFailure <>
-          relationSection csrfToken archived outgoing incoming formFailure <>
-          backlinksSection "issue" issueId backlinks fileMentions convMentions <>
-          (if null anchors then "" else detailSection "Source anchors" (anchorStatusList anchorStatuses)) <>
-          commentSection workspace comments <>
-          issueActions csrfToken commentAction rejectAction status archived formFailure <>
-          "</div><aside class='outline-rail' data-gremlin-outline='true' aria-label='On this page' hidden></aside></div>"
+          el "div" [class_ "doc-layout"]
+            ( el "div" [class_ "doc-main"]
+                ( breadcrumb "/" "Open work" <>
+                  el "header" [class_ "record-header"]
+                    ( el "div" [class_ "record-title"]
+                        ( el "p" [class_ "eyebrow"] (text "Issue") <>
+                          el "h1" [] (text title)
+                        ) <>
+                      el "div" [class_ "record-status"]
+                        ( statusBadge status <> waitingBadge <> unblocksBadge <>
+                          whenHtml archived (el "span" [class_ "status status-archived"] (text "Archived"))
+                        ) <>
+                      editableTagRow csrfToken archived (workspaceAllTags workspace) tags <>
+                      el "p" [class_ "record-meta"]
+                        ( el "span" [class_ "id-with-copy"]
+                            (el "code" [] (text issueId) <> copyButton issueId "Copy full issue ID") <>
+                          el "span" [] (text "Created " <> timeElement displayTimestamp created) <>
+                          el "span" [] (text "Updated " <> timeElement displayTimestamp updated) <>
+                          renderRepositoryState branch commit dirty
+                        ) <>
+                      claimSummary csrfToken localFingerprint claims formFailure <>
+                      jumpBar
+                    ) <>
+                  whyHtml <>
+                  bodyPaper <>
+                  triageSection csrfToken title body status archived (not (null claims)) failingAnchorCount formFailure <>
+                  relationSection csrfToken archived outgoing incoming formFailure <>
+                  backlinksSectionHtml "issue" issueId backlinks fileMentions convMentions <>
+                  whenHtml (not (null anchors)) (detailSection "Source anchors" (anchorStatusList anchorStatuses)) <>
+                  commentSection workspace comments <>
+                  issueActions csrfToken commentAction rejectAction status archived formFailure
+                ) <>
+              el "aside" [class_ "outline-rail", data_ "gremlin-outline" "true", aria_ "label" "On this page", boolAttr "hidden" True] mempty
+            )
     _ -> render status404 "Issue not found" $
       breadcrumb "/" "Open work" <>
       emptyState False "Issue not found"
-        ("No issue with ID <code>" <> escape identifier <> "</code> exists in this repository.") <>
-      maybe "" unsentResponse formFailure
+        (text "No issue with ID " <> el "code" [] (text identifier) <> text " exists in this repository.") <>
+      maybeHtml formFailure unsentResponse
 
-copyButton :: Text -> Text -> Text
+copyButton :: Text -> Text -> Html
 copyButton value label =
-  "<button type='button' class='copy-btn' data-copy='" <> escape value <>
-  "' title='" <> escape label <> "' aria-label='" <> escape label <> "'>⧉</button>"
+  el "button" [type_ "button", class_ "copy-btn", data_ "copy" value, title_ label, aria_ "label" label] (text "⧉")
 
-tagDatalist :: [Text] -> Text
+tagDatalist :: [Text] -> Html
 tagDatalist tags =
-  "<datalist id='repo-tags-list'>" <>
-  foldMap (\t -> "<option value='" <> escape t <> "'></option>") tags <> "</datalist>"
+  el "datalist" [id_ "repo-tags-list"] $
+    foldMap (\t -> el "option" [value_ t] mempty) tags
 
 newIssuePage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Maybe (Status, FormFailure) -> IO Response
@@ -820,50 +920,90 @@ newIssuePage repos csrfToken repo database leases refs markdown revisionRef repo
       initialTags = fromMaybe "" (formFailure >>= failureTags)
       initialDependsOn = fromMaybe "" (formFailure >>= failureDependsOn)
       statusOption value label =
-        "<option value='" <> value <> "'" <> (if initialStatus == value then " selected" else "") <>
-        ">" <> label <> "</option>"
+        el "option" [value_ value, boolAttr "selected" (initialStatus == value)] (text label)
       content =
         breadcrumb "/" "Open work" <>
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>New issue</h1></div>" <>
-        "<section class='paper create-issue-panel'>" <>
-        maybe "" failureNotice formFailure <>
-        "<form method='post' action='/issues' class='create-issue-form' data-live-key='create-issue-form'>" <>
-        hiddenField "csrf" csrfToken <>
-        "<div class='form-field'><label for='new-issue-title'>Title</label>" <>
-        "<input id='new-issue-title' type='text' name='title' required maxlength='300' value='" <> escape initialTitle <>
-        "' placeholder='Short, specific summary of the issue or decision…'></div>" <>
-        "<div class='form-row'>" <>
-        "<div class='form-field'><label for='new-issue-status'>Initial status</label>" <>
-        "<select id='new-issue-status' name='status'>" <>
-        statusOption "ready" "Ready" <> statusOption "backlog" "Backlog" <>
-        statusOption "blocked" "Blocked" <> statusOption "in_progress" "In progress" <>
-        "</select></div>" <>
-        "<div class='form-field'><label for='new-issue-tags'>Tags</label>" <>
-        "<input id='new-issue-tags' type='text' name='tags' list='repo-tags-list' value='" <> escape initialTags <>
-        "' placeholder='e.g. bug, ui, decision'></div>" <>
-        "<div class='form-field'><label for='new-issue-dep'>Depends on (optional)</label>" <>
-        "<input id='new-issue-dep' type='text' name='depends_on' value='" <> escape initialDependsOn <>
-        "' placeholder='Issue ID or 8-char prefix…'></div></div>" <>
-        tagDatalist (workspaceAllTags workspace) <>
-        "<div class='form-field'><label for='new-issue-body'>Description (Markdown)</label>" <>
-        "<div class='ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-new-issue'>" <>
-        editorBootstrapScript (object
-          [ "kind" .= ("new-issue" :: Text)
-          , "repoId" .= repositoryId
-          , "key" .= ("new-issue" :: Text)
-          , "content" .= initialBody
-          , "editable" .= True
-          , "searchUrl" .= ("/api/search?repo=" <> urlComponent repositoryId)
-          , "assetBaseUrl" .= ("/api/file/asset?repo=" <> urlComponent repositoryId)
-          , "formFieldSelector" .= ("#new-issue-body" :: Text)
-          , "placeholder" .= ("Context, acceptance criteria, math, tables, or links to files…" :: Text)
-          , "refs" .= editorRefsJson repositoryId workspace
-          ]) <>
-        "<textarea id='new-issue-body' name='body' maxlength='65536' placeholder='Context, acceptance criteria, or links to files…'>\n" <>
-        escape initialBody <> "</textarea></div></div>" <>
-        "<div class='form-actions'><button type='submit' class='btn-primary'>Create issue</button>" <>
-        "<a class='btn-secondary' href='/'>Cancel</a></div></form></section>"
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text "New issue")
+          ) <>
+        el "section" [class_ "paper create-issue-panel"]
+          ( maybeHtml formFailure failureNotice <>
+            el "form" [method_ "post", action_ "/issues", class_ "create-issue-form", data_ "live-key" "create-issue-form"]
+              ( hiddenField "csrf" csrfToken <>
+                el "div" [class_ "form-field"]
+                  ( el "label" [for_ "new-issue-title"] (text "Title") <>
+                    voidEl "input"
+                      [ id_ "new-issue-title"
+                      , type_ "text"
+                      , name_ "title"
+                      , boolAttr "required" True
+                      , attr "maxlength" "300"
+                      , value_ initialTitle
+                      , placeholder_ "Short, specific summary of the issue or decision…"
+                      ]
+                  ) <>
+                el "div" [class_ "form-row"]
+                  ( el "div" [class_ "form-field"]
+                      ( el "label" [for_ "new-issue-status"] (text "Initial status") <>
+                        el "select" [id_ "new-issue-status", name_ "status"]
+                          ( statusOption "ready" "Ready" <> statusOption "backlog" "Backlog" <>
+                            statusOption "blocked" "Blocked" <> statusOption "in_progress" "In progress"
+                          )
+                      ) <>
+                    el "div" [class_ "form-field"]
+                      ( el "label" [for_ "new-issue-tags"] (text "Tags") <>
+                        voidEl "input"
+                          [ id_ "new-issue-tags"
+                          , type_ "text"
+                          , name_ "tags"
+                          , attr "list" "repo-tags-list"
+                          , value_ initialTags
+                          , placeholder_ "e.g. bug, ui, decision"
+                          ]
+                      ) <>
+                    el "div" [class_ "form-field"]
+                      ( el "label" [for_ "new-issue-dep"] (text "Depends on (optional)") <>
+                        voidEl "input"
+                          [ id_ "new-issue-dep"
+                          , type_ "text"
+                          , name_ "depends_on"
+                          , value_ initialDependsOn
+                          , placeholder_ "Issue ID or 8-char prefix…"
+                          ]
+                      )
+                  ) <>
+                tagDatalist (workspaceAllTags workspace) <>
+                el "div" [class_ "form-field"]
+                  ( el "label" [for_ "new-issue-body"] (text "Description (Markdown)") <>
+                    el "div" [class_ "ged-host", data_ "gremlin-editor" "true", data_ "live-key" "gremlin-editor-new-issue"]
+                      ( editorBootstrapScript (object
+                          [ "kind" .= ("new-issue" :: Text)
+                          , "repoId" .= repositoryId
+                          , "key" .= ("new-issue" :: Text)
+                          , "content" .= initialBody
+                          , "editable" .= True
+                          , "searchUrl" .= ("/api/search?repo=" <> urlComponent repositoryId)
+                          , "assetBaseUrl" .= ("/api/file/asset?repo=" <> urlComponent repositoryId)
+                          , "formFieldSelector" .= ("#new-issue-body" :: Text)
+                          , "placeholder" .= ("Context, acceptance criteria, math, tables, or links to files…" :: Text)
+                          , "refs" .= editorRefsJson repositoryId workspace
+                          ]) <>
+                        el "textarea"
+                          [ id_ "new-issue-body"
+                          , name_ "body"
+                          , attr "maxlength" "65536"
+                          , placeholder_ "Context, acceptance criteria, or links to files…"
+                          ]
+                          (text ("\n" <> initialBody))
+                      )
+                  ) <>
+                el "div" [class_ "form-actions"]
+                  ( el "button" [type_ "submit", class_ "btn-primary"] (text "Create issue") <>
+                    el "a" [class_ "btn-secondary", href_ "/"] (text "Cancel")
+                  )
+              )
+          )
   pure (html pageStatus (page revision repositoryId "New issue" repos repo workspace NavRecord content))
 
 newDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
@@ -877,7 +1017,7 @@ newDocumentPage repos csrfToken repo database leases refs markdown revisionRef r
       initialTitle = maybe "" docFailureTitle formFailure
       initialTags = maybe "" docFailureTags formFailure
       initialContent = maybe "" docFailureContent formFailure
-      errBanner = maybe "" (\f -> "<p class='form-error' role='alert'>" <> escape (docFailureMessage f) <> "</p>") formFailure
+      errBanner = maybeHtml formFailure (\f -> el "p" [class_ "form-error", role_ "alert"] (text (docFailureMessage f)))
       docEditorCfg = object
         [ "kind" .= ("new-doc" :: Text)
         , "repoId" .= repositoryId
@@ -892,30 +1032,69 @@ newDocumentPage repos csrfToken repo database leases refs markdown revisionRef r
         ]
       content =
         breadcrumb "/docs" "Documents" <>
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>New document</h1></div>" <>
-        "<section class='paper create-issue-panel'>" <>
-        errBanner <>
-        "<form method='post' action='/docs' class='create-issue-form' data-live-key='create-doc-form'>" <>
-        hiddenField "csrf" csrfToken <>
-        "<div class='form-field'><label for='new-doc-path'>Virtual path</label>" <>
-        "<input id='new-doc-path' type='text' name='path' required maxlength='300' value='" <> escape initialPath <>
-        "' placeholder='gremlin:/notes/architecture.md'></div>" <>
-        "<div class='form-row'>" <>
-        "<div class='form-field'><label for='new-doc-title'>Title (optional)</label>" <>
-        "<input id='new-doc-title' type='text' name='title' maxlength='300' value='" <> escape initialTitle <>
-        "' placeholder='Defaults to filename'></div>" <>
-        "<div class='form-field'><label for='new-doc-tags'>Tags (optional)</label>" <>
-        "<input id='new-doc-tags' type='text' name='tags' list='repo-tags-list' value='" <> escape initialTags <>
-        "' placeholder='e.g. design, architecture'></div></div>" <>
-        tagDatalist (workspaceAllTags workspace) <>
-        "<div class='form-field'><label for='new-doc-content'>Content (Markdown)</label>" <>
-        "<div class='ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-new-doc'>" <>
-        editorBootstrapScript docEditorCfg <>
-        "<textarea id='new-doc-content' name='content' placeholder='Write project memory Markdown…'>\n" <>
-        escape initialContent <> "</textarea></div></div>" <>
-        "<div class='form-actions'><button type='submit' class='btn-primary'>Create document</button>" <>
-        "<a class='btn-secondary' href='/docs'>Cancel</a></div></form></section>"
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text "New document")
+          ) <>
+        el "section" [class_ "paper create-issue-panel"]
+          ( errBanner <>
+            el "form" [method_ "post", action_ "/docs", class_ "create-issue-form", data_ "live-key" "create-doc-form"]
+              ( hiddenField "csrf" csrfToken <>
+                el "div" [class_ "form-field"]
+                  ( el "label" [for_ "new-doc-path"] (text "Virtual path") <>
+                    voidEl "input"
+                      [ id_ "new-doc-path"
+                      , type_ "text"
+                      , name_ "path"
+                      , boolAttr "required" True
+                      , attr "maxlength" "300"
+                      , value_ initialPath
+                      , placeholder_ "gremlin:/notes/architecture.md"
+                      ]
+                  ) <>
+                el "div" [class_ "form-row"]
+                  ( el "div" [class_ "form-field"]
+                      ( el "label" [for_ "new-doc-title"] (text "Title (optional)") <>
+                        voidEl "input"
+                          [ id_ "new-doc-title"
+                          , type_ "text"
+                          , name_ "title"
+                          , attr "maxlength" "300"
+                          , value_ initialTitle
+                          , placeholder_ "Defaults to filename"
+                          ]
+                      ) <>
+                    el "div" [class_ "form-field"]
+                      ( el "label" [for_ "new-doc-tags"] (text "Tags (optional)") <>
+                        voidEl "input"
+                          [ id_ "new-doc-tags"
+                          , type_ "text"
+                          , name_ "tags"
+                          , attr "list" "repo-tags-list"
+                          , value_ initialTags
+                          , placeholder_ "e.g. design, architecture"
+                          ]
+                      )
+                  ) <>
+                tagDatalist (workspaceAllTags workspace) <>
+                el "div" [class_ "form-field"]
+                  ( el "label" [for_ "new-doc-content"] (text "Content (Markdown)") <>
+                    el "div" [class_ "ged-host", data_ "gremlin-editor" "true", data_ "live-key" "gremlin-editor-new-doc"]
+                      ( editorBootstrapScript docEditorCfg <>
+                        el "textarea"
+                          [ id_ "new-doc-content"
+                          , name_ "content"
+                          , placeholder_ "Write project memory Markdown…"
+                          ]
+                          (text ("\n" <> initialContent))
+                      )
+                  ) <>
+                el "div" [class_ "form-actions"]
+                  ( el "button" [type_ "submit", class_ "btn-primary"] (text "Create document") <>
+                    el "a" [class_ "btn-secondary", href_ "/docs"] (text "Cancel")
+                  )
+              )
+          )
   pure (html pageStatus (page revision repositoryId "New document" repos repo workspace NavDocuments content))
 
 decisionsPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
@@ -934,20 +1113,22 @@ decisionsPage repos csrfToken repo database leases refs markdown revisionRef rep
         ]
   workspace <- withResolvedCommits repo workspace0 decisionBodies
   cards <- traverse (renderDecisionCard workspace csrfToken autoExpand issueInfo) waiting
-  let summaryLine = if null waiting
-        then ""
-        else "<p class='result-summary'>" <> tshow (length waiting) <>
-          (if length waiting == 1 then " decision" else " decisions") <>
-          " waiting on your input · blocking " <> tshow totalBlocked <>
-          (if totalBlocked == 1 then " downstream task" else " downstream tasks") <> "</p>"
+  let summaryLine = whenHtml (not (null waiting)) $
+        el "p" [class_ "result-summary"] $
+          text (tshow (length waiting) <>
+            (if length waiting == 1 then " decision" else " decisions") <>
+            " waiting on your input · blocking " <> tshow totalBlocked <>
+            (if totalBlocked == 1 then " downstream task" else " downstream tasks"))
       content =
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>Decisions waiting on you</h1></div>" <>
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text "Decisions waiting on you")
+          ) <>
         summaryLine <>
         (if null waiting
           then emptyState True "No pending decisions"
-            "No agents or tasks are currently blocked on a human decision."
-          else "<div class='decision-list'>" <> mconcat cards <> "</div>")
+            (text "No agents or tasks are currently blocked on a human decision.")
+          else el "div" [class_ "decision-list"] (mconcat cards))
   pure (html status200 (page revision repositoryId "Decisions" repos repo workspace NavDecisions content))
  where
   renderDecisionCard workspace csrf autoExpand issueInfo WaitingOnUser {..} = do
@@ -958,33 +1139,57 @@ decisionsPage repos csrfToken repo database leases refs markdown revisionRef rep
         waitingLinks = foldMap (\wid ->
           let wTitle = Map.findWithDefault (Text.take 8 wid) wid (workspaceIssueTitles workspace)
               (_, wStatus, _) = Map.findWithDefault ("", "ready", "") wid issueInfo
-          in "<li><a href='/issue/" <> escape wid <> "'>" <> statusBadge wStatus <> "<span>" <>
-             escape wTitle <> "</span><code>" <> escape (Text.take 8 wid) <> "</code></a></li>") waitingIssues
+          in el "li" [] $
+               el "a" [href_ ("/issue/" <> wid)] $
+                 statusBadge wStatus <> el "span" [] (text wTitle) <> el "code" [] (text (Text.take 8 wid))) waitingIssues
     pure $
-      "<article class='decision-card' data-live-key='decision:" <> escape waitingDecisionId <> "'>" <>
-      "<header class='decision-top'><div class='decision-badges'>" <> statusBadge st <>
-      "<span class='status status-impact' title='Unblocks " <> tshow unblocks <> " downstream issue(s)'>Unblocks " <> tshow unblocks <> "</span>" <>
-      "<span class='id-with-copy'><code>" <> escape (Text.take 8 waitingDecisionId) <> "</code>" <>
-      copyButton waitingDecisionId "Copy issue ID" <> "</span></div>" <>
-      (if Text.null upd then "" else timeElement displayDate upd) <> "</header>" <>
-      "<h2 class='decision-title'><a href='/issue/" <> escape waitingDecisionId <> "'>" <> escape waitingDecisionTitle <> "</a></h2>" <>
-      (if Text.null excerpt then "" else "<p class='decision-excerpt'>" <> escape excerpt <> "</p>") <>
-      "<details class='decision-expand' data-live-key='decision-expand:" <> escape waitingDecisionId <> "'" <>
-      (if autoExpand then " open" else "") <> "><summary>Details &amp; answer" <>
-      (if null waitingIssues then "" else " · " <> tshow (length waitingIssues) <>
-        (if length waitingIssues == 1 then " waiting task" else " waiting tasks")) <> "</summary>" <>
-      (if Text.null (Text.strip body) then "" else "<div class='decision-body markdown'>" <> renderWorkspaceMarkdownAt 2 workspace Nothing body <> "</div>") <>
-      (if null waitingIssues then "" else
-        "<div class='decision-waiting'><h3>Waiting on this decision <b>" <> tshow (length waitingIssues) <>
-        "</b></h3><ul>" <> waitingLinks <> "</ul></div>") <>
-      "<form method='post' action='/issue/" <> escape waitingDecisionId <> "' class='decision-answer-form' data-live-key='decision-form:" <>
-      escape waitingDecisionId <> "'>" <>
-      hiddenField "csrf" csrf <> hiddenField "action_id" actionId <>
-      hiddenField "action" "answer" <> hiddenField "return_to" "/decisions" <>
-      "<label for='answer-" <> escape waitingDecisionId <> "'>Record your decision &amp; mark ready</label>" <>
-      "<textarea id='answer-" <> escape waitingDecisionId <> "' name='body' required maxlength='65536' placeholder='Write your decision so blocked agents can proceed…'></textarea>" <>
-      "<div class='form-actions'><button type='submit' class='btn-primary'>Answer &amp; mark ready</button>" <>
-      "<a class='btn-secondary' href='/issue/" <> escape waitingDecisionId <> "'>Open full issue</a></div></form></details></article>"
+      el "article" [class_ "decision-card", data_ "live-key" ("decision:" <> waitingDecisionId)]
+        ( el "header" [class_ "decision-top"]
+            ( el "div" [class_ "decision-badges"]
+                ( statusBadge st <>
+                  el "span" [class_ "status status-impact", title_ ("Unblocks " <> tshow unblocks <> " downstream issue(s)")]
+                    (text ("Unblocks " <> tshow unblocks)) <>
+                  el "span" [class_ "id-with-copy"]
+                    (el "code" [] (text (Text.take 8 waitingDecisionId)) <> copyButton waitingDecisionId "Copy issue ID")
+                ) <>
+              whenHtml (not (Text.null upd)) (timeElement displayDate upd)
+            ) <>
+          el "h2" [class_ "decision-title"]
+            (el "a" [href_ ("/issue/" <> waitingDecisionId)] (text waitingDecisionTitle)) <>
+          whenHtml (not (Text.null excerpt)) (el "p" [class_ "decision-excerpt"] (text excerpt)) <>
+          el "details" [class_ "decision-expand", data_ "live-key" ("decision-expand:" <> waitingDecisionId), boolAttr "open" autoExpand]
+            ( el "summary" []
+                ( text ("Details & answer" <>
+                    if null waitingIssues then "" else " · " <> tshow (length waitingIssues) <>
+                      (if length waitingIssues == 1 then " waiting task" else " waiting tasks"))
+                ) <>
+              whenHtml (not (Text.null (Text.strip body)))
+                (el "div" [class_ "decision-body markdown"] (renderWorkspaceMarkdownAt 2 workspace Nothing body)) <>
+              whenHtml (not (null waitingIssues))
+                ( el "div" [class_ "decision-waiting"]
+                    ( el "h3" [] (text "Waiting on this decision " <> el "b" [] (ttext (length waitingIssues))) <>
+                      el "ul" [] waitingLinks
+                    )
+                ) <>
+              el "form" [method_ "post", action_ ("/issue/" <> waitingDecisionId), class_ "decision-answer-form", data_ "live-key" ("decision-form:" <> waitingDecisionId)]
+                ( hiddenField "csrf" csrf <> hiddenField "action_id" actionId <>
+                  hiddenField "action" "answer" <> hiddenField "return_to" "/decisions" <>
+                  el "label" [for_ ("answer-" <> waitingDecisionId)] (text "Record your decision & mark ready") <>
+                  el "textarea"
+                    [ id_ ("answer-" <> waitingDecisionId)
+                    , name_ "body"
+                    , boolAttr "required" True
+                    , attr "maxlength" "65536"
+                    , placeholder_ "Write your decision so blocked agents can proceed…"
+                    ]
+                    mempty <>
+                  el "div" [class_ "form-actions"]
+                    ( el "button" [type_ "submit", class_ "btn-primary"] (text "Answer & mark ready") <>
+                      el "a" [class_ "btn-secondary", href_ ("/issue/" <> waitingDecisionId)] (text "Open full issue")
+                    )
+                )
+            )
+        )
 
 healthPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 healthPage repos repo database leases refs markdown revisionRef repositoryId request = do
@@ -1000,66 +1205,88 @@ healthPage repos repo database leases refs markdown revisionRef repositoryId req
       findings = case activeCode of
         Nothing -> allFindings
         Just code -> filter ((== code) . findingCode) allFindings
-      codeFilterBar = if length codeCounts <= 1 then "" else
-        "<nav class='rule-filter-bar' aria-label='Filter findings by rule'>" <>
-        "<a class='quick-chip" <> (if activeCode == Nothing then " selected" else "") <> "' href='/health'>All <b>" <>
-        tshow (length allFindings) <> "</b></a>" <>
-        foldMap (\(c, n) ->
-          let sel = activeCode == Just c
-              href = if sel then "/health" else "/health?code=" <> urlComponent c
-          in "<a class='quick-chip" <> (if sel then " selected" else "") <> "'" <>
-             (if sel then " aria-current='true'" else "") <> " href='" <> escape href <>
-             "'><code>" <> escape c <> "</code> <b>" <> tshow n <> "</b></a>") codeCounts <> "</nav>"
+      codeFilterBar = whenHtml (length codeCounts > 1) $
+        el "nav" [class_ "rule-filter-bar", aria_ "label" "Filter findings by rule"] $
+          el "a" [class_ ("quick-chip" <> if isNothing activeCode then " selected" else ""), href_ "/health"]
+            (text "All " <> el "b" [] (ttext (length allFindings))) <>
+          foldMap (\(c, n) ->
+            let sel = activeCode == Just c
+                href = if sel then "/health" else "/health?code=" <> urlComponent c
+            in el "a"
+                 ( [class_ ("quick-chip" <> if sel then " selected" else "")] <>
+                   whenAttr sel (aria_ "current" "true") <>
+                   [href_ href]
+                 )
+                 (el "code" [] (text c) <> text " " <> el "b" [] (ttext n))) codeCounts
       content =
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>Dependency health</h1></div>" <>
-        "<div class='health-summary'>" <>
-        metricCard (if summaryErrors summary > 0 then "metric-error" else "") (tshow (summaryErrors summary)) "Errors" <>
-        metricCard (if summaryWarnings summary > 0 then "metric-warn" else "") (tshow (summaryWarnings summary)) "Warnings" <>
-        metricLinkCard "/decisions" (if summaryDecisionsWaitingOnUser summary > 0 then "metric-warn" else "")
-          (tshow (summaryDecisionsWaitingOnUser summary)) ("Decisions waiting (" <> tshow (summaryIssuesWaitingOnUser summary) <> " tasks)") <>
-        metricCard "" (tshow (healthGraphActiveLeases graph)) ("Active claims (" <> tshow (healthGraphTotalLeaseRefs graph) <> " refs)") <>
-        "</div>" <>
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text "Dependency health")
+          ) <>
+        el "div" [class_ "health-summary"]
+          ( metricCard (if summaryErrors summary > 0 then "metric-error" else "") (tshow (summaryErrors summary)) "Errors" <>
+            metricCard (if summaryWarnings summary > 0 then "metric-warn" else "") (tshow (summaryWarnings summary)) "Warnings" <>
+            metricLinkCard "/decisions" (if summaryDecisionsWaitingOnUser summary > 0 then "metric-warn" else "")
+              (tshow (summaryDecisionsWaitingOnUser summary)) ("Decisions waiting (" <> tshow (summaryIssuesWaitingOnUser summary) <> " tasks)") <>
+            metricCard "" (tshow (healthGraphActiveLeases graph)) ("Active claims (" <> tshow (healthGraphTotalLeaseRefs graph) <> " refs)")
+          ) <>
         codeFilterBar <>
         (if null findings
           then if isJust activeCode
-            then emptyState False "No findings for this rule" "Select <a href='/health'>All findings</a> to view other checks."
+            then emptyState False "No findings for this rule"
+              (text "Select " <> el "a" [href_ "/health"] (text "All findings") <> text " to view other checks.")
             else emptyState True "Dependency graph is healthy"
-              "No cycles, deadlocks, orphaned claims, or invalid dependency links detected."
-          else "<section class='finding-list' aria-label='Health findings'>" <>
-            foldMap (renderFinding workspace) findings <> "</section>")
+              (text "No cycles, deadlocks, orphaned claims, or invalid dependency links detected.")
+          else el "section" [class_ "finding-list", aria_ "label" "Health findings"]
+            (foldMap (renderFinding workspace) findings))
   pure (html status200 (page revision repositoryId "Dependency health" repos repo workspace NavHealth content))
  where
   severityRank SeverityError = 0 :: Int
   severityRank SeverityWarning = 1
   metricCard cls val label =
-    "<div class='health-metric " <> cls <> "'><strong>" <> escape val <> "</strong><span>" <> escape label <> "</span></div>"
+    el "div" [class_ ("health-metric " <> cls)] (el "strong" [] (text val) <> el "span" [] (text label))
   metricLinkCard href cls val label =
-    "<a class='health-metric " <> cls <> "' href='" <> href <> "'><strong>" <> escape val <> "</strong><span>" <> escape label <> "</span></a>"
+    el "a" [class_ ("health-metric " <> cls), href_ href] (el "strong" [] (text val) <> el "span" [] (text label))
   renderFinding workspace finding@HealthFinding {..} =
     let sevCls = case findingSeverity of
           SeverityError -> "sev-error"
           SeverityWarning -> "sev-warn"
         rootLink = case Map.lookup findingRoot (workspaceIssueTitles workspace) of
-          Just t -> "<div class='finding-root-row'><a class='finding-root' href='/issue/" <> escape findingRoot <> "'><strong>" <>
-            escape t <> "</strong></a><span class='id-with-copy'><code>" <> escape (Text.take 8 findingRoot) <> "</code>" <>
-            copyButton findingRoot "Copy issue ID" <> "</span></div>"
+          Just t ->
+            el "div" [class_ "finding-root-row"]
+              ( el "a" [class_ "finding-root", href_ ("/issue/" <> findingRoot)] (el "strong" [] (text t)) <>
+                el "span" [class_ "id-with-copy"]
+                  (el "code" [] (text (Text.take 8 findingRoot)) <> copyButton findingRoot "Copy issue ID")
+              )
           Nothing -> case findingRootTitle of
-            Just t -> "<div class='finding-root-row'><span class='finding-root'><strong>" <> escape t <>
-              "</strong></span><code>" <> escape (Text.take 8 findingRoot) <> "</code></div>"
-            Nothing -> "<div class='finding-root-row'><code>" <> escape findingRoot <> "</code></div>"
+            Just t ->
+              el "div" [class_ "finding-root-row"]
+                ( el "span" [class_ "finding-root"] (el "strong" [] (text t)) <>
+                  el "code" [] (text (Text.take 8 findingRoot))
+                )
+            Nothing ->
+              el "div" [class_ "finding-root-row"] (el "code" [] (text findingRoot))
         otherWaiting = filter (/= findingRoot) findingWaiting
-        waitingHtml = if null otherWaiting then "" else
-          "<div class='finding-waiting'><span>Affected tasks:</span> " <>
-          Text.intercalate " · " (map (\wid ->
-            "<a href='/issue/" <> escape wid <> "'>" <>
-            escape (Map.findWithDefault (Text.take 8 wid) wid (workspaceIssueTitles workspace)) <> "</a>") otherWaiting) <>
-          "</div>"
-        hintHtml = maybe "" (\h -> "<p class='finding-hint'><strong>Hint:</strong> " <> renderDiagnosticTextWith workspace h <> "</p>") findingHint
-    in "<article class='finding-card " <> sevCls <> "'><header><span class='sev-badge " <> sevCls <> "'>" <>
-       escape (severityText findingSeverity) <> "</span><code class='finding-code'>" <> escape (findingCode finding) <>
-       "</code></header>" <> rootLink <> "<p class='finding-message'>" <> renderDiagnosticTextWith workspace findingMessage <> "</p>" <>
-       waitingHtml <> hintHtml <> "</article>"
+        waitingHtml = whenHtml (not (null otherWaiting)) $
+          el "div" [class_ "finding-waiting"]
+            ( el "span" [] (text "Affected tasks:") <> text " " <>
+              intercalateHtml (text " · ")
+                (map (\wid ->
+                  el "a" [href_ ("/issue/" <> wid)]
+                    (text (Map.findWithDefault (Text.take 8 wid) wid (workspaceIssueTitles workspace)))) otherWaiting)
+            )
+        hintHtml = maybeHtml findingHint (\h ->
+          el "p" [class_ "finding-hint"] (el "strong" [] (text "Hint:") <> text " " <> renderDiagnosticTextWith workspace h))
+    in el "article" [class_ ("finding-card " <> sevCls)]
+         ( el "header" []
+             ( el "span" [class_ ("sev-badge " <> sevCls)] (text (severityText findingSeverity)) <>
+               el "code" [class_ "finding-code"] (text (findingCode finding))
+             ) <>
+           rootLink <>
+           el "p" [class_ "finding-message"] (renderDiagnosticTextWith workspace findingMessage) <>
+           waitingHtml <>
+           hintHtml
+         )
 
 repoPage :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> [(Text, Text)] -> Database -> [LiveLease] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
 repoPage repos csrfToken repo context refs database leases markdown revisionRef repositoryId maybeNotice = do
@@ -1080,121 +1307,162 @@ repoPage repos csrfToken repo context refs database leases markdown revisionRef 
       countPrefix prefix = length (filter ((prefix `Text.isPrefixOf`) . fst) refs)
       repoConvEnabled = repositoryId `notElem` convDisabledRepos convCfg
       noticeHtml = case maybeNotice of
-        Just "saved" -> "<p class='notice-banner'>Saved local indexing settings to <code>" <> escape (Text.pack cfgPath) <> "</code>.</p>"
-        Just "reindexing" -> "<p class='notice-banner'>Cleared local index caches for this repository; background reindexing has started.</p>"
-        _ -> ""
+        Just "saved" ->
+          el "p" [class_ "notice-banner"]
+            (text "Saved local indexing settings to " <> el "code" [] (text (Text.pack cfgPath)) <> text ".")
+        Just "reindexing" ->
+          el "p" [class_ "notice-banner"]
+            (text "Cleared local index caches for this repository; background reindexing has started.")
+        _ -> mempty
       sourceBreakdownHtml = if null (cisBySource convStats)
-        then "<span class='muted-cell'>None indexed yet</span>"
-        else Text.intercalate " · "
-          [ "<span class='conv-badge conv-src-" <> escape src <> "'>" <> escape (conversationSourceLabel src) <>
-            "</span> " <> tshow cnt
+        then el "span" [class_ "muted-cell"] (text "None indexed yet")
+        else intercalateHtml (text " · ")
+          [ el "span" [class_ ("conv-badge conv-src-" <> src)] (text (conversationSourceLabel src)) <>
+            text (" " <> tshow cnt)
           | (src, cnt) <- cisBySource convStats
           ]
       checkboxRow name label checked =
-        "<label class='idx-check'><input type='checkbox' name='" <> name <> "' value='1'" <>
-        (if checked then " checked" else "") <> "><span>" <> label <> "</span></label>"
+        el "label" [class_ "idx-check"]
+          ( voidEl "input" [type_ "checkbox", name_ name, value_ "1", boolAttr "checked" checked] <>
+            el "span" [] (text label)
+          )
       indexingSection =
-        "<section class='detail-section'><h2>Local search &amp; conversation indexing</h2>" <>
-        noticeHtml <>
-        "<p class='section-note'>Machine-local settings stored in <code>" <> escape (Text.pack cfgPath) <>
-        "</code> and <code>~/.gremlin/conversations-index.sqlite3</code>. Never written to <code>.gremlin/</code> or Git refs.</p>" <>
-        "<div class='health-summary ref-inventory'>" <>
-        refStat fileScanCount "Indexed repo files" <>
-        refStat fileMentionCount "Repo file mentions" <>
-        refStat (cisTotalConversations convStats) "Indexed conversations" <>
-        refStat (cisTotalMentions convStats) "Conversation mentions" <>
-        "</div>" <>
-        "<p class='idx-breakdown'><strong>Conversations by tool:</strong> " <> sourceBreakdownHtml <> "</p>" <>
-        "<form class='idx-form' method='post' action='/repo/indexing'>" <>
-        "<input type='hidden' name='csrf' value='" <> escape csrfToken <> "'>" <>
-        "<div class='idx-check-group'>" <>
-        checkboxRow "global_enabled" "Enable local conversation indexing globally" (convEnabled convCfg) <>
-        checkboxRow "repo_enabled" "Enable conversation indexing for this repository" repoConvEnabled <>
-        "</div>" <>
-        "<div class='idx-sources'><span class='idx-sources-label'>Sources:</span>" <>
-        checkboxRow "src_antigravity" "Antigravity" (convAntigravity convCfg) <>
-        checkboxRow "src_codex" "Codex" (convCodex convCfg) <>
-        checkboxRow "src_claude" "Claude" (convClaude convCfg) <>
-        checkboxRow "src_t3" "T3 Code" (convT3 convCfg) <>
-        "</div>" <>
-        "<div class='idx-actions'><button type='submit' class='btn-primary'>Save local settings</button></div>" <>
-        "</form>" <>
-        "<form class='idx-reindex-form' method='post' action='/repo/reindex'>" <>
-        "<input type='hidden' name='csrf' value='" <> escape csrfToken <> "'>" <>
-        "<button type='submit' class='btn-secondary'>Reindex repo files &amp; conversations now</button>" <>
-        "</form></section>"
+        el "section" [class_ "detail-section"]
+          ( el "h2" [] (text "Local search & conversation indexing") <>
+            noticeHtml <>
+            el "p" [class_ "section-note"]
+              ( text "Machine-local settings stored in " <> el "code" [] (text (Text.pack cfgPath)) <>
+                text " and " <> el "code" [] (text "~/.gremlin/conversations-index.sqlite3") <>
+                text ". Never written to " <> el "code" [] (text ".gremlin/") <> text " or Git refs."
+              ) <>
+            el "div" [class_ "health-summary ref-inventory"]
+              ( refStat fileScanCount "Indexed repo files" <>
+                refStat fileMentionCount "Repo file mentions" <>
+                refStat (cisTotalConversations convStats) "Indexed conversations" <>
+                refStat (cisTotalMentions convStats) "Conversation mentions"
+              ) <>
+            el "p" [class_ "idx-breakdown"]
+              (el "strong" [] (text "Conversations by tool:") <> text " " <> sourceBreakdownHtml) <>
+            el "form" [class_ "idx-form", method_ "post", action_ "/repo/indexing"]
+              ( hiddenField "csrf" csrfToken <>
+                el "div" [class_ "idx-check-group"]
+                  ( checkboxRow "global_enabled" "Enable local conversation indexing globally" (convEnabled convCfg) <>
+                    checkboxRow "repo_enabled" "Enable conversation indexing for this repository" repoConvEnabled
+                  ) <>
+                el "div" [class_ "idx-sources"]
+                  ( el "span" [class_ "idx-sources-label"] (text "Sources:") <>
+                    checkboxRow "src_antigravity" "Antigravity" (convAntigravity convCfg) <>
+                    checkboxRow "src_codex" "Codex" (convCodex convCfg) <>
+                    checkboxRow "src_claude" "Claude" (convClaude convCfg) <>
+                    checkboxRow "src_t3" "T3 Code" (convT3 convCfg)
+                  ) <>
+                el "div" [class_ "idx-actions"]
+                  (el "button" [type_ "submit", class_ "btn-primary"] (text "Save local settings"))
+              ) <>
+            el "form" [class_ "idx-reindex-form", method_ "post", action_ "/repo/reindex"]
+              ( hiddenField "csrf" csrfToken <>
+                el "button" [type_ "submit", class_ "btn-secondary"] (text "Reindex repo files & conversations now")
+              )
+          )
       memberRow member =
-        "<tr><td data-label='Fingerprint'><code>" <> escape (trustMemberFingerprint member) <>
-        "</code></td><td data-label='Role'><span class='status " <>
-        (if trustMemberRole member == RoleAdmin then "status-in-progress" else "status-backlog") <> "'>" <>
-        (if trustMemberRole member == RoleAdmin then "Admin" else "Member") <>
-        "</span></td><td data-label='Ed25519 key'><code>" <>
-        escape (Text.take 24 (trustMemberPublicKey member)) <> "…</code></td></tr>"
+        el "tr" []
+          ( el "td" [data_ "label" "Fingerprint"] (el "code" [] (text (trustMemberFingerprint member))) <>
+            el "td" [data_ "label" "Role"]
+              ( el "span" [class_ ("status " <> if trustMemberRole member == RoleAdmin then "status-in-progress" else "status-backlog")]
+                  (text (if trustMemberRole member == RoleAdmin then "Admin" else "Member"))
+              ) <>
+            el "td" [data_ "label" "Ed25519 key"]
+              (el "code" [] (text (Text.take 24 (trustMemberPublicKey member) <> "…")))
+          )
       configRow ConfigEntry {..} =
         let effJson = Text.decodeUtf8 (LBS.toStrict (encode configEntryValue))
             defJson = Text.decodeUtf8 (LBS.toStrict (encode configEntryDefault))
-        in "<tr" <> (if configEntryOverridden then " class='config-overridden'" else "") <>
-           "><td data-label='Key'><code>" <> escape (configKeyText configEntryKey) <>
-           "</code></td><td data-label='Effective'><code>" <> escape effJson <>
-           "</code></td><td data-label='Default'>" <>
-           (if configEntryOverridden then "<code>" <> escape defJson <> "</code>"
-             else "<span class='muted-cell'>(same)</span>") <>
-           "</td><td data-label='Source'>" <>
-           (if configEntryOverridden then "<span class='status status-blocked'>Overridden</span>"
-             else "<span class='status status-backlog'>Default</span>") <> "</td></tr>"
+        in el "tr" (whenAttr configEntryOverridden (class_ "config-overridden"))
+             ( el "td" [data_ "label" "Key"] (el "code" [] (text (configKeyText configEntryKey))) <>
+               el "td" [data_ "label" "Effective"] (el "code" [] (text effJson)) <>
+               el "td" [data_ "label" "Default"]
+                 (if configEntryOverridden
+                   then el "code" [] (text defJson)
+                   else el "span" [class_ "muted-cell"] (text "(same)")) <>
+               el "td" [data_ "label" "Source"]
+                 (if configEntryOverridden
+                   then el "span" [class_ "status status-blocked"] (text "Overridden")
+                   else el "span" [class_ "status status-backlog"] (text "Default"))
+             )
       content =
-        "<div class='workspace-heading'><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>Repository &amp; trust</h1></div>" <>
-        "<section class='detail-section repo-overview'><h2>Trust &amp; protocol</h2><dl class='kv-grid'>" <>
-        kv "Repository ID" ("<span class='id-with-copy'><code>" <> escape (trustStateRepository state) <> "</code>" <>
-          copyButton (trustStateRepository state) "Copy repository ID" <> "</span>") <>
-        kv "Checkout path" ("<span class='id-with-copy'><code>" <> escape (Text.pack (repositoryRoot repo)) <> "</code>" <>
-          copyButton (Text.pack (repositoryRoot repo)) "Copy checkout path" <> "</span>") <>
-        kv "Visibility" (escape visibilityText) <>
-        kv "Trust epoch" (tshow (trustStateEpoch state)) <>
-        kv "Roles enforced" (if trustStateRolesEnabled state then "Yes" else "No") <>
-        kv "Protocol" ("Gen " <> tshow (protocolGeneration proto) <> " (min reader " <>
-          tshow (protocolMinimumReader proto) <> ", min writer " <> tshow (protocolMinimumWriter proto) <> ")") <>
-        "</dl></section>" <>
+        el "div" [class_ "workspace-heading"]
+          ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+            el "h1" [] (text "Repository & trust")
+          ) <>
+        el "section" [class_ "detail-section repo-overview"]
+          ( el "h2" [] (text "Trust & protocol") <>
+            el "dl" [class_ "kv-grid"]
+              ( kv "Repository ID"
+                  (el "span" [class_ "id-with-copy"]
+                    (el "code" [] (text (trustStateRepository state)) <> copyButton (trustStateRepository state) "Copy repository ID")) <>
+                kv "Checkout path"
+                  (el "span" [class_ "id-with-copy"]
+                    (el "code" [] (text (Text.pack (repositoryRoot repo))) <> copyButton (Text.pack (repositoryRoot repo)) "Copy checkout path")) <>
+                kv "Visibility" (text visibilityText) <>
+                kv "Trust epoch" (ttext (trustStateEpoch state)) <>
+                kv "Roles enforced" (text (if trustStateRolesEnabled state then "Yes" else "No")) <>
+                kv "Protocol" (text ("Gen " <> tshow (protocolGeneration proto) <> " (min reader " <>
+                  tshow (protocolMinimumReader proto) <> ", min writer " <> tshow (protocolMinimumWriter proto) <> ")"))
+              )
+          ) <>
         indexingSection <>
-        "<section class='detail-section'><h2>Git ref inventory</h2><div class='health-summary ref-inventory'>" <>
-        refStat (countPrefix "refs/gremlin/events/") "Replica event logs" <>
-        refStat (countPrefix "refs/gremlin/trust/") "Trust refs" <>
-        refStat (countPrefix "refs/gremlin/leases/") "Lease refs" <>
-        refStat (countPrefix "refs/gremlin/secrets/") "Encrypted secrets" <>
-        refStat (countPrefix "refs/gremlin/snapshots/") "Snapshots" <>
-        "</div></section>" <>
-        "<section class='detail-section'><h2>Trusted identities<b>" <> tshow (length members) <>
-        "</b></h2><div class='table-scroll'><table class='data-table responsive-table'><thead><tr><th>Fingerprint</th><th>Role</th><th>Ed25519 public key</th></tr></thead><tbody>" <>
-        foldMap memberRow members <> "</tbody></table></div></section>" <>
-        "<section class='detail-section'><h2>Repository configuration<b>" <> tshow (length configEntries) <>
-        "</b></h2><div class='table-scroll'><table class='data-table responsive-table'><thead><tr><th>Key</th><th>Effective</th><th>Default</th><th>Source</th></tr></thead><tbody>" <>
-        foldMap configRow configEntries <> "</tbody></table></div></section>"
+        el "section" [class_ "detail-section"]
+          ( el "h2" [] (text "Git ref inventory") <>
+            el "div" [class_ "health-summary ref-inventory"]
+              ( refStat (countPrefix "refs/gremlin/events/") "Replica event logs" <>
+                refStat (countPrefix "refs/gremlin/trust/") "Trust refs" <>
+                refStat (countPrefix "refs/gremlin/leases/") "Lease refs" <>
+                refStat (countPrefix "refs/gremlin/secrets/") "Encrypted secrets" <>
+                refStat (countPrefix "refs/gremlin/snapshots/") "Snapshots"
+              )
+          ) <>
+        el "section" [class_ "detail-section"]
+          ( el "h2" [] (text "Trusted identities" <> el "b" [] (ttext (length members))) <>
+            el "div" [class_ "table-scroll"]
+              ( el "table" [class_ "data-table responsive-table"]
+                  ( el "thead" [] (el "tr" [] (el "th" [] (text "Fingerprint") <> el "th" [] (text "Role") <> el "th" [] (text "Ed25519 public key"))) <>
+                    el "tbody" [] (foldMap memberRow members)
+                  )
+              )
+          ) <>
+        el "section" [class_ "detail-section"]
+          ( el "h2" [] (text "Repository configuration" <> el "b" [] (ttext (length configEntries))) <>
+            el "div" [class_ "table-scroll"]
+              ( el "table" [class_ "data-table responsive-table"]
+                  ( el "thead" [] (el "tr" [] (el "th" [] (text "Key") <> el "th" [] (text "Effective") <> el "th" [] (text "Default") <> el "th" [] (text "Source"))) <>
+                    el "tbody" [] (foldMap configRow configEntries)
+                  )
+              )
+          )
   pure (html status200 (page revision repositoryId "Repository & trust" repos repo workspace NavRepo content))
  where
   roleSort RoleAdmin = 0 :: Int
   roleSort RoleMember = 1
-  kv label val = "<div><dt>" <> label <> "</dt><dd>" <> val <> "</dd></div>"
+  kv label val = el "div" [] (el "dt" [] (text label) <> el "dd" [] val)
   refStat count label =
-    "<div class='health-metric'><strong>" <> tshow count <> "</strong><span>" <> label <> "</span></div>"
+    el "div" [class_ "health-metric"] (el "strong" [] (ttext count) <> el "span" [] (text label))
 
 -- Render inline `code` spans inside system diagnostic copy.
-renderDiagnosticText :: Text -> Text
+renderDiagnosticText :: Text -> Html
 renderDiagnosticText = go
  where
   go input
-    | Text.null input = ""
+    | Text.null input = mempty
     | otherwise = case Text.breakOn "`" input of
         (before, rest)
-          | Text.null rest -> escape before
+          | Text.null rest -> text before
           | otherwise -> case Text.breakOn "`" (Text.drop 1 rest) of
               (code, after)
-                | Text.null after -> escape before <> "`" <> escape code
-                | otherwise -> escape before <> "<code>" <> escape code <> "</code>" <> go (Text.drop 1 after)
+                | Text.null after -> text before <> text "`" <> text code
+                | otherwise -> text before <> el "code" [] (text code) <> go (Text.drop 1 after)
 
-renderDiagnosticTextWith :: Workspace -> Text -> Text
-renderDiagnosticTextWith workspace =
-  LazyText.toStrict . Builder.toLazyText . go
+renderDiagnosticTextWith :: Workspace -> Text -> Html
+renderDiagnosticTextWith workspace = go
  where
   resolve = workspaceMarkdownLink workspace Nothing
   go input
@@ -1204,116 +1472,175 @@ renderDiagnosticTextWith workspace =
           | Text.null rest -> renderPlainWithAutolinks resolve before
           | otherwise -> case Text.breakOn "`" (Text.drop 1 rest) of
               (code, after)
-                | Text.null after -> renderPlainWithAutolinks resolve before <> textBuilder "`" <> renderPlainWithAutolinks resolve code
+                | Text.null after -> renderPlainWithAutolinks resolve before <> text "`" <> renderPlainWithAutolinks resolve code
                 | otherwise -> renderPlainWithAutolinks resolve before <> renderCodeSpan resolve code <> go (Text.drop 1 after)
 
-whyPanel :: Workspace -> WhyReport -> Text
+whyPanel :: Workspace -> WhyReport -> Html
 whyPanel workspace WhyReport {..}
   | whyReady =
-      "<section class='why-panel why-ready' data-live-key='why-panel'>" <>
-      "<span class='why-icon' aria-hidden='true'>✓</span><div><strong>Ready to work</strong>" <>
-      "<span>All prerequisites are satisfied.</span></div></section>"
+      el "section" [class_ "why-panel why-ready", data_ "live-key" "why-panel"]
+        ( el "span" [class_ "why-icon", aria_ "hidden" "true"] (text "✓") <>
+          el "div" [] (el "strong" [] (text "Ready to work") <> el "span" [] (text "All prerequisites are satisfied."))
+        )
   | otherwise =
-      "<section class='why-panel why-blocked' data-live-key='why-panel'>" <>
-      "<header><h2>Why isn’t this ready?</h2></header>" <>
-      (if null whyReasons then "" else
-        "<ul class='why-reasons'>" <> foldMap (\r -> "<li>" <> renderWhyReason r <> "</li>") whyReasons <> "</ul>") <>
-      (if null whyUnsatisfiedDeps then "" else
-        "<div class='why-deps'><h3>Unsatisfied prerequisites <b>" <> tshow (length whyUnsatisfiedDeps) <> "</b></h3><ul>" <>
-        foldMap depItem whyUnsatisfiedDeps <> "</ul></div>") <>
-      (if null whySelfFindings then "" else
-        "<div class='why-findings'><h3>Health findings</h3><ul>" <>
-        foldMap (\f -> "<li><code>" <> escape (findingCode f) <> "</code> " <> renderDiagnosticTextWith workspace (findingMessage f) <> "</li>") whySelfFindings <>
-        "</ul></div>") <>
-      "</section>"
+      el "section" [class_ "why-panel why-blocked", data_ "live-key" "why-panel"]
+        ( el "header" [] (el "h2" [] (text "Why isn’t this ready?")) <>
+          whenHtml (not (null whyReasons))
+            (el "ul" [class_ "why-reasons"] (foldMap (el "li" [] . renderWhyReason) whyReasons)) <>
+          whenHtml (not (null whyUnsatisfiedDeps))
+            ( el "div" [class_ "why-deps"]
+                ( el "h3" [] (text "Unsatisfied prerequisites " <> el "b" [] (ttext (length whyUnsatisfiedDeps))) <>
+                  el "ul" [] (foldMap depItem whyUnsatisfiedDeps)
+                )
+            ) <>
+          whenHtml (not (null whySelfFindings))
+            ( el "div" [class_ "why-findings"]
+                ( el "h3" [] (text "Health findings") <>
+                  el "ul" [] (foldMap (\f -> el "li" [] (el "code" [] (text (findingCode f)) <> text " " <> renderDiagnosticTextWith workspace (findingMessage f))) whySelfFindings)
+                )
+            )
+        )
  where
   renderWhyReason = \case
-    WhyRemoved -> "Issue has been removed."
-    WhyArchived st -> "Issue is archived (status: <code>" <> escape st <> "</code>)."
+    WhyRemoved -> text "Issue has been removed."
+    WhyArchived st -> text "Issue is archived (status: " <> el "code" [] (text st) <> text ")."
     WhyWaitingOnUser st tag ->
-      "Status is <code>" <> escape st <> "</code> (waiting on user via <code>" <> escape tag <> "</code> tag)."
+      text "Status is " <> el "code" [] (text st) <> text " (waiting on user via " <> el "code" [] (text tag) <> text " tag)."
     WhyStatusNotReady st ->
-      "Status is <code>" <> escape st <> "</code> (must be <code>ready</code>)."
+      text "Status is " <> el "code" [] (text st) <> text " (must be " <> el "code" [] (text "ready") <> text ")."
     WhyClaimed agent expiresAt ->
-      "Claimed by <code>" <> escape agent <> "</code> until " <>
-      "<time datetime='" <> escape (formatUtc "%Y-%m-%dT%H:%M:%SZ" expiresAt) <> "'>" <>
-      escape (formatUtc timestampFormat expiresAt) <> "</time>."
+      text "Claimed by " <> el "code" [] (text agent) <> text " until " <>
+      el "time" [attr "datetime" (formatUtc "%Y-%m-%dT%H:%M:%SZ" expiresAt)]
+        (text (formatUtc timestampFormat expiresAt)) <> text "."
     WhyUnsatisfiedDep dep ->
       renderDiagnosticTextWith workspace (renderWhyReasonText (WhyUnsatisfiedDep dep))
   depItem WhyDependency {..} =
     let titleText = fromMaybe (Map.findWithDefault (Text.take 8 whyDepId) whyDepId (workspaceIssueTitles workspace)) whyDepTitle
-        statusHtml = maybe "" statusBadge whyDepStatus
-        claimHtml = maybe "" (\l -> " <span class='card-chip chip-claim'><span class='claim-dot'></span>" <> escape (liveLeaseAgentId l) <> "</span>") whyDepClaim
-        waitingNote = if null whyDepWaitingOnUser then "" else " <span class='card-chip chip-warn'>Waiting on user</span>"
-    in "<li><a href='/issue/" <> escape whyDepId <> "'>" <> statusHtml <> "<span>" <> escape titleText <>
-       "</span></a>" <> claimHtml <> waitingNote <> "</li>"
+        statusHtml = maybeHtml whyDepStatus statusBadge
+        claimHtml = maybeHtml whyDepClaim (\l ->
+          text " " <> el "span" [class_ "card-chip chip-claim"]
+            (el "span" [class_ "claim-dot"] mempty <> text (liveLeaseAgentId l)))
+        waitingNote = whenHtml (not (null whyDepWaitingOnUser))
+          (text " " <> el "span" [class_ "card-chip chip-warn"] (text "Waiting on user"))
+    in el "li" [] $
+         el "a" [href_ ("/issue/" <> whyDepId)] (statusHtml <> el "span" [] (text titleText)) <>
+         claimHtml <> waitingNote
 
-editableTagRow :: Text -> Bool -> [Text] -> [Text] -> Text
+editableTagRow :: Text -> Bool -> [Text] -> [Text] -> Html
 editableTagRow csrf archived allTags tags =
-  "<div class='tag-row record-tags'>" <>
-  foldMap renderTag tags <>
-  (if archived then "" else
-    "<details class='tag-add-disclosure' data-live-key='tag-add-disclosure'><summary>+ Tag</summary>" <>
-    "<form method='post' class='inline-tag-add' data-live-key='tag-add-form'>" <>
-    hiddenField "csrf" csrf <> hiddenField "action" "tag_add" <>
-    "<label class='visually-hidden' for='inline-tag-input'>Add tag</label>" <>
-    "<input id='inline-tag-input' type='text' name='tags' list='repo-tags-list' placeholder='tag1, tag2' autocomplete='off' size='12'>" <>
-    "<button type='submit' aria-label='Add tag'>Add</button></form></details>" <>
-    tagDatalist allTags) <>
-  "</div>"
+  el "div" [class_ "tag-row record-tags"]
+    ( foldMap renderTag tags <>
+      whenHtml (not archived)
+        ( el "details" [class_ "tag-add-disclosure", data_ "live-key" "tag-add-disclosure"]
+            ( el "summary" [] (text "+ Tag") <>
+              el "form" [method_ "post", class_ "inline-tag-add", data_ "live-key" "tag-add-form"]
+                ( hiddenField "csrf" csrf <> hiddenField "action" "tag_add" <>
+                  el "label" [class_ "visually-hidden", for_ "inline-tag-input"] (text "Add tag") <>
+                  voidEl "input"
+                    [ id_ "inline-tag-input"
+                    , type_ "text"
+                    , name_ "tags"
+                    , attr "list" "repo-tags-list"
+                    , placeholder_ "tag1, tag2"
+                    , attr "autocomplete" "off"
+                    , attr "size" "12"
+                    ] <>
+                  el "button" [type_ "submit", aria_ "label" "Add tag"] (text "Add")
+                )
+            ) <>
+          tagDatalist allTags
+        )
+    )
  where
   renderTag tag
     | archived = tagPill tag
     | otherwise =
-        "<span class='tag-pill-group'>" <> tagPill tag <>
-        "<form method='post' class='tag-remove-form'>" <> hiddenField "csrf" csrf <>
-        hiddenField "action" "tag_remove" <> hiddenField "tag" tag <>
-        "<button type='submit' class='tag-remove-btn' title='Remove tag " <> escape tag <>
-        "' aria-label='Remove tag " <> escape tag <> "'>×</button></form></span>"
+        el "span" [class_ "tag-pill-group"]
+          ( tagPill tag <>
+            el "form" [method_ "post", class_ "tag-remove-form"]
+              ( hiddenField "csrf" csrf <> hiddenField "action" "tag_remove" <> hiddenField "tag" tag <>
+                el "button"
+                  [ type_ "submit"
+                  , class_ "tag-remove-btn"
+                  , title_ ("Remove tag " <> tag)
+                  , aria_ "label" ("Remove tag " <> tag)
+                  ]
+                  (text "×")
+              )
+          )
 
-triageSection :: Text -> Text -> Text -> Text -> Bool -> Bool -> Int -> Maybe FormFailure -> Text
+triageSection :: Text -> Text -> Text -> Text -> Bool -> Bool -> Int -> Maybe FormFailure -> Html
 triageSection csrf title body status archived claimed failingAnchors failure
   | archived =
-      "<section class='detail-section triage-section' id='triage' data-live-key='triage-section'><h2>Triage</h2>" <>
-      maybe "" failureNotice (mfilter ((== "unarchive") . failureAction) failure) <>
-      "<div class='triage-bar'><form method='post'>" <> hiddenField "csrf" csrf <>
-      hiddenField "action" "unarchive" <>
-      "<button type='submit' class='btn-secondary'>Unarchive issue</button></form></div></section>"
+      el "section" [class_ "detail-section triage-section", id_ "triage", data_ "live-key" "triage-section"]
+        ( el "h2" [] (text "Triage") <>
+          maybeHtml (mfilter ((== "unarchive") . failureAction) failure) failureNotice <>
+          el "div" [class_ "triage-bar"]
+            ( el "form" [method_ "post"]
+                ( hiddenField "csrf" csrf <> hiddenField "action" "unarchive" <>
+                  el "button" [type_ "submit", class_ "btn-secondary"] (text "Unarchive issue")
+                )
+            )
+        )
   | otherwise =
-      "<section class='detail-section triage-section' id='triage' data-live-key='triage-section'><h2>Triage</h2>" <>
-      maybe "" failureNotice (mfilter (\f -> failureAction f `elem` ["status", "resolve", "reopen", "archive", "tag_add", "tag_remove"]) failure) <>
-      "<div class='triage-bar'>" <>
-      foldMap statusBtn transitions <>
-      (if terminal
-        then "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "reopen" <>
-             "<button type='submit' class='btn-secondary'>Reopen (Ready)</button></form>" <>
-             (if claimed then "<span class='triage-note'>Release active claim before archiving.</span>"
-               else "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "archive" <>
-                    "<button type='submit' class='btn-secondary'>Archive</button></form>")
-        else if failingAnchors == 0
-          then "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "resolve" <>
-               "<button type='submit' class='btn-resolve'>✓ Resolve (Done)</button></form>"
-          else "<details class='force-resolve-disclosure'" <>
-               (if failedAction == Just "resolve" then " open" else "") <>
-               "><summary class='btn-resolve-warn'>Resolve (" <> tshow failingAnchors <> " anchor still present)…</summary>" <>
-               "<form method='post' class='force-resolve-form'>" <> hiddenField "csrf" csrf <>
-               hiddenField "action" "resolve" <> hiddenField "force" "1" <>
-               "<label for='force-resolve-reason'>Reason for resolving while source anchor snippets still exist</label>" <>
-               "<input id='force-resolve-reason' type='text' name='reason' required placeholder='Explain why this is complete…'>" <>
-               "<button type='submit' class='btn-resolve'>Force resolve (Done)</button></form></details>") <>
-      "</div>" <>
-      "<details class='edit-disclosure' data-live-key='edit-disclosure'" <>
-      (if failedAction == Just "edit" then " open" else "") <> "><summary>Edit title &amp; description…</summary>" <>
-      maybe "" failureNotice (mfilter ((== "edit") . failureAction) failure) <>
-      "<form method='post' class='edit-issue-form' data-live-key='edit-issue-form'>" <>
-      hiddenField "csrf" csrf <> hiddenField "action" "edit" <>
-      "<label for='edit-title'>Title</label>" <>
-      "<input id='edit-title' type='text' name='title' required maxlength='300' value='" <>
-      escape (fromMaybe title (mfilter ((== "edit") . failureAction) failure >>= failureTitle)) <> "'>" <>
-      "<label for='edit-body'>Description (Markdown)</label>" <>
-      "<textarea id='edit-body' name='body' maxlength='65536'>\n" <>
-      escape (maybe body failureBody (mfilter ((== "edit") . failureAction) failure)) <> "</textarea>" <>
-      "<button type='submit' class='btn-primary'>Save changes</button></form></details></section>"
+      el "section" [class_ "detail-section triage-section", id_ "triage", data_ "live-key" "triage-section"]
+        ( el "h2" [] (text "Triage") <>
+          maybeHtml (mfilter (\f -> failureAction f `elem` ["status", "resolve", "reopen", "archive", "tag_add", "tag_remove"]) failure) failureNotice <>
+          el "div" [class_ "triage-bar"]
+            ( foldMap statusBtn transitions <>
+              (if terminal
+                then el "form" [method_ "post"]
+                       ( hiddenField "csrf" csrf <> hiddenField "action" "reopen" <>
+                         el "button" [type_ "submit", class_ "btn-secondary"] (text "Reopen (Ready)")
+                       ) <>
+                     (if claimed
+                       then el "span" [class_ "triage-note"] (text "Release active claim before archiving.")
+                       else el "form" [method_ "post"]
+                              ( hiddenField "csrf" csrf <> hiddenField "action" "archive" <>
+                                el "button" [type_ "submit", class_ "btn-secondary"] (text "Archive")
+                              ))
+                else if failingAnchors == 0
+                  then el "form" [method_ "post"]
+                         ( hiddenField "csrf" csrf <> hiddenField "action" "resolve" <>
+                           el "button" [type_ "submit", class_ "btn-resolve"] (text "✓ Resolve (Done)")
+                         )
+                  else el "details" [class_ "force-resolve-disclosure", boolAttr "open" (failedAction == Just "resolve")]
+                         ( el "summary" [class_ "btn-resolve-warn"] (text ("Resolve (" <> tshow failingAnchors <> " anchor still present)…")) <>
+                           el "form" [method_ "post", class_ "force-resolve-form"]
+                             ( hiddenField "csrf" csrf <> hiddenField "action" "resolve" <> hiddenField "force" "1" <>
+                               el "label" [for_ "force-resolve-reason"] (text "Reason for resolving while source anchor snippets still exist") <>
+                               voidEl "input"
+                                 [ id_ "force-resolve-reason"
+                                 , type_ "text"
+                                 , name_ "reason"
+                                 , boolAttr "required" True
+                                 , placeholder_ "Explain why this is complete…"
+                                 ] <>
+                               el "button" [type_ "submit", class_ "btn-resolve"] (text "Force resolve (Done)")
+                             )
+                         ))
+            ) <>
+          el "details" [class_ "edit-disclosure", data_ "live-key" "edit-disclosure", boolAttr "open" (failedAction == Just "edit")]
+            ( el "summary" [] (text "Edit title & description…") <>
+              maybeHtml (mfilter ((== "edit") . failureAction) failure) failureNotice <>
+              el "form" [method_ "post", class_ "edit-issue-form", data_ "live-key" "edit-issue-form"]
+                ( hiddenField "csrf" csrf <> hiddenField "action" "edit" <>
+                  el "label" [for_ "edit-title"] (text "Title") <>
+                  voidEl "input"
+                    [ id_ "edit-title"
+                    , type_ "text"
+                    , name_ "title"
+                    , boolAttr "required" True
+                    , attr "maxlength" "300"
+                    , value_ (fromMaybe title (mfilter ((== "edit") . failureAction) failure >>= failureTitle))
+                    ] <>
+                  el "label" [for_ "edit-body"] (text "Description (Markdown)") <>
+                  el "textarea" [id_ "edit-body", name_ "body", attr "maxlength" "65536"]
+                    (text ("\n" <> maybe body failureBody (mfilter ((== "edit") . failureAction) failure))) <>
+                  el "button" [type_ "submit", class_ "btn-primary"] (text "Save changes")
+                )
+            )
+        )
  where
   terminal = status `elem` ["done", "cancelled"]
   failedAction = failureAction <$> failure
@@ -1324,33 +1651,39 @@ triageSection csrf title body status archived claimed failingAnchors failure
     "blocked" -> [("ready", "Mark Ready"), ("backlog", "Move to Backlog")]
     _ -> []
   statusBtn (nextSt, label) =
-    "<form method='post'>" <> hiddenField "csrf" csrf <> hiddenField "action" "status" <>
-    hiddenField "status" nextSt <> "<button type='submit' class='btn-secondary'>" <> label <> "</button></form>"
+    el "form" [method_ "post"]
+      ( hiddenField "csrf" csrf <> hiddenField "action" "status" <> hiddenField "status" nextSt <>
+        el "button" [type_ "submit", class_ "btn-secondary"] (text label)
+      )
 
-anchorStatusList :: [(Text, Text, Text, AnchorCheckResult)] -> Text
-anchorStatusList rows = "<div class='anchor-list'>" <> foldMap anchor rows <> "</div>"
+anchorStatusList :: [(Text, Text, Text, AnchorCheckResult)] -> Html
+anchorStatusList rows = el "div" [class_ "anchor-list"] (foldMap anchor rows)
  where
   anchor (path, snippet, predicate, checkRes) =
     let pill = if predicate == "absent"
           then case checkRes of
-            AnchorSatisfied -> "<span class='anchor-state anchor-ok'>✓ Absent (satisfied)</span>"
-            AnchorStillPresent -> "<span class='anchor-state anchor-fail'>● Still present</span>"
-            AnchorInvalid err -> "<span class='anchor-state anchor-fail'>⚠ Invalid: " <> escape err <> "</span>"
-          else "<span>must be " <> escape predicate <> "</span>"
-    in "<article><header><code>" <> escape path <> "</code>" <> pill <> "</header><pre>" <>
-       escape snippet <> "</pre></article>"
+            AnchorSatisfied -> el "span" [class_ "anchor-state anchor-ok"] (text "✓ Absent (satisfied)")
+            AnchorStillPresent -> el "span" [class_ "anchor-state anchor-fail"] (text "● Still present")
+            AnchorInvalid err -> el "span" [class_ "anchor-state anchor-fail"] (text ("⚠ Invalid: " <> err))
+          else el "span" [] (text ("must be " <> predicate))
+    in el "article" []
+         ( el "header" [] (el "code" [] (text path) <> pill) <>
+           el "pre" [] (text snippet)
+         )
 
-documentToc :: [(Int, Text, Text)] -> Text
+documentToc :: [(Int, Text, Text)] -> Html
 documentToc headings
-  | length headings < 3 = ""
+  | length headings < 3 = mempty
   | otherwise =
-      "<details class='doc-toc' data-live-key='doc-toc'><summary>Contents <b>" <>
-      tshow (length headings) <> "</b></summary><nav aria-label='Table of contents'><ul>" <>
-      foldMap item headings <> "</ul></nav></details>"
+      el "details" [class_ "doc-toc", data_ "live-key" "doc-toc"]
+        ( el "summary" [] (text "Contents " <> el "b" [] (ttext (length headings))) <>
+          el "nav" [aria_ "label" "Table of contents"]
+            (el "ul" [] (foldMap item headings))
+        )
  where
   item (lvl, heading, ident) =
-    "<li class='toc-l" <> tshow (min 4 lvl) <> "'><a href='#" <> escape ident <> "'>" <>
-    renderDiagnosticText heading <> "</a></li>"
+    el "li" [class_ ("toc-l" <> tshow (min 4 lvl))]
+      (el "a" [href_ ("#" <> ident)] (renderDiagnosticText heading))
 
 documentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
 documentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId identifier = do
@@ -1414,23 +1747,33 @@ documentPage repos csrfToken repo database leases refs markdown revisionRef repo
             , "reviewTargetId" .= docId
             ]
       in render status200 displayTitle $
-          "<div class='doc-layout'><div class='doc-main'>" <>
-          breadcrumb "/docs" "Documents" <>
-          "<header class='record-header'><div class='record-title'><p class='eyebrow'>Project memory</p><h1>" <>
-          escape displayTitle <> "</h1></div><p class='record-meta'><span class='id-with-copy'><code>" <> escape path <>
-          "</code>" <> copyButton path "Copy document path" <> "</span><span>Updated " <>
-          timeElement displayTimestamp updated <> "</span></p></header>" <>
-          tocHtml <>
-          "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-doc-" <>
-          escape docId <> "'>" <> editorBootstrapScript docEditorCfg <>
-          "<article class='markdown' data-gremlin-ssr='true'>" <>
-          renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent <>
-          "</article></div>" <>
-          backlinksSection "doc" docId backlinks fileMentions convMentions <>
-          "</div><aside class='outline-rail' data-gremlin-outline='true' aria-label='On this page' hidden></aside></div>"
+          el "div" [class_ "doc-layout"]
+            ( el "div" [class_ "doc-main"]
+                ( breadcrumb "/docs" "Documents" <>
+                  el "header" [class_ "record-header"]
+                    ( el "div" [class_ "record-title"]
+                        ( el "p" [class_ "eyebrow"] (text "Project memory") <>
+                          el "h1" [] (text displayTitle)
+                        ) <>
+                      el "p" [class_ "record-meta"]
+                        ( el "span" [class_ "id-with-copy"]
+                            (el "code" [] (text path) <> copyButton path "Copy document path") <>
+                          el "span" [] (text "Updated " <> timeElement displayTimestamp updated)
+                        )
+                    ) <>
+                  tocHtml <>
+                  el "div" [class_ "paper ged-host", data_ "gremlin-editor" "true", data_ "live-key" ("gremlin-editor-doc-" <> docId)]
+                    ( editorBootstrapScript docEditorCfg <>
+                      el "article" [class_ "markdown", data_ "gremlin-ssr" "true"]
+                        (renderWorkspaceMarkdownAt 1 workspace (Just path) cleanedContent)
+                    ) <>
+                  backlinksSectionHtml "doc" docId backlinks fileMentions convMentions
+                ) <>
+              el "aside" [class_ "outline-rail", data_ "gremlin-outline" "true", aria_ "label" "On this page", boolAttr "hidden" True] mempty
+            )
     _ -> render status404 "Document not found" $
       breadcrumb "/docs" "Documents" <>
-      emptyState False "Document not found" "It may have been removed or moved to another path."
+      emptyState False "Document not found" (text "It may have been removed or moved to another path.")
 
 repositoryDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Response
 repositoryDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId requestedPath requestedRef requestedWorktree = do
@@ -1488,72 +1831,87 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                   , "reviewTargetKind" .= ("file" :: Text)
                   , "reviewTargetId" .= path
                   ]
-            pure $ "<div class='paper ged-host' data-gremlin-editor='true' data-live-key='gremlin-editor-file-" <>
-              escape path <> "'>" <> editorBootstrapScript fileEditorCfg <>
-              "<article class='markdown' data-gremlin-ssr='true'>" <> ssrBody <> "</article></div>"
-          else pure ("<article class='markdown paper'>" <> ssrBody <> "</article>")
+            pure $
+              el "div" [class_ "paper ged-host", data_ "gremlin-editor" "true", data_ "live-key" ("gremlin-editor-file-" <> path)]
+                ( editorBootstrapScript fileEditorCfg <>
+                  el "article" [class_ "markdown", data_ "gremlin-ssr" "true"] ssrBody
+                )
+          else pure (el "article" [class_ "markdown paper"] ssrBody)
         pure $ renderWith workspace status200 displayTitle $
-          "<div class='doc-layout'><div class='doc-main'>" <>
-          breadcrumb "/docs" "Documents" <>
-          "<header class='record-header'><div class='record-title'><p class='eyebrow'>" <> escape eyebrow <> "</p><h1>" <>
-          escape displayTitle <> "</h1></div><p class='record-meta'><span class='id-with-copy'><code>" <> escape path <>
-          "</code>" <> copyButton path "Copy file path" <> "</span></p></header>" <>
-          bannerHtml <> tocHtml <> paperHtml <>
-          "</div><aside class='outline-rail' data-gremlin-outline='true' aria-label='On this page' hidden></aside></div>"
+          el "div" [class_ "doc-layout"]
+            ( el "div" [class_ "doc-main"]
+                ( breadcrumb "/docs" "Documents" <>
+                  el "header" [class_ "record-header"]
+                    ( el "div" [class_ "record-title"]
+                        ( el "p" [class_ "eyebrow"] (text eyebrow) <>
+                          el "h1" [] (text displayTitle)
+                        ) <>
+                      el "p" [class_ "record-meta"]
+                        ( el "span" [class_ "id-with-copy"]
+                            (el "code" [] (text path) <> copyButton path "Copy file path")
+                        )
+                    ) <>
+                  bannerHtml <> tocHtml <> paperHtml
+                ) <>
+              el "aside" [class_ "outline-rail", data_ "gremlin-outline" "true", aria_ "label" "On this page", boolAttr "hidden" True] mempty
+            )
       normalizedRequest = requestedPath >>= normalizePortablePath
   case normalizedRequest of
     Nothing -> pure (missing status404 "File not found"
-      "No valid repository Markdown path was requested.")
+      (text "No valid repository Markdown path was requested."))
     Just path | not (isRepoMarkdownPath path) -> pure (missing status404 "File not found"
-      "Only Markdown files inside the repository can be shown.")
+      (text "Only Markdown files inside the repository can be shown."))
     Just path -> case (mfilter (not . Text.null) (Text.strip <$> requestedRef), mfilter (not . Text.null) (Text.strip <$> requestedWorktree)) of
       -- Explicit ?ref=<branch-or-commit>
       (Just refParam, _) -> do
         resolvedRef <- validateGitFileRef repo refParam
         case resolvedRef of
           Nothing -> pure (missing status404 "Revision not found"
-            ("No local branch or source commit matching <code>" <> escape refParam <> "</code> was found."))
+            (text "No local branch or source commit matching " <> el "code" [] (text refParam) <> text " was found."))
           Just ResolvedGitFileRef {..} -> do
             result <- readGitMarkdownBlob repo rgfSpec path
             case result of
               Right content -> do
                 let inCheckout = path `elem` workspaceRepositoryMarkdown workspace0
-                    checkoutLink = if inCheckout
-                      then " · <a href='/file?path=" <> escape (urlComponent path) <> "'>View current checkout</a>"
-                      else ""
-                    commitLink = "<a class='commit-ref-link' href='/commit/" <> escape rgfSha <> "'><code>" <> escape (Text.take 8 rgfSha) <> "</code></a>"
+                    checkoutLink = whenHtml inCheckout $
+                      text " · " <> el "a" [href_ ("/file?path=" <> urlComponent path)] (text "View current checkout")
+                    commitLink = el "a" [class_ "commit-ref-link", href_ ("/commit/" <> rgfSha)]
+                      (el "code" [] (text (Text.take 8 rgfSha)))
                     refLabel = case rgfKind of
-                      GitRefLocalBranch branch -> "local branch <code>" <> escape branch <> "</code>"
-                      GitRefCommit -> "commit"
+                      GitRefLocalBranch branch -> text "local branch " <> el "code" [] (text branch)
+                      GitRefCommit -> text "commit"
                     banner = fileNotice "info"
-                      ("Viewing <code>" <> escape path <> "</code> from " <> refLabel <> " (" <> commitLink <> ")" <> checkoutLink <> ".")
+                      ( text "Viewing " <> el "code" [] (text path) <> text " from " <> refLabel <>
+                        text " (" <> commitLink <> text ")" <> checkoutLink <> text "."
+                      )
                 renderMarkdownDoc False "Repository file (Git revision)" path banner content
-              Left msg -> pure (missing status404 "File not found at revision" (escape msg))
+              Left msg -> pure (missing status404 "File not found at revision" (text msg))
 
       -- Explicit ?worktree=<key> (opt-in only, strictly matched against git worktree list)
       (Nothing, Just wtParam) -> do
         worktrees <- listLinkedWorktrees repo
         case find ((== wtParam) . worktreeKey) worktrees of
           Nothing -> pure (missing status404 "Worktree not found"
-            ("No active sibling worktree matching <code>" <> escape wtParam <> "</code> was found."))
+            (text "No active sibling worktree matching " <> el "code" [] (text wtParam) <> text " was found."))
           Just wt -> do
             result <- readRepositoryMarkdownInRoot (worktreeRoot wt) path
             case result of
               Right content -> do
-                let branchNote = maybe "detached HEAD" (\b -> "branch <code>" <> escape b <> "</code>") (worktreeBranch wt)
+                let branchNote = maybe (text "detached HEAD") (\b -> text "branch " <> el "code" [] (text b)) (worktreeBranch wt)
                     banner = fileNotice "warn"
-                      ("Uncommitted working copy from sibling worktree <code>" <> escape (worktreeLabel wt) <>
-                       "</code> (" <> branchNote <> ") — not in the current checkout.")
+                      ( text "Uncommitted working copy from sibling worktree " <> el "code" [] (text (worktreeLabel wt)) <>
+                        text " (" <> branchNote <> text ") — not in the current checkout."
+                      )
                 renderMarkdownDoc False "Sibling worktree file" path banner content
-              Left msg -> pure (missing status404 "File not found in worktree" (escape msg))
+              Left msg -> pure (missing status404 "File not found in worktree" (text msg))
 
       -- Default lookup: fast path -> gitignored local file -> branches / history / worktrees / filename matches
       (Nothing, Nothing)
         | path `elem` workspaceRepositoryMarkdown workspace0 -> do
             result <- readRepositoryMarkdown repo path
             case result of
-              Right content -> renderMarkdownDoc True "Repository file" path "" content
-              Left message -> pure (missing status422 "File cannot be shown" (escape message))
+              Right content -> renderMarkdownDoc True "Repository file" path mempty content
+              Left message -> pure (missing status422 "File cannot be shown" (text message))
         | otherwise -> do
             localIgnored <- safeRepositoryMarkdownPath repo path
             if localIgnored
@@ -1561,10 +1919,11 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                 result <- readRepositoryMarkdown repo path
                 case result of
                   Right content ->
-                    let banner = fileNotice "info"
-                          "Gitignored local file — present in this checkout, excluded from <code>/docs</code> by <code>.gitignore</code>."
+                    let banner = fileNotice "info" $
+                          text "Gitignored local file — present in this checkout, excluded from " <>
+                          el "code" [] (text "/docs") <> text " by " <> el "code" [] (text ".gitignore") <> text "."
                     in renderMarkdownDoc True "Local file (gitignored)" path banner content
-                  Left message -> pure (missing status422 "File cannot be shown" (escape message))
+                  Left message -> pure (missing status422 "File cannot be shown" (text message))
               else do
                 branchMatches <- findPathInLocalBranches repo path
                 historyMatch <- findPathInGitHistory repo path
@@ -1585,16 +1944,16 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                       , repoPath /= path
                       ]
                     extraLinksHtml branchesToShow =
-                      let branchLinks = if null branchesToShow then "" else
-                            " · Also on: " <> Text.intercalate ", "
-                              [ "<a href='/file?path=" <> escape (urlComponent path) <> "&amp;ref=" <> escape (urlComponent b) <>
-                                "'><code>" <> escape b <> "</code></a>"
+                      let branchLinks = whenHtml (not (null branchesToShow)) $
+                            text " · Also on: " <> intercalateHtml (text ", ")
+                              [ el "a" [href_ ("/file?path=" <> urlComponent path <> "&ref=" <> urlComponent b)]
+                                  (el "code" [] (text b))
                               | (b, _) <- take 5 branchesToShow
                               ]
-                          wtLinks = if null matchingWorktrees then "" else
-                            " · Sibling worktree: " <> Text.intercalate ", "
-                              [ "<a href='/file?path=" <> escape (urlComponent path) <> "&amp;worktree=" <> escape (urlComponent (worktreeKey wt)) <>
-                                "'><code>" <> escape (worktreeLabel wt) <> "</code></a>"
+                          wtLinks = whenHtml (not (null matchingWorktrees)) $
+                            text " · Sibling worktree: " <> intercalateHtml (text ", ")
+                              [ el "a" [href_ ("/file?path=" <> urlComponent path <> "&worktree=" <> urlComponent (worktreeKey wt))]
+                                  (el "code" [] (text (worktreeLabel wt)))
                               | wt <- take 5 matchingWorktrees
                               ]
                       in branchLinks <> wtLinks
@@ -1604,10 +1963,13 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                     blobRes <- readGitMarkdownBlob repo ("refs/heads/" <> firstBranch) path
                     case blobRes of
                       Right content ->
-                        let commitLink = "<a class='commit-ref-link' href='/commit/" <> escape firstSha <> "'><code>" <> escape (Text.take 8 firstSha) <> "</code></a>"
+                        let commitLink = el "a" [class_ "commit-ref-link", href_ ("/commit/" <> firstSha)]
+                              (el "code" [] (text (Text.take 8 firstSha)))
                             banner = fileNotice "info"
-                              ("Not in current checkout — showing committed copy from local branch <code>" <> escape firstBranch <>
-                               "</code> (" <> commitLink <> ")" <> extraLinksHtml otherBranches <> ".")
+                              ( text "Not in current checkout — showing committed copy from local branch " <>
+                                el "code" [] (text firstBranch) <> text " (" <> commitLink <> text ")" <>
+                                extraLinksHtml otherBranches <> text "."
+                              )
                         in renderMarkdownDoc False "Repository file (other branch)" path banner content
                       Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc [] historyMatch matchingWorktrees sameNameDocs sameNameRepo
                   -- Priority 2: renamed or deleted in current branch's Git history
@@ -1619,11 +1981,14 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                           res <- readRepositoryMarkdown repo newPath
                           case res of
                             Right content ->
-                              let commitLink = "<a class='commit-ref-link' href='/commit/" <> escape sha <> "' title='" <> escape subject <> "'><code>" <> escape (Text.take 8 sha) <> "</code></a>"
+                              let commitLink = el "a" [class_ "commit-ref-link", href_ ("/commit/" <> sha), title_ subject]
+                                    (el "code" [] (text (Text.take 8 sha)))
                                   banner = fileNotice "info"
-                                    ("Moved from <code>" <> escape path <> "</code> to <a href='/file?path=" <> escape (urlComponent newPath) <>
-                                     "'><code>" <> escape newPath <> "</code></a> in commit " <> commitLink <> " (" <> timeElement displayTimestamp date <> ")" <>
-                                     extraLinksHtml [] <> ".")
+                                    ( text "Moved from " <> el "code" [] (text path) <> text " to " <>
+                                      el "a" [href_ ("/file?path=" <> urlComponent newPath)] (el "code" [] (text newPath)) <>
+                                      text " in commit " <> commitLink <> text " (" <> timeElement displayTimestamp date <> text ")" <>
+                                      extraLinksHtml [] <> text "."
+                                    )
                               in renderMarkdownDoc False "Repository file (moved)" newPath banner content
                             Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                         else renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
@@ -1631,80 +1996,115 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                       blobRes <- readGitMarkdownBlob repo parentSha path
                       case blobRes of
                         Right content ->
-                          let commitLink = "<a class='commit-ref-link' href='/commit/" <> escape deleteSha <> "' title='" <> escape subject <> "'><code>" <> escape (Text.take 8 deleteSha) <> "</code></a>"
+                          let commitLink = el "a" [class_ "commit-ref-link", href_ ("/commit/" <> deleteSha), title_ subject]
+                                (el "code" [] (text (Text.take 8 deleteSha)))
                               banner = fileNotice "warn"
-                                ("Deleted in commit " <> commitLink <> " (" <> timeElement displayTimestamp date <> ") — showing last revision before deletion" <>
-                                 extraLinksHtml [] <> ".")
+                                ( text "Deleted in commit " <> commitLink <> text " (" <> timeElement displayTimestamp date <>
+                                  text ") — showing last revision before deletion" <> extraLinksHtml [] <> text "."
+                                )
                           in renderMarkdownDoc False "Repository file (deleted)" path banner content
                         Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                     Just (HistoryRevision sha date subject) -> do
                       blobRes <- readGitMarkdownBlob repo sha path
                       case blobRes of
                         Right content ->
-                          let commitLink = "<a class='commit-ref-link' href='/commit/" <> escape sha <> "' title='" <> escape subject <> "'><code>" <> escape (Text.take 8 sha) <> "</code></a>"
+                          let commitLink = el "a" [class_ "commit-ref-link", href_ ("/commit/" <> sha), title_ subject]
+                                (el "code" [] (text (Text.take 8 sha)))
                               banner = fileNotice "warn"
-                                ("Not in working tree — showing last committed revision from " <> commitLink <>
-                                 " (" <> timeElement displayTimestamp date <> ")" <> extraLinksHtml [] <> ".")
+                                ( text "Not in working tree — showing last committed revision from " <> commitLink <>
+                                  text " (" <> timeElement displayTimestamp date <> text ")" <> extraLinksHtml [] <> text "."
+                                )
                           in renderMarkdownDoc False "Repository file (Git history)" path banner content
                         Left _ -> renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
                     Nothing ->
                       renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo
  where
   fileNotice kind bodyHtml =
-    "<aside class='file-notice file-notice-" <> kind <> "' role='note'>" <> bodyHtml <> "</aside>"
+    el "aside" [class_ ("file-notice file-notice-" <> kind), role_ "note"] bodyHtml
   renderFallbackSuggestions workspace0 renderWith path exactDoc branchMatches historyMatch matchingWorktrees sameNameDocs sameNameRepo = do
     let sections = concat
           [ case exactDoc of
               Just (docId, docTitle) ->
-                [ "<section class='file-fallback-card'><h2>Found in Gremlin project memory</h2><ul class='file-fallback-list'><li>" <>
-                  "<a href='/doc/" <> escape (urlComponent docId) <> "'><strong>" <> escape docTitle <>
-                  "</strong> <code>gremlin:/" <> escape path <> "</code></a></li></ul></section>"
+                [ el "section" [class_ "file-fallback-card"]
+                    ( el "h2" [] (text "Found in Gremlin project memory") <>
+                      el "ul" [class_ "file-fallback-list"]
+                        ( el "li" [] $
+                            el "a" [href_ ("/doc/" <> urlComponent docId)]
+                              (el "strong" [] (text docTitle) <> text " " <> el "code" [] (text ("gremlin:/" <> path)))
+                        )
+                    )
                 ]
               Nothing -> []
           , if null matchingWorktrees then [] else
-              [ "<section class='file-fallback-card'><h2>Found in sibling worktree" <>
-                (if length matchingWorktrees == 1 then "" else "s") <>
-                "</h2><p class='section-note'>These are uncommitted or branch-local copies in other Git worktrees of this repository. Open explicitly to inspect.</p>" <>
-                "<ul class='file-fallback-list'>" <>
-                foldMap (\wt ->
-                  let branchLabel = maybe "detached HEAD" (\b -> "branch " <> b) (worktreeBranch wt)
-                  in "<li><a href='/file?path=" <> escape (urlComponent path) <> "&amp;worktree=" <> escape (urlComponent (worktreeKey wt)) <>
-                     "'><strong>" <> escape (worktreeLabel wt) <> "</strong> <code>" <> escape branchLabel <> "</code></a></li>")
-                  matchingWorktrees <>
-                "</ul></section>"
+              [ el "section" [class_ "file-fallback-card"]
+                  ( el "h2" [] (text ("Found in sibling worktree" <> if length matchingWorktrees == 1 then "" else "s")) <>
+                    el "p" [class_ "section-note"]
+                      (text "These are uncommitted or branch-local copies in other Git worktrees of this repository. Open explicitly to inspect.") <>
+                    el "ul" [class_ "file-fallback-list"]
+                      ( foldMap (\wt ->
+                          let branchLabel = maybe "detached HEAD" (\b -> "branch " <> b) (worktreeBranch wt)
+                          in el "li" [] $
+                               el "a" [href_ ("/file?path=" <> urlComponent path <> "&worktree=" <> urlComponent (worktreeKey wt))]
+                                 (el "strong" [] (text (worktreeLabel wt)) <> text " " <> el "code" [] (text branchLabel)))
+                          matchingWorktrees
+                      )
+                  )
               ]
           , if null branchMatches then [] else
-              [ "<section class='file-fallback-card'><h2>Found on other local branches</h2><ul class='file-fallback-list'>" <>
-                foldMap (\(b, sha) ->
-                  "<li><a href='/file?path=" <> escape (urlComponent path) <> "&amp;ref=" <> escape (urlComponent b) <>
-                  "'><strong>" <> escape b <> "</strong> <code>" <> escape (Text.take 8 sha) <> "</code></a></li>")
-                  (take 10 branchMatches) <>
-                "</ul></section>"
+              [ el "section" [class_ "file-fallback-card"]
+                  ( el "h2" [] (text "Found on other local branches") <>
+                    el "ul" [class_ "file-fallback-list"]
+                      ( foldMap (\(b, sha) ->
+                          el "li" [] $
+                            el "a" [href_ ("/file?path=" <> urlComponent path <> "&ref=" <> urlComponent b)]
+                              (el "strong" [] (text b) <> text " " <> el "code" [] (text (Text.take 8 sha))))
+                          (take 10 branchMatches)
+                      )
+                  )
               ]
           , case historyMatch of
               Just (HistoryRenamed sha _ _ newPath) ->
-                [ "<section class='file-fallback-card'><h2>Moved in Git history</h2><ul class='file-fallback-list'><li>" <>
-                  "<a href='/file?path=" <> escape (urlComponent newPath) <> "'><code>" <> escape newPath <>
-                  "</code></a> (renamed in <a href='/commit/" <> escape sha <> "'><code>" <> escape (Text.take 8 sha) <> "</code></a>)</li></ul></section>"
+                [ el "section" [class_ "file-fallback-card"]
+                    ( el "h2" [] (text "Moved in Git history") <>
+                      el "ul" [class_ "file-fallback-list"]
+                        ( el "li" [] $
+                            el "a" [href_ ("/file?path=" <> urlComponent newPath)] (el "code" [] (text newPath)) <>
+                            text " (renamed in " <>
+                            el "a" [href_ ("/commit/" <> sha)] (el "code" [] (text (Text.take 8 sha))) <>
+                            text ")"
+                        )
+                    )
                 ]
               _ -> []
           , if null sameNameRepo && null sameNameDocs then [] else
-              [ "<section class='file-fallback-card'><h2>Files with the same name</h2><ul class='file-fallback-list'>" <>
-                foldMap (\p -> "<li><a href='/file?path=" <> escape (urlComponent p) <> "'><code>" <> escape p <> "</code></a></li>") (take 10 sameNameRepo) <>
-                foldMap (\(did, dp, dt) -> "<li><a href='/doc/" <> escape (urlComponent did) <> "'><strong>" <> escape dt <>
-                  "</strong> <code>" <> escape dp <> "</code></a></li>") (take 10 sameNameDocs) <>
-                "</ul></section>"
+              [ el "section" [class_ "file-fallback-card"]
+                  ( el "h2" [] (text "Files with the same name") <>
+                    el "ul" [class_ "file-fallback-list"]
+                      ( foldMap (\p -> el "li" [] (el "a" [href_ ("/file?path=" <> urlComponent p)] (el "code" [] (text p)))) (take 10 sameNameRepo) <>
+                        foldMap (\(did, dp, dt) ->
+                          el "li" [] $
+                            el "a" [href_ ("/doc/" <> urlComponent did)]
+                              (el "strong" [] (text dt) <> text " " <> el "code" [] (text dp))) (take 10 sameNameDocs)
+                      )
+                  )
               ]
           ]
     pure $ if null sections
       then renderWith workspace0 status404 "File not found" $
         breadcrumb "/docs" "Documents" <>
         emptyState False "File not found"
-          ("<code>" <> escape path <> "</code> was not found in this checkout (tracked or gitignored), sibling worktrees, local branches, Git history, or project memory.")
+          ( el "code" [] (text path) <>
+            text " was not found in this checkout (tracked or gitignored), sibling worktrees, local branches, Git history, or project memory."
+          )
       else renderWith workspace0 status200 (lastPathPart path <> " (not in checkout)") $
         breadcrumb "/docs" "Documents" <>
-        "<header class='record-header'><div class='record-title'><p class='eyebrow'>Not in current checkout</p><h1>" <>
-        escape (lastPathPart path) <> "</h1></div><p class='record-meta'><code>" <> escape path <> "</code></p></header>" <>
+        el "header" [class_ "record-header"]
+          ( el "div" [class_ "record-title"]
+              ( el "p" [class_ "eyebrow"] (text "Not in current checkout") <>
+                el "h1" [] (text (lastPathPart path))
+              ) <>
+            el "p" [class_ "record-meta"] (el "code" [] (text path))
+          ) <>
         mconcat sections
 
 commitPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
@@ -1717,7 +2117,7 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
       notFound = renderWith workspace0 status404 "Commit not found" $
         breadcrumb "/" "Open work" <>
         emptyState False "Commit not found"
-          ("No source commit matching <code>" <> escape rawSha <> "</code> exists in this repository.")
+          (text "No source commit matching " <> el "code" [] (text rawSha) <> text " exists in this repository.")
   if not validSha
     then pure notFound
     else do
@@ -1751,38 +2151,55 @@ commitPage repos repo database leases refs markdown revisionRef repositoryId raw
                         forgeLink = case remoteUrl of
                           Right url -> case forgeCommitUrl url fullSha of
                             Just (forgeName, commitUrl) ->
-                              "<a class='btn-secondary' href='" <> escape commitUrl <>
-                              "' target='_blank' rel='noreferrer'>Open on " <> escape forgeName <> " ↗</a>"
-                            Nothing -> ""
-                          Left _ -> ""
-                        parentHtml = if null parents then "" else
-                          "<span>Parents " <> Text.intercalate " "
-                            [ "<a class='commit-ref-link' href='/commit/" <> escape p <>
-                              "' title='Parent commit " <> escape p <> "'><code>" <> escape (Text.take 10 p) <> "</code></a>"
-                            | p <- parents
-                            ] <> "</span>"
-                        bodyHtml = if Text.null bodyText then "" else
-                          "<article class='markdown paper'>" <>
-                          renderWorkspaceMarkdownAt 2 workspace Nothing bodyText <> "</article>"
-                        statHtml = if Text.null statText then "" else
+                              el "a" [class_ "btn-secondary", href_ commitUrl, target_ "_blank", rel_ "noreferrer"]
+                                (text ("Open on " <> forgeName <> " ↗"))
+                            Nothing -> mempty
+                          Left _ -> mempty
+                        parentHtml = whenHtml (not (null parents)) $
+                          el "span" []
+                            ( text "Parents " <>
+                              intercalateHtml (text " ")
+                                [ el "a" [class_ "commit-ref-link", href_ ("/commit/" <> p), title_ ("Parent commit " <> p)]
+                                    (el "code" [] (text (Text.take 10 p)))
+                                | p <- parents
+                                ]
+                            )
+                        bodyHtml = whenHtml (not (Text.null bodyText)) $
+                          el "article" [class_ "markdown paper"]
+                            (renderWorkspaceMarkdownAt 2 workspace Nothing bodyText)
+                        statHtml = whenHtml (not (Text.null statText)) $
                           detailSection "Changed files"
-                            ("<pre class='commit-stat'><code>" <> escape statText <> "</code></pre>")
-                        diffHtml = if Text.null (Text.strip patchText) then "" else
+                            (el "pre" [class_ "commit-stat"] (el "code" [] (text statText)))
+                        diffHtml = whenHtml (not (Text.null (Text.strip patchText))) $
                           detailSection "Diff"
-                            ("<pre class='commit-diff'><code>" <> renderDiffHtml patchText <> "</code></pre>" <>
-                             (if truncated
-                                then "<p class='muted-cell'>Diff truncated at 256 KB. Run <code>git show " <>
-                                     escape (Text.take 12 fullSha) <> "</code> locally for the complete patch.</p>"
-                                else ""))
+                            ( el "pre" [class_ "commit-diff"] (el "code" [] (renderDiffHtml patchText)) <>
+                              whenHtml truncated
+                                ( el "p" [class_ "muted-cell"]
+                                    ( text "Diff truncated at 256 KB. Run " <>
+                                      el "code" [] (text ("git show " <> Text.take 12 fullSha)) <>
+                                      text " locally for the complete patch."
+                                    )
+                                )
+                            )
                     pure $ renderWith workspace status200 (Text.take 10 fullSha <> " · " <> subject) $
                       breadcrumb "/" "Open work" <>
-                      "<header class='record-header'><div class='record-title'><p class='eyebrow'>Git commit</p><h1>" <>
-                      escape subject <> "</h1></div><div class='record-status'>" <> forgeLink <> "</div>" <>
-                      "<p class='record-meta'><span class='id-with-copy'><code>" <> escape fullSha <> "</code>" <>
-                      copyButton fullSha "Copy full commit SHA" <> "</span><span>Author " <>
-                      escape authorName <> "</span><span>" <> escape authorDate <> "</span>" <>
-                      parentHtml <> "</p></header>" <>
-                      bodyHtml <> backlinksSection "commit" fullSha commitBacklinks commitFileMentions commitConvMentions <> statHtml <> diffHtml
+                      el "header" [class_ "record-header"]
+                        ( el "div" [class_ "record-title"]
+                            ( el "p" [class_ "eyebrow"] (text "Git commit") <>
+                              el "h1" [] (text subject)
+                            ) <>
+                          el "div" [class_ "record-status"] forgeLink <>
+                          el "p" [class_ "record-meta"]
+                            ( el "span" [class_ "id-with-copy"]
+                                (el "code" [] (text fullSha) <> copyButton fullSha "Copy full commit SHA") <>
+                              el "span" [] (text ("Author " <> authorName)) <>
+                              el "span" [] (text authorDate) <>
+                              parentHtml
+                            )
+                        ) <>
+                      bodyHtml <>
+                      backlinksSectionHtml "commit" fullSha commitBacklinks commitFileMentions commitConvMentions <>
+                      statHtml <> diffHtml
               _ -> pure notFound
             Left _ -> pure notFound
         _ -> pure notFound
@@ -1801,19 +2218,19 @@ forgeCommitUrl remoteUrl fullSha =
   buildUrl host repoPath = "https://" <> host <> "/" <> repoPath <>
     (if host == "gitlab.com" then "/-/commit/" else "/commit/") <> fullSha
 
-renderDiffHtml :: Text -> Text
-renderDiffHtml = Text.intercalate "\n" . map styleLine . Text.lines
+renderDiffHtml :: Text -> Html
+renderDiffHtml = intercalateHtml (text "\n") . map styleLine . Text.lines
  where
   styleLine line
     | "+++" `Text.isPrefixOf` line || "---" `Text.isPrefixOf` line || "diff --git " `Text.isPrefixOf` line =
-        "<span class='diff-meta'>" <> escape line <> "</span>"
+        el "span" [class_ "diff-meta"] (text line)
     | "@@" `Text.isPrefixOf` line =
-        "<span class='diff-hunk'>" <> escape line <> "</span>"
+        el "span" [class_ "diff-hunk"] (text line)
     | "+" `Text.isPrefixOf` line =
-        "<span class='diff-add'>" <> escape line <> "</span>"
+        el "span" [class_ "diff-add"] (text line)
     | "-" `Text.isPrefixOf` line =
-        "<span class='diff-del'>" <> escape line <> "</span>"
-    | otherwise = escape line
+        el "span" [class_ "diff-del"] (text line)
+    | otherwise = text line
 
 documentsPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 documentsPage repos repo database leases refs markdown revisionRef repositoryId request = do
@@ -1829,24 +2246,38 @@ documentsPage repos repo database leases refs markdown revisionRef repositoryId 
       total = length memory + length files
       section heading note rows route =
         let expandDefault = isJust needle || length rows <= 40
-            controls = if length rows <= 1 then "" else
-              "<div class='tree-controls'><button type='button' class='tree-toggle-btn' data-tree-action='expand'>Expand all</button>" <>
-              "<button type='button' class='tree-toggle-btn' data-tree-action='collapse'>Collapse all</button></div>"
-        in "<section class='document-section'><div class='section-heading-row'><div class='section-heading'><h2>" <> heading <>
-           "</h2><span>" <> tshow (length rows) <> "</span></div>" <> controls <> "</div><p class='section-note'>" <> note <>
-           "</p>" <> documentTree expandDefault route rows <> "</section>"
+            controls = whenHtml (length rows > 1) $
+              el "div" [class_ "tree-controls"]
+                ( el "button" [type_ "button", class_ "tree-toggle-btn", data_ "tree-action" "expand"] (text "Expand all") <>
+                  el "button" [type_ "button", class_ "tree-toggle-btn", data_ "tree-action" "collapse"] (text "Collapse all")
+                )
+        in el "section" [class_ "document-section"]
+             ( el "div" [class_ "section-heading-row"]
+                 ( el "div" [class_ "section-heading"]
+                     (el "h2" [] (text heading) <> el "span" [] (ttext (length rows))) <>
+                   controls
+                 ) <>
+               el "p" [class_ "section-note"] (text note) <>
+               documentTree expandDefault route rows
+             )
       title = "Documents" <> maybe "" (\value -> " matching “" <> value <> "”") needle
       content =
-        "<div class='workspace-heading workspace-heading-row'><div><p class='eyebrow'>" <> escape (repositoryName repo) <>
-        "</p><h1>" <> escape title <> "</h1></div><a class='btn-primary new-doc-btn' href='/docs/new'>+ New doc</a></div>" <>
+        el "div" [class_ "workspace-heading workspace-heading-row"]
+          ( el "div" []
+              ( el "p" [class_ "eyebrow"] (text (repositoryName repo)) <>
+                el "h1" [] (text title)
+              ) <>
+            el "a" [class_ "btn-primary new-doc-btn", href_ "/docs/new"] (text "+ New doc")
+          ) <>
         listFilter repositoryId "/docs" [] needle "Filter by title or path" <>
-        (case needle of
-          Nothing -> ""
-          Just _ -> "<p class='result-summary'>" <> tshow total <>
-            (if total == 1 then " matching document" else " matching documents") <>
-            " · <a href='/docs'>Clear filter</a></p>") <>
+        maybeHtml needle (const $
+          el "p" [class_ "result-summary"]
+            ( text (tshow total <> if total == 1 then " matching document" else " matching documents") <>
+              text " · " <> el "a" [href_ "/docs"] (text "Clear filter")
+            )) <>
         (if isJust needle && total == 0
-          then emptyState False "No matching documents" "Try part of a title or path. <a href='/docs'>Clear filter</a>"
+          then emptyState False "No matching documents"
+            (text "Try part of a title or path. " <> el "a" [href_ "/docs"] (text "Clear filter"))
           else section "Project memory" "Markdown documents stored in Gremlin." memory "/doc/" <>
             section "Repository Markdown" "Tracked and unignored Markdown files in this checkout."
               files "/file?path=")
@@ -1857,7 +2288,8 @@ notFoundPage repos repo database leases refs markdown revisionRef repositoryId =
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace database leases refs markdown noFilters
   pure $ html status404 $ page revision repositoryId "Page not found" repos repo workspace NavRecord $
-    breadcrumb "/" "Open work" <> emptyState False "Page not found" "This address is not part of the Gremlin workspace."
+    breadcrumb "/" "Open work" <>
+    emptyState False "Page not found" (text "This address is not part of the Gremlin workspace.")
 
 data Workspace = Workspace
   { workspaceDocuments :: ![WebDocSummary]
@@ -1982,72 +2414,102 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
 
 
 backlinksSection :: Text -> Text -> [BacklinkItem] -> [FileMention] -> [ConversationMention] -> Text
-backlinksSection _ _ [] [] [] = ""
 backlinksSection targetType targetId items fileMentions convMentions =
+  renderHtml (backlinksSectionHtml targetType targetId items fileMentions convMentions)
+
+backlinksSectionHtml :: Text -> Text -> [BacklinkItem] -> [FileMention] -> [ConversationMention] -> Html
+backlinksSectionHtml _ _ [] [] [] = mempty
+backlinksSectionHtml targetType targetId items fileMentions convMentions =
   let total = length items + length fileMentions + length convMentions
       renderCapped groupKey renderFn xs =
         let (shown, rest) = splitAt 3 xs
-            restHtml = if null rest then "" else
-              "<details class='backlink-more' data-live-key='backlinks-more-" <> groupKey <> "'>" <>
-              "<summary><span class='more-closed'>Show " <> tshow (length rest) <> " more…</span>" <>
-              "<span class='more-open'>Show fewer</span></summary>" <>
-              "<ul class='backlink-list'>" <> foldMap renderFn rest <> "</ul></details>"
-        in "<ul class='backlink-list'>" <> foldMap renderFn shown <> "</ul>" <> restHtml
-      renderGroup groupKey heading renderFn xs = if null xs then "" else
-        "<details class='backlink-group' open data-live-key='backlinks-group-" <> groupKey <> "'>" <>
-        "<summary class='backlink-subhead'><span class='backlink-chevron' aria-hidden='true'></span>" <>
-        heading <> " <b>" <> tshow (length xs) <> "</b></summary>" <>
-        renderCapped groupKey renderFn xs <> "</details>"
-      gremlinList = renderGroup "gremlin" "Issues &amp; documents" renderBacklink items
+            restHtml = whenHtml (not (null rest)) $
+              el "details" [class_ "backlink-more", data_ "live-key" ("backlinks-more-" <> groupKey)]
+                ( el "summary" []
+                    ( el "span" [class_ "more-closed"] (text ("Show " <> tshow (length rest) <> " more…")) <>
+                      el "span" [class_ "more-open"] (text "Show fewer")
+                    ) <>
+                  el "ul" [class_ "backlink-list"] (foldMap renderFn rest)
+                )
+        in el "ul" [class_ "backlink-list"] (foldMap renderFn shown) <> restHtml
+      renderGroup groupKey heading renderFn xs = whenHtml (not (null xs)) $
+        el "details" [class_ "backlink-group", boolAttr "open" True, data_ "live-key" ("backlinks-group-" <> groupKey)]
+          ( el "summary" [class_ "backlink-subhead"]
+              ( el "span" [class_ "backlink-chevron", aria_ "hidden" "true"] mempty <>
+                text (heading <> " ") <> el "b" [] (ttext (length xs))
+              ) <>
+            renderCapped groupKey renderFn xs
+          )
+      gremlinList = renderGroup "gremlin" "Issues & documents" renderBacklink items
       fileList = renderGroup "files" "Repository files" renderFileMention fileMentions
       convList = renderGroup "convs" "Agent conversations" renderConvMention convMentions
-  in "<section class='detail-section backlinks-section' id='backlinks' data-live-key='backlinks-section'>" <>
-     "<h2>Mentioned in <b>" <> tshow total <> "</b></h2>" <>
-     gremlinList <> fileList <> convList <> "</section>"
+  in el "section" [class_ "detail-section backlinks-section", id_ "backlinks", data_ "live-key" "backlinks-section"]
+       ( el "h2" [] (text "Mentioned in " <> el "b" [] (ttext total)) <>
+         gremlinList <> fileList <> convList
+       )
  where
   renderBacklink (IssueBacklink blIssueId blIssueTitle blIssueStatus blIssueArchived blOrigin blSnippet blUpdatedAt) =
     let href = issueBacklinkHref blIssueId blOrigin
-        archBadge = if blIssueArchived then "<span class='status status-archived'>Archived</span>" else ""
+        archBadge = whenHtml blIssueArchived (el "span" [class_ "status status-archived"] (text "Archived"))
         whereTxt = issueBacklinkWherePhrase blOrigin
-    in "<li class='backlink-item'><div class='backlink-top'><a class='backlink-link' href='" <> escape href <> "'>" <>
-       statusBadge blIssueStatus <> archBadge <> "<strong>" <> escape blIssueTitle <> "</strong></a>" <>
-       "<span class='backlink-meta'><code>" <> escape (Text.take 8 blIssueId) <> "</code> · " <>
-       escape whereTxt <> " · " <> timeElement displayDate blUpdatedAt <> "</span></div>" <>
-       (if Text.null blSnippet then "" else "<p class='backlink-snippet'>" <> escape blSnippet <> "</p>") <> "</li>"
+    in el "li" [class_ "backlink-item"]
+         ( el "div" [class_ "backlink-top"]
+             ( el "a" [class_ "backlink-link", href_ href]
+                 (statusBadge blIssueStatus <> archBadge <> el "strong" [] (text blIssueTitle)) <>
+               el "span" [class_ "backlink-meta"]
+                 ( el "code" [] (text (Text.take 8 blIssueId)) <>
+                   text (" · " <> whereTxt <> " · ") <>
+                   timeElement displayDate blUpdatedAt
+                 )
+             ) <>
+           whenHtml (not (Text.null blSnippet)) (el "p" [class_ "backlink-snippet"] (text blSnippet))
+         )
   renderBacklink (DocBacklink blDocId blDocPath blDocTitle blWhere blSnippet blUpdatedAt) =
-    "<li class='backlink-item'><div class='backlink-top'><a class='backlink-link' href='/doc/" <>
-    escape (urlComponent blDocId) <> "'><span class='status status-backlog'>Doc</span><strong>" <>
-    escape blDocTitle <> "</strong></a><span class='backlink-meta'><code>" <> escape blDocPath <>
-    "</code> · " <> escape blWhere <> " · " <> timeElement displayDate blUpdatedAt <> "</span></div>" <>
-    (if Text.null blSnippet then "" else "<p class='backlink-snippet'>" <> escape blSnippet <> "</p>") <> "</li>"
+    el "li" [class_ "backlink-item"]
+      ( el "div" [class_ "backlink-top"]
+          ( el "a" [class_ "backlink-link", href_ ("/doc/" <> urlComponent blDocId)]
+              (el "span" [class_ "status status-backlog"] (text "Doc") <> el "strong" [] (text blDocTitle)) <>
+            el "span" [class_ "backlink-meta"]
+              ( el "code" [] (text blDocPath) <>
+                text (" · " <> blWhere <> " · ") <>
+                timeElement displayDate blUpdatedAt
+              )
+          ) <>
+        whenHtml (not (Text.null blSnippet)) (el "p" [class_ "backlink-snippet"] (text blSnippet))
+      )
   renderFileMention FileMention {..} =
     let locText = fileMentionPath <> ":" <> tshow fileMentionLineNo
         cntMeta = if fileMentionCount > 1 then " · " <> tshow fileMentionCount <> " mentions" else ""
         headHtml = if isRepoMarkdownPath fileMentionPath
-          then "<a class='backlink-link' href='/file?path=" <> escape (urlComponent fileMentionPath) <>
-               "'><span class='status status-ready'>Doc</span><strong>" <> escape fileMentionPath <> "</strong></a>"
+          then el "a" [class_ "backlink-link", href_ ("/file?path=" <> urlComponent fileMentionPath)]
+                 (el "span" [class_ "status status-ready"] (text "Doc") <> el "strong" [] (text fileMentionPath))
           else let badgeText = if fileMentionTier == TierProse then "Text" else "Code"
-               in "<span class='backlink-file-label'><span class='status status-backlog'>" <> badgeText <>
-                  "</span><code>" <> escape locText <> "</code>" <>
-                  copyButton locText "Copy file path and line" <> "</span>"
-        metaHtml = "<span class='backlink-meta'>line " <> tshow fileMentionLineNo <> cntMeta <> "</span>"
-    in "<li class='backlink-item'><div class='backlink-top'>" <> headHtml <> metaHtml <> "</div>" <>
-       (if Text.null fileMentionSnippet then "" else "<p class='backlink-snippet'><code>" <> escape fileMentionSnippet <> "</code></p>") <> "</li>"
+               in el "span" [class_ "backlink-file-label"]
+                    ( el "span" [class_ "status status-backlog"] (text badgeText) <>
+                      el "code" [] (text locText) <>
+                      copyButton locText "Copy file path and line"
+                    )
+        metaHtml = el "span" [class_ "backlink-meta"] (text ("line " <> tshow fileMentionLineNo <> cntMeta))
+    in el "li" [class_ "backlink-item"]
+         ( el "div" [class_ "backlink-top"] (headHtml <> metaHtml) <>
+           whenHtml (not (Text.null fileMentionSnippet))
+             (el "p" [class_ "backlink-snippet"] (el "code" [] (text fileMentionSnippet)))
+         )
   renderConvMention ConversationMention {..} =
     let srcLabel = conversationSourceLabel cmSource
         srcCls = "conv-badge conv-src-" <> cmSource
-        runBadge = if cmStatus == "running" then "<span class='card-chip chip-claim'><span class='claim-dot'></span>Running</span>" else ""
-        pinBadge = if cmPinned then "<span class='status status-impact'>Pinned</span>" else ""
-        archBadge = if cmArchived then "<span class='status status-archived'>Archived</span>" else ""
-        branchHtml = maybe "" (\b -> "<code>" <> escape b <> "</code>") cmGitBranch
-        cntHtml = if cmMentionCount > 1 then " · " <> tshow cmMentionCount <> " mentions" else ""
+        runBadge = whenHtml (cmStatus == "running") $
+          el "span" [class_ "card-chip chip-claim"] (el "span" [class_ "claim-dot"] mempty <> text "Running")
+        pinBadge = whenHtml cmPinned (el "span" [class_ "status status-impact"] (text "Pinned"))
+        archBadge = whenHtml cmArchived (el "span" [class_ "status status-archived"] (text "Archived"))
+        branchHtml = fmap (\b -> el "code" [] (text b)) cmGitBranch
+        cntHtml = whenHtml (cmMentionCount > 1) (text (" · " <> tshow cmMentionCount <> " mentions"))
         datesTip = Text.intercalate " · " $
           [ "Created " <> displayTimestamp t | Just t <- [cmCreatedAt] ] <>
           [ "Last messaged " <> displayTimestamp t | Just t <- [cmLastMessagedAt] ] <>
           [ "Last opened " <> displayTimestamp t | Just t <- [cmLastOpenedAt] ]
-        dateHtml = case cmLastMessagedAt `orElse` cmCreatedAt of
-          Just t -> "<span title='" <> escape datesTip <> "'>" <> timeElement displayDate t <> "</span>"
-          Nothing -> ""
+        dateHtml = fmap (\t -> el "span" [title_ datesTip] (timeElement displayDate t))
+          (cmLastMessagedAt `orElse` cmCreatedAt)
         targetQuery = "target_type=" <> urlComponent targetType <> "&target_id=" <> urlComponent targetId
         convHref cid extra = "/conversation/" <> urlComponent cmSource <> "/" <> urlComponent cid <>
           "?" <> targetQuery <> extra <> "#match"
@@ -2056,41 +2518,50 @@ backlinksSection targetType targetId items fileMentions convMentions =
         -- The parent link opens where it launched the branch; the subagent link opens the mention.
         titleHtml
           | rootMentions =
-              "<a class='backlink-link' href='" <> escape (convHref cmConvId "") <> "'><strong>" <> escape cmTitle <> "</strong></a>"
+              el "a" [class_ "backlink-link", href_ (convHref cmConvId "")] (el "strong" [] (text cmTitle))
           | otherwise =
-              "<a class='backlink-link backlink-parent' href='" <>
-              escape (convHref cmConvId ("&launched=" <> urlComponent cmMatchConvId)) <>
-              "' title='Open where this conversation launched the subagent'>" <> escape cmTitle <> "</a>" <>
-              "<span class='backlink-path-sep' aria-hidden='true'>›</span>" <>
-              "<a class='backlink-link' href='" <> escape (convHref cmMatchConvId "") <>
-              "' title='Subagent'><span class='conv-subagent-tag'>Subagent</span><strong>" <>
-              escape cmMatchTitle <> "</strong></a>"
+              el "a"
+                [ class_ "backlink-link backlink-parent"
+                , href_ (convHref cmConvId ("&launched=" <> urlComponent cmMatchConvId))
+                , title_ "Open where this conversation launched the subagent"
+                ]
+                (text cmTitle) <>
+              el "span" [class_ "backlink-path-sep", aria_ "hidden" "true"] (text "›") <>
+              el "a" [class_ "backlink-link", href_ (convHref cmMatchConvId ""), title_ "Subagent"]
+                (el "span" [class_ "conv-subagent-tag"] (text "Subagent") <> el "strong" [] (text cmMatchTitle))
         otherSubagents = filter ((/= cmMatchConvId) . clConvId) cmSubagents
-        subagentsHtml = if null otherSubagents then "" else
+        subagentsHtml = whenHtml (not (null otherSubagents)) $
           let n = length otherSubagents
               label = "Also mentioned by " <> tshow n <> (if rootMentions then "" else " other") <>
                 (if n == 1 then " subagent" else " subagents")
-          in "<details class='backlink-subagents' data-live-key='backlink-subagents-" <> escape cmSource <> "-" <>
-             escape cmConvId <> "'><summary>" <> label <> "</summary><ul>" <>
-             foldMap (\ConversationLink {..} ->
-               "<li><a href='" <> escape (convHref clConvId "") <> "'>" <> escape clTitle <> "</a>" <>
-               maybe "" (\t -> " <span class='backlink-meta'>" <> timeElement displayDate t <> "</span>") clLastMessagedAt <>
-               "</li>") otherSubagents <>
-             "</ul></details>"
+          in el "details" [class_ "backlink-subagents", data_ "live-key" ("backlink-subagents-" <> cmSource <> "-" <> cmConvId)]
+               ( el "summary" [] (text label) <>
+                 el "ul" []
+                   ( foldMap (\ConversationLink {..} ->
+                       el "li" []
+                         ( el "a" [href_ (convHref clConvId "")] (text clTitle) <>
+                           maybeHtml clLastMessagedAt (\t ->
+                             text " " <> el "span" [class_ "backlink-meta"] (timeElement displayDate t))
+                         )) otherSubagents
+                   )
+               )
         openAppBtn = foldMap (\(lbl, deepUrl) ->
-          "<a class='open-app-btn' href='" <> escape deepUrl <> "' title='Open in " <> escape lbl <> "'>Open in " <>
-          escape lbl <> " ↗</a>") cmAppLinks
-        resumeHtml = maybe "" (\cmd ->
-          copyButton cmd ("Copy resume command: " <> cmd)) cmResumeCommand
+          el "a" [class_ "open-app-btn", href_ deepUrl, title_ ("Open in " <> lbl)]
+            (text ("Open in " <> lbl <> " ↗"))) cmAppLinks
+        resumeHtml = maybeHtml cmResumeCommand (\cmd -> copyButton cmd ("Copy resume command: " <> cmd))
         itemCls = "backlink-item" <> if cmArchived then " backlink-archived" else ""
-        metaParts = filter (not . Text.null) [branchHtml, dateHtml]
-        metaLine = Text.intercalate " · " metaParts <> cntHtml
-    in "<li class='" <> itemCls <> "'><div class='backlink-top'><span class='backlink-conv-title'>" <>
-       "<span class='" <> escape srcCls <> "'>" <> escape srcLabel <> "</span>" <>
-       runBadge <> pinBadge <> archBadge <> titleHtml <> openAppBtn <>
-       resumeHtml <> "</span><span class='backlink-meta'>" <> metaLine <> "</span></div>" <>
-       (if Text.null cmSnippet then "" else "<p class='backlink-snippet'>" <> escape cmSnippet <> "</p>") <>
-       subagentsHtml <> "</li>"
+        metaLine = intercalateHtml (text " · ") (catMaybes [branchHtml, dateHtml]) <> cntHtml
+    in el "li" [class_ itemCls]
+         ( el "div" [class_ "backlink-top"]
+             ( el "span" [class_ "backlink-conv-title"]
+                 ( el "span" [class_ srcCls] (text srcLabel) <>
+                   runBadge <> pinBadge <> archBadge <> titleHtml <> openAppBtn <> resumeHtml
+                 ) <>
+               el "span" [class_ "backlink-meta"] metaLine
+             ) <>
+           whenHtml (not (Text.null cmSnippet)) (el "p" [class_ "backlink-snippet"] (text cmSnippet)) <>
+           subagentsHtml
+         )
 
 conversationSourceLabel :: Text -> Text
 conversationSourceLabel "codex" = "Codex"
@@ -2118,13 +2589,13 @@ conversationPage repos repo database leases refs markdown revisionRef repository
         _ -> breadcrumb "/" "Open work"
   if Text.null srcPart || Text.null convIdPart
     then pure $ renderWith workspace0 status404 "Conversation not found" $
-      backBreadcrumb <> emptyState False "Conversation not found" "No valid conversation route was requested."
+      backBreadcrumb <> emptyState False "Conversation not found" (text "No valid conversation route was requested.")
     else do
       detailRes <- loadConversationDetailFocused Nothing repositoryId srcPart convIdPart maybeTarget
         (mfilter (not . Text.null) maybeLaunched) showAll
       case detailRes of
         Left err -> pure $ renderWith workspace0 status404 "Conversation not found" $
-          backBreadcrumb <> emptyState False "Conversation not found" (escape err)
+          backBreadcrumb <> emptyState False "Conversation not found" (text err)
         Right ConversationDetail {..} -> do
           let totalTurns = length cdTurns
               matchedSet = Set.fromList cdMatchedTurnIndices
@@ -2161,226 +2632,301 @@ conversationPage repos repo database leases refs markdown revisionRef repository
               focusHref = baseHref
               childTitles = Map.fromList [(clConvId c, clTitle c) | c <- cdChildren]
               -- Each ancestor links to the turn where it launched the next conversation on the path.
-              lineageHtml = if null cdLineage then "" else
+              lineageHtml = whenHtml (not (null cdLineage)) $
                 let nextHops = [(clConvId c, clTitle c) | c <- drop 1 cdLineage] <> [(cdConvId, cdTitle)]
-                in "<nav class='conv-lineage' aria-label='Subagent lineage'><span class='conv-lineage-label'>Launched from</span>" <>
-                   foldMap (\(ConversationLink {..}, (nextId, nextTitle)) ->
-                     "<a href='" <> escape (launchHref clConvId nextId) <> "' title='Open the turn that launched " <>
-                     escape nextTitle <> "'>" <> escape clTitle <>
-                     "</a><span class='conv-lineage-sep' aria-hidden='true'>›</span>") (zip cdLineage nextHops) <>
-                   "<span class='conv-lineage-current' aria-current='page'>" <> escape cdTitle <> "</span></nav>"
-              childrenHtml = if null cdChildren then "" else
+                in el "nav" [class_ "conv-lineage", aria_ "label" "Subagent lineage"]
+                     ( el "span" [class_ "conv-lineage-label"] (text "Launched from") <>
+                       foldMap (\(ConversationLink {..}, (nextId, nextTitle)) ->
+                         el "a" [href_ (launchHref clConvId nextId), title_ ("Open the turn that launched " <> nextTitle)] (text clTitle) <>
+                         el "span" [class_ "conv-lineage-sep", aria_ "hidden" "true"] (text "›")) (zip cdLineage nextHops) <>
+                       el "span" [class_ "conv-lineage-current", aria_ "current" "page"] (text cdTitle)
+                     )
+              childrenHtml = whenHtml (not (null cdChildren)) $
                 let n = length cdChildren
-                    openAttr = if n <= 5 then " open" else ""
-                in "<details class='conv-children' data-live-key='conv-children'" <> openAttr <> "><summary>" <>
-                   (if n == 1 then "1 subagent" else tshow n <> " subagents") <> " launched here</summary><ul>" <>
-                   foldMap (\ConversationLink {..} ->
-                     "<li><a class='conv-child-link' href='" <> escape (childHref clConvId) <> "'>" <> escape clTitle <> "</a>" <>
-                     (if clStatus == "running" then "<span class='card-chip chip-claim'><span class='claim-dot'></span>Running</span>" else "") <>
-                     maybe "" (\t -> "<span class='conv-child-meta'>" <> timeElement displayDate t <> "</span>") clLastMessagedAt <>
-                     "<a class='conv-launch-link' href='" <> escape (launchHref cdConvId clConvId) <> "'>Launch point</a></li>") cdChildren <>
-                   "</ul></details>"
+                in el "details" [class_ "conv-children", data_ "live-key" "conv-children", boolAttr "open" (n <= 5)]
+                     ( el "summary" []
+                         (text ((if n == 1 then "1 subagent" else tshow n <> " subagents") <> " launched here")) <>
+                       el "ul" []
+                         ( foldMap (\ConversationLink {..} ->
+                             el "li" []
+                               ( el "a" [class_ "conv-child-link", href_ (childHref clConvId)] (text clTitle) <>
+                                 whenHtml (clStatus == "running")
+                                   (el "span" [class_ "card-chip chip-claim"] (el "span" [class_ "claim-dot"] mempty <> text "Running")) <>
+                                 maybeHtml clLastMessagedAt (\t -> el "span" [class_ "conv-child-meta"] (timeElement displayDate t)) <>
+                                 el "a" [class_ "conv-launch-link", href_ (launchHref cdConvId clConvId)] (text "Launch point")
+                               )) cdChildren
+                         )
+                     )
               launchedHtml cids = foldMap (\cid ->
-                "<div class='conv-launched'><span>Launched subagent</span><a href='" <> escape (childHref cid) <> "'>" <>
-                escape (Map.findWithDefault cid cid childTitles) <> " →</a></div>") cids
+                el "div" [class_ "conv-launched"]
+                  ( el "span" [] (text "Launched subagent") <>
+                    el "a" [href_ (childHref cid)] (text (Map.findWithDefault cid cid childTitles <> " →"))
+                  )) cids
               matchPill = if isJust cdLaunchFocus then "Launch point" else "Mention match"
               openBtn = case cdAppLinks of
-                [] -> ""
+                [] -> mempty
                 ((lbl, u) : rest) ->
-                  "<a class='btn-primary' href='" <> escape u <> "'>Open in " <> escape lbl <> " ↗</a>" <>
+                  el "a" [class_ "btn-primary", href_ u] (text ("Open in " <> lbl <> " ↗")) <>
                   foldMap (\(rLbl, rUrl) ->
-                    "<a class='btn-secondary' href='" <> escape rUrl <> "'>Open in " <> escape rLbl <> " ↗</a>") rest
-              resumeBtn = case cdResumeCommand of
-                Just cmd -> "<button type='button' class='btn-secondary copy-btn conv-copy-btn' data-copy='" <>
-                  escape cmd <> "' title='Copy CLI resume command'>Copy: <code>" <> escape cmd <> "</code></button>"
-                Nothing -> ""
+                    el "a" [class_ "btn-secondary", href_ rUrl] (text ("Open in " <> rLbl <> " ↗"))) rest
+              resumeBtn = maybeHtml cdResumeCommand $ \cmd ->
+                el "div" [class_ "conv-actions"] $
+                  el "button" [type_ "button", class_ "btn-secondary copy-btn conv-copy-btn", data_ "copy" cmd, title_ "Copy CLI resume command"]
+                    (text "Copy: " <> el "code" [] (text cmd))
               statusBadges =
-                (if cdStatus == "running" then "<span class='card-chip chip-claim'><span class='claim-dot'></span>Running</span>" else "") <>
-                (if cdPinned then "<span class='status status-impact'>Pinned</span>" else "") <>
-                (if cdArchived then "<span class='status status-archived'>Archived</span>" else "")
-              metaItems = filter (not . Text.null)
-                [ "<span class='id-with-copy'><code>" <> escape cdConvId <> "</code>" <> copyButton cdConvId "Copy conversation ID" <> "</span>"
-                , maybe "" (\b -> "<span>Branch <code>" <> escape b <> "</code></span>") cdGitBranch
-                , maybe "" (\m -> "<span>Model <code>" <> escape m <> "</code></span>") cdModel
-                , maybe "" (\t -> "<span>Created " <> timeElement displayTimestamp t <> "</span>") cdCreatedAt
-                , maybe "" (\t -> "<span>Last messaged " <> timeElement displayTimestamp t <> "</span>") cdLastMessagedAt
-                , maybe "" (\t -> "<span>Last opened " <> timeElement displayTimestamp t <> "</span>") cdLastOpenedAt
-                , "<span>" <> tshow totalTurns <> (if totalTurns == 1 then " turn" else " turns") <> "</span>"
-                ]
+                whenHtml (cdStatus == "running")
+                  (el "span" [class_ "card-chip chip-claim"] (el "span" [class_ "claim-dot"] mempty <> text "Running")) <>
+                whenHtml cdPinned (el "span" [class_ "status status-impact"] (text "Pinned")) <>
+                whenHtml cdArchived (el "span" [class_ "status status-archived"] (text "Archived"))
+              metaItems =
+                el "span" [class_ "id-with-copy"]
+                  (el "code" [] (text cdConvId) <> copyButton cdConvId "Copy conversation ID") <>
+                maybeHtml cdGitBranch (\b -> el "span" [] (text "Branch " <> el "code" [] (text b))) <>
+                maybeHtml cdModel (\m -> el "span" [] (text "Model " <> el "code" [] (text m))) <>
+                maybeHtml cdCreatedAt (\t -> el "span" [] (text "Created " <> timeElement displayTimestamp t)) <>
+                maybeHtml cdLastMessagedAt (\t -> el "span" [] (text "Last messaged " <> timeElement displayTimestamp t)) <>
+                maybeHtml cdLastOpenedAt (\t -> el "span" [] (text "Last opened " <> timeElement displayTimestamp t)) <>
+                el "span" [] (text (tshow totalTurns <> if totalTurns == 1 then " turn" else " turns"))
               ellipsisBar clipped count dirLabel =
-                if not clipped && count <= 0 then ""
-                else
+                whenHtml (clipped || count > 0) $
                   let labelTxt = if clipped
                         then (if dirLabel == "earlier" then "Earlier turns" else "Later turns")
                         else tshow count <> " " <> dirLabel <> " " <> (if count == 1 then "turn" else "turns")
-                  in "<a class='conv-ellipsis' href='" <> escape allHref <> "'><span>…</span><strong>" <>
-                     labelTxt <> "</strong><small>Show full conversation</small></a>"
-              focusBar = if showAll && not (null cdMatchedTurnIndices) && totalTurns > 3
-                then "<div class='conv-view-bar'><span>Showing all " <> tshow totalTurns <>
-                     " turns</span><a class='btn-secondary' href='" <> escape focusHref <> "'>Focus matching turn</a></div>"
-                else ""
+                  in el "a" [class_ "conv-ellipsis", href_ allHref]
+                       ( el "span" [] (text "…") <>
+                         el "strong" [] (text labelTxt) <>
+                         el "small" [] (text "Show full conversation")
+                       )
+              focusBar = whenHtml (showAll && not (null cdMatchedTurnIndices) && totalTurns > 3) $
+                el "div" [class_ "conv-view-bar"]
+                  ( el "span" [] (text ("Showing all " <> tshow totalTurns <> " turns")) <>
+                    el "a" [class_ "btn-secondary", href_ focusHref] (text "Focus matching turn")
+                  )
               renderTurn ConversationTurn {..} =
                 let isMatch = Set.member ctIndex matchedSet
-                    turnIdAttr = if isMatch && Just ctIndex == listToMaybe cdMatchedTurnIndices then " id='match'" else ""
+                    isFirstMatch = isMatch && Just ctIndex == listToMaybe cdMatchedTurnIndices
                     turnCls = "conv-turn" <> if isMatch then " conv-turn-match" else ""
-                    userHtml = case ctUserPrompt of
-                      Nothing -> ""
-                      Just uTxt ->
-                        let (msgCls, speakerLabel, metaChip) = case ctTriggerKind of
-                              "task-notification" ->
-                                ( "conv-msg conv-msg-notify"
-                                , "Task notification"
-                                , maybe "" (\m -> "<span class='conv-notify-meta'>" <> escape m <> "</span>") ctTriggerMeta
-                                )
-                              "command" ->
-                                ( "conv-msg conv-msg-notify"
-                                , "Command"
-                                , ""
-                                )
-                              _ ->
-                                ( "conv-msg conv-msg-user"
-                                , "User"
-                                , ""
-                                )
-                        in "<div class='" <> msgCls <> "'><header><strong>" <> speakerLabel <> "</strong>" <>
-                           metaChip <>
-                           maybe "" (timeElement displayTimestamp) ctUserAt <>
-                           "</header><div class='markdown'>" <>
-                           renderWorkspaceMarkdownAt 3 workspace Nothing uTxt <> "</div></div>"
+                    userHtml = maybeHtml ctUserPrompt $ \uTxt ->
+                      let (msgCls, speakerLabel, metaChip) = case ctTriggerKind of
+                            "task-notification" ->
+                              ( "conv-msg conv-msg-notify"
+                              , "Task notification"
+                              , maybeHtml ctTriggerMeta (\m -> el "span" [class_ "conv-notify-meta"] (text m))
+                              )
+                            "command" ->
+                              ("conv-msg conv-msg-notify", "Command", mempty)
+                            _ ->
+                              ("conv-msg conv-msg-user", "User", mempty)
+                      in el "div" [class_ msgCls]
+                           ( el "header" []
+                               ( el "strong" [] (text speakerLabel) <>
+                                 metaChip <>
+                                 maybeHtml ctUserAt (timeElement displayTimestamp)
+                               ) <>
+                             el "div" [class_ "markdown"] (renderWorkspaceMarkdownAt 3 workspace Nothing uTxt)
+                           )
                     traceCountParts =
                       [ tshow (length ctThoughts) <> (if length ctThoughts == 1 then " thought" else " thoughts") | not (null ctThoughts) ] <>
                       [ tshow (length ctToolCalls) <> (if length ctToolCalls == 1 then " tool call" else " tool calls") | not (null ctToolCalls) ]
-                    traceHtml = if null ctThoughts && null ctToolCalls then "" else
-                      "<details class='conv-trace'><summary>" <> Text.intercalate " · " traceCountParts <> "</summary>" <>
-                      "<div class='conv-trace-body'>" <>
-                      foldMap (\th -> "<div class='conv-thought'><span class='conv-trace-label'>Thought</span><pre>" <>
-                        escape th <> "</pre></div>") ctThoughts <>
-                      foldMap (\(nm, body) -> "<div class='conv-tool'><span class='conv-trace-label'>" <> escape nm <>
-                        "</span><pre>" <> escape body <> "</pre></div>") ctToolCalls <>
-                      "</div></details>"
-                    ansHtml = case ctAssistantAnswer of
-                      Nothing -> ""
-                      Just aTxt ->
-                        "<div class='conv-msg conv-msg-assistant'><header><strong>" <> escape srcLabel <> "</strong>" <>
-                        maybe "" (timeElement displayTimestamp) ctAssistantAt <>
-                        "</header><div class='markdown'>" <>
-                        renderWorkspaceMarkdownAt 3 workspace Nothing aTxt <> "</div></div>"
-                in "<section class='" <> turnCls <> "'" <> turnIdAttr <> ">" <>
-                   "<div class='conv-turn-label'>Turn " <> tshow ctIndex <>
-                   (if isMatch then " · <span class='conv-match-pill'>" <> matchPill <> "</span>" else "") <>
-                   "</div>" <> userHtml <> traceHtml <> launchedHtml ctLaunched <> ansHtml <> "</section>"
+                    traceHtml = whenHtml (not (null ctThoughts && null ctToolCalls)) $
+                      el "details" [class_ "conv-trace"]
+                        ( el "summary" [] (text (Text.intercalate " · " traceCountParts)) <>
+                          el "div" [class_ "conv-trace-body"]
+                            ( foldMap (\th ->
+                                el "div" [class_ "conv-thought"]
+                                  (el "span" [class_ "conv-trace-label"] (text "Thought") <> el "pre" [] (text th))) ctThoughts <>
+                              foldMap (\(nm, body) ->
+                                el "div" [class_ "conv-tool"]
+                                  (el "span" [class_ "conv-trace-label"] (text nm) <> el "pre" [] (text body))) ctToolCalls
+                            )
+                        )
+                    ansHtml = maybeHtml ctAssistantAnswer $ \aTxt ->
+                      el "div" [class_ "conv-msg conv-msg-assistant"]
+                        ( el "header" []
+                            ( el "strong" [] (text srcLabel) <>
+                              maybeHtml ctAssistantAt (timeElement displayTimestamp)
+                            ) <>
+                          el "div" [class_ "markdown"] (renderWorkspaceMarkdownAt 3 workspace Nothing aTxt)
+                        )
+                in el "section" ([class_ turnCls] <> whenAttr isFirstMatch (id_ "match"))
+                     ( el "div" [class_ "conv-turn-label"]
+                         ( text ("Turn " <> tshow ctIndex) <>
+                           whenHtml isMatch (text " · " <> el "span" [class_ "conv-match-pill"] (text matchPill))
+                         ) <>
+                       userHtml <> traceHtml <> launchedHtml ctLaunched <> ansHtml
+                     )
               turnsHtml = if null visibleTurns
-                then emptyState False "No readable turns found" "The local transcript may have been removed or contains only tool telemetry."
+                then emptyState False "No readable turns found" (text "The local transcript may have been removed or contains only tool telemetry.")
                 else focusBar <> ellipsisBar cdWindowClippedBefore hiddenBefore "earlier" <>
                      foldMap renderTurn visibleTurns <>
                      ellipsisBar cdWindowClippedAfter hiddenAfter "later"
           pure $ renderWith workspace status200 cdTitle $
             backBreadcrumb <> lineageHtml <>
-            "<header class='record-header'><div class='record-title'><p class='eyebrow'><span class='" <>
-            escape srcCls <> "'>" <> escape srcLabel <> "</span> " <>
-            (if cdIsSubagent then "Subagent" else "Conversation") <> "</p><h1>" <>
-            escape cdTitle <> "</h1></div><div class='record-status'>" <> statusBadges <> openBtn <> "</div>" <>
-            "<p class='record-meta'>" <> mconcat metaItems <> "</p>" <>
-            (if Text.null resumeBtn then "" else "<div class='conv-actions'>" <> resumeBtn <> "</div>") <>
-            "</header>" <> childrenHtml <>
-            "<div class='conv-thread'>" <> turnsHtml <> "</div>"
+            el "header" [class_ "record-header"]
+              ( el "div" [class_ "record-title"]
+                  ( el "p" [class_ "eyebrow"]
+                      ( el "span" [class_ srcCls] (text srcLabel) <>
+                        text (if cdIsSubagent then " Subagent" else " Conversation")
+                      ) <>
+                    el "h1" [] (text cdTitle)
+                  ) <>
+                el "div" [class_ "record-status"] (statusBadges <> openBtn) <>
+                el "p" [class_ "record-meta"] metaItems <>
+                resumeBtn
+              ) <>
+            childrenHtml <>
+            el "div" [class_ "conv-thread"] turnsHtml
 
 
-page :: Text -> Text -> Text -> [WatchedRepoView] -> Repository -> Workspace -> NavLocation -> Text -> Text
+page :: Text -> Text -> Text -> [WatchedRepoView] -> Repository -> Workspace -> NavLocation -> Html -> Html
 page revision repositoryId title repos repo workspace location content =
-  "<!doctype html><html lang='en'><head><meta charset='utf-8'>" <>
-  "<meta name='viewport' content='width=device-width,initial-scale=1'><title>" <>
-  escape title <> " · Gremlin</title><link rel='icon' href='/assets/gremlin-icon.png?v=2'>" <>
-  "<script src='/theme.js'></script><link rel='stylesheet' href='/assets/editor.css'><style>" <> styles <>
-  "</style><script src='/live.js' data-revision='" <> escape revision <>
-  "' data-repository='" <> escape repositoryId <>
-  "' defer></script><script src='/assets/editor.js' defer></script></head><body><a class='skip-link' href='#main'>Skip to workspace</a>" <>
-  -- The narrow-screen navigation drawer works without JavaScript via the checkbox,
-  -- while live.js wires the accessible button in topbar.
-  "<input type='checkbox' id='nav-toggle' class='nav-toggle' aria-hidden='true' tabindex='-1'>" <>
-  topbar repos repo <> "<div class='app-layout'>" <>
-  sidebar workspace location <> "<main id='main' class='workspace'>" <> content <>
-  "</main></div>" <> keyboardHelpDialog <> commandPaletteDialog <>
-  "<div class='hover-preview' id='hover-preview' role='tooltip' hidden></div></body></html>"
+  doctype <>
+  el "html" [attr "lang" "en"]
+    ( el "head" []
+        ( voidEl "meta" [attr "charset" "utf-8"] <>
+          voidEl "meta" [name_ "viewport", attr "content" "width=device-width,initial-scale=1"] <>
+          el "title" [] (text (title <> " · Gremlin")) <>
+          voidEl "link" [rel_ "icon", href_ "/assets/gremlin-icon.png?v=2"] <>
+          el "script" [src_ "/theme.js"] mempty <>
+          voidEl "link" [rel_ "stylesheet", href_ "/assets/editor.css"] <>
+          el "style" [] (rawHtml styles) <>
+          el "script" [src_ "/live.js", data_ "revision" revision, data_ "repository" repositoryId, boolAttr "defer" True] mempty <>
+          el "script" [src_ "/assets/editor.js", boolAttr "defer" True] mempty
+        ) <>
+      el "body" []
+        ( el "a" [class_ "skip-link", href_ "#main"] (text "Skip to workspace") <>
+          -- The narrow-screen navigation drawer works without JavaScript via the checkbox,
+          -- while live.js wires the accessible button in topbar.
+          voidEl "input" [type_ "checkbox", id_ "nav-toggle", class_ "nav-toggle", aria_ "hidden" "true", attr "tabindex" "-1"] <>
+          topbar repos repo <>
+          el "div" [class_ "app-layout"]
+            ( sidebar workspace location <>
+              el "main" [id_ "main", class_ "workspace"] content
+            ) <>
+          keyboardHelpDialog <>
+          commandPaletteDialog <>
+          el "div" [class_ "hover-preview", id_ "hover-preview", role_ "tooltip", boolAttr "hidden" True] mempty
+        )
+    )
 
-commandPaletteDialog :: Text
+commandPaletteDialog :: Html
 commandPaletteDialog =
-  "<div class='cmd-palette' id='cmd-palette' role='dialog' aria-modal='true' aria-label='Quick jump' hidden>" <>
-  "<div class='cmd-palette-card'>" <>
-  "<div class='cmd-palette-input-row'>" <>
-  "<span class='cmd-palette-icon' aria-hidden='true'>⌕</span>" <>
-  "<input id='cmd-palette-input' type='search' autocomplete='off' spellcheck='false' placeholder='Jump to issue, doc, file, tag, or commit…' aria-label='Quick jump search'>" <>
-  "<kbd>Esc</kbd></div>" <>
-  "<ul class='cmd-palette-results' id='cmd-palette-results' role='listbox'></ul>" <>
-  "<footer class='cmd-palette-foot'><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>Enter</kbd> open</span><span><kbd>⌘</kbd><kbd>Enter</kbd> new tab</span></footer>" <>
-  "</div></div>"
+  el "div" [class_ "cmd-palette", id_ "cmd-palette", role_ "dialog", aria_ "modal" "true", aria_ "label" "Quick jump", boolAttr "hidden" True] $
+    el "div" [class_ "cmd-palette-card"]
+      ( el "div" [class_ "cmd-palette-input-row"]
+          ( el "span" [class_ "cmd-palette-icon", aria_ "hidden" "true"] (text "⌕") <>
+            voidEl "input"
+              [ id_ "cmd-palette-input"
+              , type_ "search"
+              , attr "autocomplete" "off"
+              , attr "spellcheck" "false"
+              , placeholder_ "Jump to issue, doc, file, tag, or commit…"
+              , aria_ "label" "Quick jump search"
+              ] <>
+            el "kbd" [] (text "Esc")
+          ) <>
+        el "ul" [class_ "cmd-palette-results", id_ "cmd-palette-results", role_ "listbox"] mempty <>
+        el "footer" [class_ "cmd-palette-foot"]
+          ( el "span" [] (el "kbd" [] (text "↑") <> el "kbd" [] (text "↓") <> text " navigate") <>
+            el "span" [] (el "kbd" [] (text "Enter") <> text " open") <>
+            el "span" [] (el "kbd" [] (text "⌘") <> el "kbd" [] (text "Enter") <> text " new tab")
+          )
+      )
 
-keyboardHelpDialog :: Text
+keyboardHelpDialog :: Html
 keyboardHelpDialog =
-  "<div class='kbd-modal' id='kbd-modal' role='dialog' aria-modal='true' aria-labelledby='kbd-modal-title' hidden>" <>
-  "<div class='kbd-modal-card'><header><h2 id='kbd-modal-title'>Keyboard shortcuts</h2>" <>
-  "<button type='button' class='kbd-close' aria-label='Close keyboard shortcuts'>×</button></header>" <>
-  "<dl class='kbd-list'>" <>
-  "<div><dt><kbd>⌘P</kbd></dt><dd>Quick jump to any issue, doc, file, tag, or commit</dd></div>" <>
-  "<div><dt><kbd>⌘K</kbd></dt><dd>Command &amp; shortcuts palette</dd></div>" <>
-  "<div><dt><kbd>/</kbd></dt><dd>Focus filter input</dd></div>" <>
-  "<div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Move selection down / up in issue list</dd></div>" <>
-  "<div><dt><kbd>Enter</kbd></dt><dd>Open selected issue</dd></div>" <>
-  "<div><dt><kbd>n</kbd></dt><dd>Create a new issue</dd></div>" <>
-  "<div><dt><kbd>c</kbd></dt><dd>Focus comment box on an issue</dd></div>" <>
-  "<div><dt><kbd>⌘S</kbd></dt><dd>Save current Markdown document or issue draft</dd></div>" <>
-  "<div><dt><kbd>⌘E</kbd></dt><dd>Toggle Live Preview / Raw Source editor mode</dd></div>" <>
-  "<div><dt><kbd>?</kbd></dt><dd>Toggle this help dialog</dd></div>" <>
-  "<div><dt><kbd>Esc</kbd></dt><dd>Close dialogs, menus, or blur search</dd></div>" <>
-  "</dl></div></div>"
+  el "div" [class_ "kbd-modal", id_ "kbd-modal", role_ "dialog", aria_ "modal" "true", aria_ "labelledby" "kbd-modal-title", boolAttr "hidden" True] $
+    el "div" [class_ "kbd-modal-card"]
+      ( el "header" []
+          ( el "h2" [id_ "kbd-modal-title"] (text "Keyboard shortcuts") <>
+            el "button" [type_ "button", class_ "kbd-close", aria_ "label" "Close keyboard shortcuts"] (text "×")
+          ) <>
+        el "dl" [class_ "kbd-list"]
+          ( kbdRow (el "kbd" [] (text "⌘P")) "Quick jump to any issue, doc, file, tag, or commit" <>
+            kbdRow (el "kbd" [] (text "⌘K")) "Command & shortcuts palette" <>
+            kbdRow (el "kbd" [] (text "/")) "Focus filter input" <>
+            kbdRow (el "kbd" [] (text "j") <> text " / " <> el "kbd" [] (text "k")) "Move selection down / up in issue list" <>
+            kbdRow (el "kbd" [] (text "Enter")) "Open selected issue" <>
+            kbdRow (el "kbd" [] (text "n")) "Create a new issue" <>
+            kbdRow (el "kbd" [] (text "c")) "Focus comment box on an issue" <>
+            kbdRow (el "kbd" [] (text "⌘S")) "Save current Markdown document or issue draft" <>
+            kbdRow (el "kbd" [] (text "⌘E")) "Toggle Live Preview / Raw Source editor mode" <>
+            kbdRow (el "kbd" [] (text "?")) "Toggle this help dialog" <>
+            kbdRow (el "kbd" [] (text "Esc")) "Close dialogs, menus, or blur search"
+          )
+      )
+ where
+  kbdRow keys desc = el "div" [] (el "dt" [] keys <> el "dd" [] (text desc))
 
-topbar :: [WatchedRepoView] -> Repository -> Text
+topbar :: [WatchedRepoView] -> Repository -> Html
 topbar repos repo =
-  "<header class='topbar'><a class='brand' href='/' aria-label='Gremlin home'><span class='brand-mark'>" <>
-  "<img src='/assets/gremlin-icon.png?v=2' alt=''></span>" <>
-  "<span><strong>Gremlin</strong><small>" <> escape (repositoryName repo) <> "</small></span></a>" <>
-  repositorySwitcher repos repo <>
-  "<div class='topbar-actions'><button type='button' class='nav-toggle-btn' aria-controls='sidebar' aria-expanded='false'>" <>
-  "<span aria-hidden='true'>☰</span>Menu</button>" <>
-  "<button class='cmd-palette-btn' type='button' aria-label='Quick jump (Cmd+P)' title='Quick jump (⌘P) · Commands (⌘K)'><span>Jump…</span><kbd>⌘P</kbd></button>" <>
-  "<button class='kbd-help-btn' type='button' aria-label='Keyboard shortcuts' title='Keyboard shortcuts (? / ⌘K)'>?</button>" <>
-  "<button class='theme-toggle' type='button' aria-label='Use dark theme' title='Use dark theme'>☾</button>" <>
-  "<p class='live-indicator' aria-label='Local live view'><span></span><span class='live-label'>Local live view</span></p></div></header>"
+  el "header" [class_ "topbar"]
+    ( el "a" [class_ "brand", href_ "/", aria_ "label" "Gremlin home"]
+        ( el "span" [class_ "brand-mark"] (voidEl "img" [src_ "/assets/gremlin-icon.png?v=2", attr "alt" ""]) <>
+          el "span" [] (el "strong" [] (text "Gremlin") <> el "small" [] (text (repositoryName repo)))
+        ) <>
+      repositorySwitcher repos repo <>
+      el "div" [class_ "topbar-actions"]
+        ( el "button" [type_ "button", class_ "nav-toggle-btn", aria_ "controls" "sidebar", aria_ "expanded" "false"]
+            (el "span" [aria_ "hidden" "true"] (text "☰") <> text "Menu") <>
+          el "button" [class_ "cmd-palette-btn", type_ "button", aria_ "label" "Quick jump (Cmd+P)", title_ "Quick jump (⌘P) · Commands (⌘K)"]
+            (el "span" [] (text "Jump…") <> el "kbd" [] (text "⌘P")) <>
+          el "button" [class_ "kbd-help-btn", type_ "button", aria_ "label" "Keyboard shortcuts", title_ "Keyboard shortcuts (? / ⌘K)"]
+            (text "?") <>
+          el "button" [class_ "theme-toggle", type_ "button", aria_ "label" "Use dark theme", title_ "Use dark theme"]
+            (text "☾") <>
+          el "p" [class_ "live-indicator", aria_ "label" "Local live view"]
+            (el "span" [] mempty <> el "span" [class_ "live-label"] (text "Local live view"))
+        )
+    )
 
-repositorySwitcher :: [WatchedRepoView] -> Repository -> Text
+repositorySwitcher :: [WatchedRepoView] -> Repository -> Html
 repositorySwitcher repos current =
-  "<details class='repo-switcher'><summary><span>Repository</span><strong>" <>
-  escape (repositoryName current) <> "</strong><small>" <> escape (Text.pack (repositoryRoot current)) <>
-  "</small></summary><nav aria-label='Watched repositories'>" <> foldMap repositoryLink repos <> "</nav></details>"
+  el "details" [class_ "repo-switcher"]
+    ( el "summary" []
+        ( el "span" [] (text "Repository") <>
+          el "strong" [] (text (repositoryName current)) <>
+          el "small" [] (text (Text.pack (repositoryRoot current)))
+        ) <>
+      el "nav" [aria_ "label" "Watched repositories"] (foldMap repositoryLink repos)
+    )
  where
   repositoryLink watched =
     let watchedRepoValue = watchedViewRepository watched
         selected = repositoryRoot watchedRepoValue == repositoryRoot current
-    in "<a" <> (if selected then " aria-current='page'" else "") <>
-      " href='/select?repo=" <> urlComponent (watchedViewId watched) <> "'><strong>" <>
-      escape (repositoryName watchedRepoValue) <> "</strong><small>" <>
-      escape (Text.pack (repositoryRoot watchedRepoValue)) <> "</small></a>"
+    in el "a" (whenAttr selected (aria_ "current" "page") <> [href_ ("/select?repo=" <> urlComponent (watchedViewId watched))])
+         ( el "strong" [] (text (repositoryName watchedRepoValue)) <>
+           el "small" [] (text (Text.pack (repositoryRoot watchedRepoValue)))
+         )
 
 
-sidebar :: Workspace -> NavLocation -> Text
+sidebar :: Workspace -> NavLocation -> Html
 sidebar workspace location =
-  "<aside class='sidebar' id='sidebar' aria-label='Repository navigation'>" <>
-  "<nav class='primary-nav' aria-label='Views'>" <>
-  navLink (NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (tshow (workspaceOpenIssues workspace)) "" <>
-  navLink NavDecisions "/decisions" "Decisions" (tshow decisionCount) (if decisionCount > 0 then " nav-badge-warn" else "") <>
-  navLink (NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (tshow (workspaceBacklogIssues workspace)) "" <>
-  navLink (NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (tshow (workspaceTotalIssues workspace)) "" <>
-  navLink (NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (tshow (workspaceArchivedIssues workspace)) "" <>
-  navLink NavHealth "/health" "Health" healthBadgeText healthBadgeClass <>
-  navLink NavDocuments "/docs" "Documents"
-    (tshow (length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace))) "" <>
-  navLink NavRepo "/repo" "Repo & trust" "" "" <> "</nav>" <>
-  "<section class='side-section claims'><div class='side-heading'><h2>Active claims</h2><span>" <>
-  tshow (length (workspaceClaims workspace)) <> "</span></div>" <> compactClaims workspace <> "</section>" <>
-  "<section class='side-section'><div class='side-heading'><h2>Open work by tag</h2>" <>
-  maybe "" (const ("<a href='" <> escape (issuesHref OpenIssues filters {filterTag = Nothing}) <>
-    "'>clear</a>")) (filterTag filters) <> "</div>" <>
-  tagCloud OpenIssues filters (workspaceTagCounts workspace) <> "</section></aside>"
+  el "aside" [class_ "sidebar", id_ "sidebar", aria_ "label" "Repository navigation"]
+    ( el "nav" [class_ "primary-nav", aria_ "label" "Views"]
+        ( navLink (NavIssues OpenIssues) (issuesHref OpenIssues filters) "Open work" (tshow (workspaceOpenIssues workspace)) "" <>
+          navLink NavDecisions "/decisions" "Decisions" (tshow decisionCount) (if decisionCount > 0 then " nav-badge-warn" else "") <>
+          navLink (NavIssues (StateIssues "backlog" False)) (issuesHref (StateIssues "backlog" False) filters) "Backlog" (tshow (workspaceBacklogIssues workspace)) "" <>
+          navLink (NavIssues CurrentIssues) (issuesHref CurrentIssues filters) "All issues" (tshow (workspaceTotalIssues workspace)) "" <>
+          navLink (NavIssues ArchivedIssues) (issuesHref ArchivedIssues filters) "Archived" (tshow (workspaceArchivedIssues workspace)) "" <>
+          navLink NavHealth "/health" "Health" healthBadgeText healthBadgeClass <>
+          navLink NavDocuments "/docs" "Documents"
+            (tshow (length (workspaceDocuments workspace) + length (workspaceRepositoryMarkdown workspace))) "" <>
+          navLink NavRepo "/repo" "Repo & trust" "" ""
+        ) <>
+      el "section" [class_ "side-section claims"]
+        ( el "div" [class_ "side-heading"]
+            (el "h2" [] (text "Active claims") <> el "span" [] (ttext (length (workspaceClaims workspace)))) <>
+          compactClaims workspace
+        ) <>
+      el "section" [class_ "side-section"]
+        ( el "div" [class_ "side-heading"]
+            ( el "h2" [] (text "Open work by tag") <>
+              maybeHtml (filterTag filters) (const (el "a" [href_ (issuesHref OpenIssues filters {filterTag = Nothing})] (text "clear")))
+            ) <>
+          tagCloud OpenIssues filters (workspaceTagCounts workspace)
+        )
+    )
  where
   filters = workspaceFilters workspace
   summary = reportSummary (workspaceHealthReport workspace)
@@ -2392,79 +2938,95 @@ sidebar workspace location =
     | summaryWarnings summary > 0 = " nav-badge-warn"
     | otherwise = " nav-badge-ok"
   navLink target href label badgeText badgeClass =
-    "<a class='nav-link' href='" <> escape href <> "'" <>
-    (if location == target then " aria-current='page'" else "") <> "><span>" <> label <>
-    "</span>" <> (if Text.null badgeText then "" else "<b class='" <> Text.strip badgeClass <> "'>" <> badgeText <> "</b>") <> "</a>"
+    el "a" ([class_ "nav-link", href_ href] <> whenAttr (location == target) (aria_ "current" "page"))
+      ( el "span" [] (text label) <>
+        whenHtml (not (Text.null badgeText)) (el "b" [class_ (Text.strip badgeClass)] (text badgeText))
+      )
 
-issueGroups :: Workspace -> Bool -> Map.Map Text [Text] -> [WebIssueRow] -> Text
+issueGroups :: Workspace -> Bool -> Map.Map Text [Text] -> [WebIssueRow] -> Html
 issueGroups workspace showHeading byIssue rows =
   foldMap issueGroup (groupBy (\left right -> wiStatus left == wiStatus right) rows)
  where
-  issueGroup [] = ""
+  issueGroup [] = mempty
   issueGroup members@(first : _) =
     let status = wiStatus first
-        headingHtml = if showHeading
-          then "<h2><i class='status-dot status-" <> statusClass status <> "'></i>" <>
-               escape (statusLabel status) <> "<b>" <> tshow (length members) <> "</b></h2>"
-          else ""
-    in "<section class='status-group' id='status-" <> statusClass status <> "' data-live-key='group:" <>
-       statusClass status <> "'>" <> headingHtml <> "<div class='issue-list'>" <>
-       foldMap (issueCard workspace byIssue) members <> "</div></section>"
+        headingHtml = whenHtml showHeading $
+          el "h2" []
+            ( el "i" [class_ ("status-dot status-" <> statusClass status)] mempty <>
+              text (statusLabel status) <>
+              el "b" [] (ttext (length members))
+            )
+    in el "section" [class_ "status-group", id_ ("status-" <> statusClass status), data_ "live-key" ("group:" <> statusClass status)]
+         ( headingHtml <>
+           el "div" [class_ "issue-list"] (foldMap (issueCard workspace byIssue) members)
+         )
 
-issueFlatList :: Workspace -> Map.Map Text [Text] -> [WebIssueRow] -> Text
+issueFlatList :: Workspace -> Map.Map Text [Text] -> [WebIssueRow] -> Html
 issueFlatList workspace byIssue rows =
-  "<section class='status-group' id='status-impact' data-live-key='group:impact'><div class='issue-list'>" <>
-  foldMap (issueCard workspace byIssue) rows <> "</div></section>"
+  el "section" [class_ "status-group", id_ "status-impact", data_ "live-key" "group:impact"] $
+    el "div" [class_ "issue-list"] (foldMap (issueCard workspace byIssue) rows)
 
-issueCard :: Workspace -> Map.Map Text [Text] -> WebIssueRow -> Text
+issueCard :: Workspace -> Map.Map Text [Text] -> WebIssueRow -> Html
 issueCard workspace byIssue WebIssueRow {wiId = identifier, wiTitle = title, wiBody = body, wiStatus = status, wiUpdatedAt = updated} =
   let sortedTags = sort (Map.findWithDefault [] identifier byIssue)
       allLeases = workspaceClaims workspace
       issueLeases = filter ((== identifier) . liveLeaseIssue) allLeases
-      claimChips = foldMap (\lease ->
-        let state = claimState allLeases lease
-            contested = state /= ClaimActive
-            cls = if contested then "card-chip chip-contested" else "card-chip chip-claim"
-        in "<span class='" <> cls <> "'><span class='claim-dot'></span>" <> escape (liveLeaseAgentId lease) <>
-           (if contested then " · " <> escape (claimStateText state) else "") <> "</span>") issueLeases
-      unclaimedInProgressChip = if status == "in_progress" && null issueLeases
-        then "<span class='card-chip chip-warn' title='In progress without an active agent claim'>Unclaimed</span>"
-        else ""
+      claimChips =
+        [ let state = claimState allLeases lease
+              contested = state /= ClaimActive
+              cls = if contested then "card-chip chip-contested" else "card-chip chip-claim"
+          in el "span" [class_ cls]
+               ( el "span" [class_ "claim-dot"] mempty <>
+                 text (liveLeaseAgentId lease <> if contested then " · " <> claimStateText state else "")
+               )
+        | lease <- issueLeases
+        ]
       blockerCount = Map.findWithDefault 0 identifier (workspaceBlockerCounts workspace)
-      blockerChip = if blockerCount > 0 && status `notElem` ["done", "cancelled"]
-        then "<span class='card-chip chip-blocked'>Blocked by " <> tshow blockerCount <> "</span>"
-        else ""
       unblocksCount = Map.findWithDefault 0 identifier (workspaceUnblocks workspace)
-      impactChip = if unblocksCount > 0
-        then "<span class='card-chip chip-impact' title='Unblocks " <> tshow unblocksCount <>
-             " downstream issue(s) including transitive dependents'>Unblocks " <> tshow unblocksCount <> "</span>"
-        else ""
       commentCount = Map.findWithDefault 0 identifier (workspaceCommentCounts workspace)
-      commentChip = if commentCount > 0
-        then "<span class='card-chip chip-comments'>" <> tshow commentCount <>
-             (if commentCount == 1 then " comment" else " comments") <> "</span>"
-        else ""
-      signals = claimChips <> unclaimedInProgressChip <> blockerChip <> impactChip <> commentChip
-      tagHtml = foldMap tagPill sortedTags
-      footerHtml = if Text.null signals && Text.null tagHtml then "" else
-        "<div class='tag-row'>" <> signals <> tagHtml <> "</div>"
-  in "<article class='issue-card' data-live-key='issue:" <> escape identifier <> "'>" <>
-     "<div class='issue-card-top'><div class='issue-card-top-left'>" <> statusBadge status <>
-     "<span class='id-with-copy'><code>" <> escape (Text.take 8 identifier) <> "</code>" <>
-     copyButton identifier "Copy issue ID" <> "</span></div>" <>
-     timeElement displayDate updated <> "</div>" <>
-     "<h3><a href='/issue/" <> escape identifier <> "'>" <> escape title <> "</a></h3>" <>
-     "<p>" <> escape (summarize (markdownPlainText body)) <> "</p>" <> footerHtml <> "</article>"
+      signalItems =
+        claimChips <>
+        [ el "span" [class_ "card-chip chip-warn", title_ "In progress without an active agent claim"] (text "Unclaimed")
+        | status == "in_progress" && null issueLeases
+        ] <>
+        [ el "span" [class_ "card-chip chip-blocked"] (text ("Blocked by " <> tshow blockerCount))
+        | blockerCount > 0 && status `notElem` ["done", "cancelled"]
+        ] <>
+        [ el "span" [class_ "card-chip chip-impact", title_ ("Unblocks " <> tshow unblocksCount <> " downstream issue(s) including transitive dependents")]
+            (text ("Unblocks " <> tshow unblocksCount))
+        | unblocksCount > 0
+        ] <>
+        [ el "span" [class_ "card-chip chip-comments"]
+            (text (tshow commentCount <> if commentCount == 1 then " comment" else " comments"))
+        | commentCount > 0
+        ]
+      footerItems = signalItems <> map tagPill sortedTags
+      footerHtml = whenHtml (not (null footerItems)) (el "div" [class_ "tag-row"] (mconcat footerItems))
+  in el "article" [class_ "issue-card", data_ "live-key" ("issue:" <> identifier)]
+       ( el "div" [class_ "issue-card-top"]
+           ( el "div" [class_ "issue-card-top-left"]
+               ( statusBadge status <>
+                 el "span" [class_ "id-with-copy"]
+                   (el "code" [] (text (Text.take 8 identifier)) <> copyButton identifier "Copy issue ID")
+               ) <>
+             timeElement displayDate updated
+           ) <>
+         el "h3" [] (el "a" [href_ ("/issue/" <> identifier)] (text title)) <>
+         el "p" [] (text (summarize (markdownPlainText body))) <>
+         footerHtml
+       )
 
 
-tagCloud :: IssueView -> IssueFilters -> [(Text, Int)] -> Text
-tagCloud _ _ [] = "<p class='empty compact'>No tags on open work.</p>"
+tagCloud :: IssueView -> IssueFilters -> [(Text, Int)] -> Html
+tagCloud _ _ [] = el "p" [class_ "empty compact"] (text "No tags on open work.")
 tagCloud issueView filters rows =
-  "<div class='tag-cloud'>" <> foldMap tag leading <> "</div>" <>
-  (if null rest then "" else
-    "<details class='more-tags' data-live-key='more-tags'" <> (if selectedInRest then " open" else "") <>
-    "><summary>More tags <b>" <> tshow (length rest) <> "</b></summary><div class='tag-cloud'>" <>
-    foldMap tag rest <> "</div></details>")
+  el "div" [class_ "tag-cloud"] (foldMap tag leading) <>
+  whenHtml (not (null rest))
+    ( el "details" [class_ "more-tags", data_ "live-key" "more-tags", boolAttr "open" selectedInRest]
+        ( el "summary" [] (text "More tags " <> el "b" [] (ttext (length rest))) <>
+          el "div" [class_ "tag-cloud"] (foldMap tag rest)
+        )
+    )
  where
   (leading, rest) = splitAt 12 rows
   selected = filterTag filters
@@ -2472,90 +3034,136 @@ tagCloud issueView filters rows =
   tag (name, count) =
     let active = selected == Just name
         target = filters {filterTag = if active then Nothing else Just name}
-    in "<a class='tag-filter" <> (if active then " selected" else "") <> "'" <>
-       (if active then " aria-current='true'" else "") <> " href='" <> escape (issuesHref issueView target) <>
-       "'><span>" <> escape name <> "</span><b>" <> tshow count <> "</b></a>"
+    in el "a"
+         ( [class_ ("tag-filter" <> if active then " selected" else "")] <>
+           whenAttr active (aria_ "current" "true") <>
+           [href_ (issuesHref issueView target)]
+         )
+         (el "span" [] (text name) <> el "b" [] (ttext count))
 
-tagPill :: Text -> Text
-tagPill tag = "<a class='tag-pill' href='/?tag=" <> urlComponent tag <> "'>" <> escape tag <> "</a>"
+tagPill :: Text -> Html
+tagPill tag = el "a" [class_ "tag-pill", href_ ("/?tag=" <> urlComponent tag)] (text tag)
 
-compactClaims :: Workspace -> Text
+compactClaims :: Workspace -> Html
 compactClaims workspace = case workspaceClaims workspace of
-  [] -> "<p class='empty compact'>Nothing claimed right now.</p>"
-  leases -> "<ul class='claim-list'>" <> foldMap (claim leases) leases <> "</ul>"
+  [] -> el "p" [class_ "empty compact"] (text "Nothing claimed right now.")
+  leases -> el "ul" [class_ "claim-list"] (foldMap (claim leases) leases)
  where
   claim leases lease =
     let issue = liveLeaseIssue lease
-    in "<li><span class='claim-dot'></span><a href='/issue/" <> escape issue <> "'><strong>" <>
-       escape (Map.findWithDefault (Text.take 8 issue) issue (workspaceIssueTitles workspace)) <>
-       "</strong><small>" <> escape (liveLeaseAgentId lease) <> " · until " <>
-       escape (formatUtc "%H:%M UTC" (liveLeaseExpiresAt lease)) <> claimStateLabel leases lease <>
-       "</small></a></li>"
+    in el "li" []
+         ( el "span" [class_ "claim-dot"] mempty <>
+           el "a" [href_ ("/issue/" <> issue)]
+             ( el "strong" [] (text (Map.findWithDefault (Text.take 8 issue) issue (workspaceIssueTitles workspace))) <>
+               el "small" []
+                 ( text (liveLeaseAgentId lease <> " · until " <> formatUtc "%H:%M UTC" (liveLeaseExpiresAt lease)) <>
+                   claimStateLabel leases lease
+                 )
+             )
+         )
 
-claimSummary :: Text -> Text -> [LiveLease] -> Maybe FormFailure -> Text
-claimSummary _ _ [] _ = ""
+claimSummary :: Text -> Text -> [LiveLease] -> Maybe FormFailure -> Html
+claimSummary _ _ [] _ = mempty
 claimSummary csrf localFingerprint claims failure =
-  "<ul class='record-claims'>" <> foldMap claim claims <> "</ul>" <>
-  maybe "" failureNotice (mfilter ((== "release_claim") . failureAction) failure)
+  el "ul" [class_ "record-claims"] (foldMap claim claims) <>
+  maybeHtml (mfilter ((== "release_claim") . failureAction) failure) failureNotice
  where
   claim lease =
     let agent = liveLeaseAgentId lease
         control = if liveLeaseFingerprint lease == localFingerprint
-          then "<details class='claim-release-disclosure' data-live-key='release-claim:" <> escape agent <>
-               "'><summary>Release…</summary><div class='claim-release-panel'>" <>
-               "<span>Drops this lease without stopping the agent.</span>" <>
-               "<form method='post' class='claim-release-form'>" <>
-               hiddenField "csrf" csrf <> hiddenField "action" "release_claim" <>
-               hiddenField "agent_id" agent <>
-               "<button type='submit' class='claim-release-btn'>Force release</button></form></div></details>"
-          else "<span class='claim-other-owner' title='Signed by another trusted identity key'>(other identity)</span>"
-    in "<li><span class='claim-dot'></span><span>Claimed by <strong>" <> escape agent <>
-       "</strong> until " <> escape (formatUtc timestampFormat (liveLeaseExpiresAt lease)) <>
-       claimStateLabel claims lease <> "</span>" <> control <> "</li>"
+          then el "details" [class_ "claim-release-disclosure", data_ "live-key" ("release-claim:" <> agent)]
+                 ( el "summary" [] (text "Release…") <>
+                   el "div" [class_ "claim-release-panel"]
+                     ( el "span" [] (text "Drops this lease without stopping the agent.") <>
+                       el "form" [method_ "post", class_ "claim-release-form"]
+                         ( hiddenField "csrf" csrf <> hiddenField "action" "release_claim" <>
+                           hiddenField "agent_id" agent <>
+                           el "button" [type_ "submit", class_ "claim-release-btn"] (text "Force release")
+                         )
+                     )
+                 )
+          else el "span" [class_ "claim-other-owner", title_ "Signed by another trusted identity key"] (text "(other identity)")
+    in el "li" []
+         ( el "span" [class_ "claim-dot"] mempty <>
+           el "span" []
+             ( text "Claimed by " <> el "strong" [] (text agent) <>
+               text (" until " <> formatUtc timestampFormat (liveLeaseExpiresAt lease)) <>
+               claimStateLabel claims lease
+             ) <>
+           control
+         )
 
-renderRepositoryState :: Maybe Text -> Maybe Text -> Maybe Bool -> Text
+renderRepositoryState :: Maybe Text -> Maybe Text -> Maybe Bool -> Html
 renderRepositoryState branch commit dirty
-  | null parts = ""
-  | otherwise = "<span>Source " <> Text.intercalate " · " parts <> "</span>"
+  | null parts = mempty
+  | otherwise = el "span" [] (text "Source " <> intercalateHtml (text " · ") parts)
  where
   parts =
-    maybe [] (\value -> ["branch " <> escape value]) branch <>
-    maybe [] (\value -> ["commit <a class='commit-ref-link' href='/commit/" <> escape value <> "' title='Inspect commit " <> escape value <> "'><code>" <> escape (Text.take 12 value) <> "</code></a>"]) commit <>
+    maybe [] (\value -> [text ("branch " <> value)]) branch <>
+    maybe [] (\value ->
+      [ text "commit " <>
+        el "a" [class_ "commit-ref-link", href_ ("/commit/" <> value), title_ ("Inspect commit " <> value)]
+          (el "code" [] (text (Text.take 12 value)))
+      ]) commit <>
     (case dirty of
-      Just False -> ["clean worktree"]
-      Just True -> ["work in progress present"]
+      Just False -> [text "clean worktree"]
+      Just True -> [text "work in progress present"]
       Nothing -> [])
 
 -- Comments come first; rejection is a deliberate, collapsed secondary action.
-issueActions :: Text -> Text -> Text -> Text -> Bool -> Maybe FormFailure -> Text
+issueActions :: Text -> Text -> Text -> Text -> Bool -> Maybe FormFailure -> Html
 issueActions csrf commentAction rejectAction status archived failure
-  | archived = "<section class='issue-actions' id='respond' data-live-key='issue-actions'><h2>Archived issue</h2>" <>
-      "<p>Unarchive this issue above before adding responses.</p>" <>
-      maybe "" unsentResponse (mfilter (\f -> failureAction f `elem` ["comment", "answer", "reject"]) failure) <> "</section>"
+  | archived =
+      el "section" [class_ "issue-actions", id_ "respond", data_ "live-key" "issue-actions"]
+        ( el "h2" [] (text "Archived issue") <>
+          el "p" [] (text "Unarchive this issue above before adding responses.") <>
+          maybeHtml (mfilter (\f -> failureAction f `elem` ["comment", "answer", "reject"]) failure) unsentResponse
+        )
   | otherwise =
-      "<section class='issue-actions' id='respond' data-live-key='issue-actions'><h2>" <>
-      (if isBlocked then "Respond &amp; unblock" else "Respond") <> "</h2>" <>
-      maybe "" failureNotice (mfilter (\f -> failureAction f `elem` ["comment", "answer"]) failure) <>
-      "<form method='post' data-live-key='comment-form'>" <> hiddenField "csrf" csrf <>
-      hiddenField "action_id" (actionId commentAction) <> hiddenField "action" "comment" <>
-      "<label for='comment-body'>" <> (if isBlocked then "Record your decision or comment" else "Add a comment") <> "</label>" <>
-      "<textarea id='comment-body' name='body' required maxlength='65536' placeholder='" <>
-      (if isBlocked then "Write your decision or guidance so blocked agents can proceed…" else "Add context, a decision, or feedback…") <> "'>" <>
-      draftComment <> "</textarea>" <>
-      (if isBlocked
-        then "<label class='answer-toggle'><input type='checkbox' name='mark_ready' value='1' checked> Also mark issue <strong>Ready</strong> when posting</label>"
-        else "") <>
-      "<button type='submit'>" <> (if isBlocked then "Submit response" else "Add comment") <> "</button></form>" <>
-      (if terminal then maybe "" unsentResponse (mfilter ((== "reject") . failureAction) failure) else
-        "<details class='reject-disclosure' data-live-key='reject-disclosure'" <>
-        (if failedAction == Just "reject" then " open" else "") <> "><summary>Reject this issue…</summary>" <>
-        maybe "" failureNotice (mfilter ((== "reject") . failureAction) failure) <>
-        "<form method='post' class='reject-form' data-live-key='reject-form'>" <> hiddenField "csrf" csrf <>
-        hiddenField "action_id" (actionIdFor "reject" rejectAction) <> hiddenField "action" "reject" <>
-        "<label for='reject-body'>Why should this issue not be pursued?</label>" <>
-        "<textarea id='reject-body' name='body' required maxlength='65536' placeholder='Rejecting records this explanation and cancels the issue.'>" <>
-        draft "reject" <> "</textarea><button type='submit'>Reject issue</button></form></details>") <>
-      "</section>"
+      el "section" [class_ "issue-actions", id_ "respond", data_ "live-key" "issue-actions"]
+        ( el "h2" [] (text (if isBlocked then "Respond & unblock" else "Respond")) <>
+          maybeHtml (mfilter (\f -> failureAction f `elem` ["comment", "answer"]) failure) failureNotice <>
+          el "form" [method_ "post", data_ "live-key" "comment-form"]
+            ( hiddenField "csrf" csrf <>
+              hiddenField "action_id" (actionId commentAction) <> hiddenField "action" "comment" <>
+              el "label" [for_ "comment-body"] (text (if isBlocked then "Record your decision or comment" else "Add a comment")) <>
+              el "textarea"
+                [ id_ "comment-body"
+                , name_ "body"
+                , boolAttr "required" True
+                , attr "maxlength" "65536"
+                , placeholder_ (if isBlocked then "Write your decision or guidance so blocked agents can proceed…" else "Add context, a decision, or feedback…")
+                ]
+                draftComment <>
+              whenHtml isBlocked
+                ( el "label" [class_ "answer-toggle"]
+                    ( voidEl "input" [type_ "checkbox", name_ "mark_ready", value_ "1", boolAttr "checked" True] <>
+                      text " Also mark issue " <> el "strong" [] (text "Ready") <> text " when posting"
+                    )
+                ) <>
+              el "button" [type_ "submit"] (text (if isBlocked then "Submit response" else "Add comment"))
+            ) <>
+          (if terminal
+            then maybeHtml (mfilter ((== "reject") . failureAction) failure) unsentResponse
+            else el "details" [class_ "reject-disclosure", data_ "live-key" "reject-disclosure", boolAttr "open" (failedAction == Just "reject")]
+                   ( el "summary" [] (text "Reject this issue…") <>
+                     maybeHtml (mfilter ((== "reject") . failureAction) failure) failureNotice <>
+                     el "form" [method_ "post", class_ "reject-form", data_ "live-key" "reject-form"]
+                       ( hiddenField "csrf" csrf <>
+                         hiddenField "action_id" (actionIdFor "reject" rejectAction) <> hiddenField "action" "reject" <>
+                         el "label" [for_ "reject-body"] (text "Why should this issue not be pursued?") <>
+                         el "textarea"
+                           [ id_ "reject-body"
+                           , name_ "body"
+                           , boolAttr "required" True
+                           , attr "maxlength" "65536"
+                           , placeholder_ "Rejecting records this explanation and cancels the issue."
+                           ]
+                           (draft "reject") <>
+                         el "button" [type_ "submit"] (text "Reject issue")
+                       )
+                   ))
+        )
  where
   terminal = status `elem` ["done", "cancelled"]
   isBlocked = status == "blocked"
@@ -2567,46 +3175,53 @@ issueActions csrf commentAction rejectAction status archived failure
     Just FormFailure {..} | failureAction == action && validActionId failureActionId -> failureActionId
     _ -> fresh
   draftComment = case failure of
-    Just FormFailure {..} | failureAction `elem` ["comment", "answer"] -> "\n" <> escape failureBody
-    _ -> ""
+    Just FormFailure {..} | failureAction `elem` ["comment", "answer"] -> text ("\n" <> failureBody)
+    _ -> mempty
   draft action = case failure of
-    Just FormFailure {..} | failureAction == action -> "\n" <> escape failureBody
-    _ -> ""
+    Just FormFailure {..} | failureAction == action -> text ("\n" <> failureBody)
+    _ -> mempty
 
-failureNotice :: FormFailure -> Text
-failureNotice failure = "<p class='form-error' role='alert'>" <> escape (failureMessage failure) <> "</p>"
+failureNotice :: FormFailure -> Html
+failureNotice failure = el "p" [class_ "form-error", role_ "alert"] (text (failureMessage failure))
 
 -- When the matching form is no longer offered, keep the text copyable.
-unsentResponse :: FormFailure -> Text
-unsentResponse failure = failureNotice failure <>
-  (if Text.null (failureBody failure) then "" else
-    "<label class='unsent-label' for='unsent-response'>Your unsent text</label>" <>
-    "<textarea id='unsent-response' class='unsent-response' readonly>\n" <> escape (failureBody failure) <>
-    "</textarea>")
+unsentResponse :: FormFailure -> Html
+unsentResponse failure =
+  failureNotice failure <>
+  whenHtml (not (Text.null (failureBody failure)))
+    ( el "label" [class_ "unsent-label", for_ "unsent-response"] (text "Your unsent text") <>
+      el "textarea" [id_ "unsent-response", class_ "unsent-response", boolAttr "readonly" True]
+        (text ("\n" <> failureBody failure))
+    )
 
 
-detailSection :: Text -> Text -> Text
-detailSection title content = "<section class='detail-section'><h2>" <> escape title <> "</h2>" <> content <> "</section>"
+detailSection :: Text -> Html -> Html
+detailSection title content = el "section" [class_ "detail-section"] (el "h2" [] (text title) <> content)
 
-claimStateLabel :: [LiveLease] -> LiveLease -> Text
+claimStateLabel :: [LiveLease] -> LiveLease -> Html
 claimStateLabel leases lease = case claimState leases lease of
-  ClaimActive -> ""
-  state -> " · " <> escape (claimStateText state)
+  ClaimActive -> mempty
+  state -> text (" · " <> claimStateText state)
 
-commentSection :: Workspace -> [WebIssueComment] -> Text
+commentSection :: Workspace -> [WebIssueComment] -> Html
 commentSection workspace rows =
-  "<section class='detail-section comments' id='comments' data-live-key='comments'><h2>Comments" <>
-  (if null rows then "" else "<b>" <> tshow (length rows) <> "</b>") <> "</h2>" <>
-  commentList workspace rows <> "</section>"
+  el "section" [class_ "detail-section comments", id_ "comments", data_ "live-key" "comments"]
+    ( el "h2" [] (text "Comments" <> whenHtml (not (null rows)) (el "b" [] (ttext (length rows)))) <>
+      commentList workspace rows
+    )
 
-commentList :: Workspace -> [WebIssueComment] -> Text
-commentList _ [] = "<p class='empty'>No comments yet.</p>"
-commentList workspace rows = "<div class='comment-list'>" <> foldMap comment rows <> "</div>"
+commentList :: Workspace -> [WebIssueComment] -> Html
+commentList _ [] = el "p" [class_ "empty"] (text "No comments yet.")
+commentList workspace rows = el "div" [class_ "comment-list"] (foldMap comment rows)
  where
   comment WebIssueComment {..} =
-    "<article class='comment' data-live-key='comment:" <> escape wicId <> "'><header><strong>" <>
-    escape (displayActor wicActor wicAgentId) <> "</strong>" <> timeElement displayTimestamp wicCreatedAt <>
-    "</header><div class='markdown'>" <> renderWorkspaceMarkdownAt 2 workspace Nothing wicBody <> "</div></article>"
+    el "article" [class_ "comment", data_ "live-key" ("comment:" <> wicId)]
+      ( el "header" []
+          ( el "strong" [] (text (displayActor wicActor wicAgentId)) <>
+            timeElement displayTimestamp wicCreatedAt
+          ) <>
+        el "div" [class_ "markdown"] (renderWorkspaceMarkdownAt 2 workspace Nothing wicBody)
+      )
   displayActor actor agentId
     | actor == "user" = "User"
     | Just agent <- agentId = agent
@@ -2614,51 +3229,74 @@ commentList workspace rows = "<div class='comment-list'>" <> foldMap comment row
 
 -- Relations read from this issue's point of view, with the other issue's
 -- title and status instead of a bare identifier, plus add/remove link controls.
-relationSection :: Text -> Bool -> [WebIssueRelation] -> [WebIssueRelation] -> Maybe FormFailure -> Text
+relationSection :: Text -> Bool -> [WebIssueRelation] -> [WebIssueRelation] -> Maybe FormFailure -> Html
 relationSection csrf archived outgoing incoming failure
-  | null entries && archived = ""
-  | otherwise = "<section class='detail-section relations' id='relations' data-live-key='relations'><h2>Relations" <>
-      (if null entries then "" else "<b>" <> tshow (length entries) <> "</b>") <> "</h2>" <>
-      maybe "" failureNotice (mfilter (\f -> failureAction f `elem` ["link_add", "link_remove"]) failure) <>
-      (if null entries then "<p class='empty compact'>No linked issues yet.</p>"
-        else "<dl class='relation-groups'>" <>
-          foldMap relationGroup (groupBy (\(left, _, _, _, _) (right, _, _, _, _) -> fst left == fst right) entries) <>
-          "</dl>") <>
-      (if archived then "" else
-        "<details class='link-disclosure' data-live-key='link-disclosure'" <>
-        (if (failureAction <$> failure) == Just "link_add" then " open" else "") <>
-        "><summary>+ Link issue…</summary>" <>
-        "<form method='post' class='link-add-form' data-live-key='link-add-form'>" <>
-        hiddenField "csrf" csrf <> hiddenField "action" "link_add" <>
-        "<select name='kind' aria-label='Relation kind'>" <>
-        "<option value='depends-on'>Blocked by (depends on)</option>" <>
-        "<option value='blocks'>Blocks</option>" <>
-        "<option value='related-to'>Related to</option>" <>
-        "<option value='duplicate-of'>Duplicate of</option>" <>
-        "<option value='references'>References</option></select>" <>
-        "<input type='text' name='target' required placeholder='Target issue ID or 8-char prefix…' autocomplete='off'>" <>
-        "<button type='submit' class='btn-secondary'>Add link</button></form></details>") <>
-      "</section>"
+  | null entries && archived = mempty
+  | otherwise =
+      el "section" [class_ "detail-section relations", id_ "relations", data_ "live-key" "relations"]
+        ( el "h2" [] (text "Relations" <> whenHtml (not (null entries)) (el "b" [] (ttext (length entries)))) <>
+          maybeHtml (mfilter (\f -> failureAction f `elem` ["link_add", "link_remove"]) failure) failureNotice <>
+          (if null entries
+            then el "p" [class_ "empty compact"] (text "No linked issues yet.")
+            else el "dl" [class_ "relation-groups"]
+              (foldMap relationGroup (groupBy (\(left, _, _, _, _) (right, _, _, _, _) -> fst left == fst right) entries))) <>
+          whenHtml (not archived)
+            ( el "details" [class_ "link-disclosure", data_ "live-key" "link-disclosure", boolAttr "open" ((failureAction <$> failure) == Just "link_add")]
+                ( el "summary" [] (text "+ Link issue…") <>
+                  el "form" [method_ "post", class_ "link-add-form", data_ "live-key" "link-add-form"]
+                    ( hiddenField "csrf" csrf <> hiddenField "action" "link_add" <>
+                      el "select" [name_ "kind", aria_ "label" "Relation kind"]
+                        ( el "option" [value_ "depends-on"] (text "Blocked by (depends on)") <>
+                          el "option" [value_ "blocks"] (text "Blocks") <>
+                          el "option" [value_ "related-to"] (text "Related to") <>
+                          el "option" [value_ "duplicate-of"] (text "Duplicate of") <>
+                          el "option" [value_ "references"] (text "References")
+                        ) <>
+                      voidEl "input"
+                        [ type_ "text"
+                        , name_ "target"
+                        , boolAttr "required" True
+                        , placeholder_ "Target issue ID or 8-char prefix…"
+                        , attr "autocomplete" "off"
+                        ] <>
+                      el "button" [type_ "submit", class_ "btn-secondary"] (text "Add link")
+                    )
+                )
+            )
+        )
  where
   entries = sortOn (\((rank, _), _, _, _, (_, title, status)) -> (rank, statusRank status, title))
     ([entry True row | row <- outgoing] <> [entry False row | row <- incoming])
   entry outgoingDirection WebIssueRelation {..} =
     (relationLabel outgoingDirection wirRelKind, outgoingDirection, wirRelKind, wirOtherId, (wirOtherId, wirOtherTitle, wirOtherStatus))
-  relationGroup [] = ""
+  relationGroup [] = mempty
   relationGroup members@(((_, label), _, _, _, _) : _) =
-    "<div><dt>" <> escape label <> "<b>" <> tshow (length members) <> "</b></dt><dd><ul>" <>
-    foldMap relation members <> "</ul></dd></div>"
+    el "div" []
+      ( el "dt" [] (text label <> el "b" [] (ttext (length members))) <>
+        el "dd" [] (el "ul" [] (foldMap relation members))
+      )
   relation (_, outgoingDirection, rawKind, _, (other, title, status)) =
-    "<li class='relation-row'><a href='/issue/" <> escape other <> "'>" <>
-    (if Text.null status then "" else statusBadge status) <>
-    "<span>" <> escape (if Text.null title then "Unknown issue" else title) <> "</span><code>" <>
-    escape (Text.take 8 other) <> "</code></a>" <>
-    (if archived then "" else
-      "<form method='post' class='relation-remove-form'>" <> hiddenField "csrf" csrf <>
-      hiddenField "action" "link_remove" <> hiddenField "kind" rawKind <>
-      hiddenField "target" other <> hiddenField "direction" (if outgoingDirection then "out" else "in") <>
-      "<button type='submit' class='relation-remove-btn' title='Remove link' aria-label='Remove link to " <>
-      escape (Text.take 8 other) <> "'>×</button></form>") <> "</li>"
+    el "li" [class_ "relation-row"]
+      ( el "a" [href_ ("/issue/" <> other)]
+          ( whenHtml (not (Text.null status)) (statusBadge status) <>
+            el "span" [] (text (if Text.null title then "Unknown issue" else title)) <>
+            el "code" [] (text (Text.take 8 other))
+          ) <>
+        whenHtml (not archived)
+          ( el "form" [method_ "post", class_ "relation-remove-form"]
+              ( hiddenField "csrf" csrf <> hiddenField "action" "link_remove" <>
+                hiddenField "kind" rawKind <> hiddenField "target" other <>
+                hiddenField "direction" (if outgoingDirection then "out" else "in") <>
+                el "button"
+                  [ type_ "submit"
+                  , class_ "relation-remove-btn"
+                  , title_ "Remove link"
+                  , aria_ "label" ("Remove link to " <> Text.take 8 other)
+                  ]
+                  (text "×")
+              )
+          )
+      )
 
 relationLabel :: Bool -> Text -> (Int, Text)
 relationLabel outgoingDirection kind = case (kind, outgoingDirection) of
@@ -2674,18 +3312,21 @@ relationLabel outgoingDirection kind = case (kind, outgoingDirection) of
   (_, True) -> (7, kind)
   (_, False) -> (8, kind <> " (incoming)")
 
-breadcrumb :: Text -> Text -> Text
-breadcrumb href label = "<nav class='breadcrumb'><a href='" <> href <> "'>← " <> escape label <> "</a></nav>"
+breadcrumb :: Text -> Text -> Html
+breadcrumb href label =
+  el "nav" [class_ "breadcrumb"] (el "a" [href_ href] (text ("← " <> label)))
 
--- The message is trusted markup assembled by the caller from escaped parts.
-emptyState :: Bool -> Text -> Text -> Text
-emptyState celebrate heading message = "<section class='empty-state'>" <>
-  (if celebrate then "<span aria-hidden='true'>✓</span>" else "") <>
-  "<h2>" <> escape heading <> "</h2><p>" <> message <> "</p></section>"
+emptyState :: Bool -> Text -> Html -> Html
+emptyState celebrate heading message =
+  el "section" [class_ "empty-state"]
+    ( whenHtml celebrate (el "span" [aria_ "hidden" "true"] (text "✓")) <>
+      el "h2" [] (text heading) <>
+      el "p" [] message
+    )
 
-statusBadge :: Text -> Text
-statusBadge status = "<span class='status status-" <> statusClass status <> "'>" <>
-  escape (statusLabel status) <> "</span>"
+statusBadge :: Text -> Html
+statusBadge status =
+  el "span" [class_ ("status status-" <> statusClass status)] (text (statusLabel status))
 
 
 data DocumentLeaf = DocumentLeaf !Text !Text
@@ -2695,10 +3336,11 @@ repositoryMarkdownRows :: [Text] -> [WebDocSummary]
 repositoryMarkdownRows = map $ \path ->
   WebDocSummary path path (Text.pack (takeFileName (Text.unpack path)))
 
-documentTree :: Bool -> Text -> [WebDocSummary] -> Text
-documentTree _ _ [] = "<p class='empty compact'>No documents yet.</p>"
-documentTree expandDefault route rows = "<nav class='document-tree' aria-label='Document tree'>" <>
-  renderTree expandDefault route (foldl insertRow emptyTree rows) <> "</nav>"
+documentTree :: Bool -> Text -> [WebDocSummary] -> Html
+documentTree _ _ [] = el "p" [class_ "empty compact"] (text "No documents yet.")
+documentTree expandDefault route rows =
+  el "nav" [class_ "document-tree", aria_ "label" "Document tree"] $
+    renderTree expandDefault route (foldl insertRow emptyTree rows)
  where
   emptyTree = DocumentTree Nothing Map.empty
   insertRow tree WebDocSummary {..} =
@@ -2714,26 +3356,30 @@ treeDocCount :: DocumentTree -> Int
 treeDocCount (DocumentTree leaf children) =
   (if isJust leaf then 1 else 0) + sum (map treeDocCount (Map.elems children))
 
-renderTree :: Bool -> Text -> DocumentTree -> Text
+renderTree :: Bool -> Text -> DocumentTree -> Html
 renderTree expandDefault route = renderAt ""
  where
   renderAt prefix (DocumentTree _ children) =
-    "<ul>" <> foldMap (uncurry (renderNode prefix)) (Map.toAscList children) <> "</ul>"
+    el "ul" [] (foldMap (uncurry (renderNode prefix)) (Map.toAscList children))
   renderNode prefix name node@(DocumentTree leaf nested)
-    | Map.null nested = "<li class='file'>" <> maybe (escape name) (leafLink name) leaf <> "</li>"
-    | otherwise = "<li class='folder' data-live-key='folder:" <> escape (route <> prefix <> name) <> "'><details" <>
-        (if expandDefault then " open" else "") <> "><summary><span>" <> escape name <> "</span> <b>" <>
-        tshow (treeDocCount node) <> "</b></summary>" <>
-        maybe "" (\value -> "<div class='folder-index'>" <> leafLink name value <> "</div>") leaf <>
-        renderAt (prefix <> name <> "/") (DocumentTree Nothing nested) <> "</details></li>"
-  leafLink name (DocumentLeaf identifier title) = "<a href='" <> route <> urlComponent identifier <> "'>" <>
-    (if Text.null title || title == name then "<span>" <> escape name <> "</span>"
-      else "<span>" <> escape title <> "</span><code>" <> escape name <> "</code>") <> "</a>"
+    | Map.null nested = el "li" [class_ "file"] (maybe (text name) (leafLink name) leaf)
+    | otherwise =
+        el "li" [class_ "folder", data_ "live-key" ("folder:" <> route <> prefix <> name)] $
+          el "details" [boolAttr "open" expandDefault]
+            ( el "summary" [] (el "span" [] (text name) <> text " " <> el "b" [] (ttext (treeDocCount node))) <>
+              maybeHtml leaf (\value -> el "div" [class_ "folder-index"] (leafLink name value)) <>
+              renderAt (prefix <> name <> "/") (DocumentTree Nothing nested)
+            )
+  leafLink name (DocumentLeaf identifier title) =
+    el "a" [href_ (route <> urlComponent identifier)] $
+      if Text.null title || title == name
+        then el "span" [] (text name)
+        else el "span" [] (text title) <> el "code" [] (text name)
 
 
-renderWorkspaceMarkdownAt :: Int -> Workspace -> Maybe Text -> Text -> Text
+renderWorkspaceMarkdownAt :: Int -> Workspace -> Maybe Text -> Text -> Html
 renderWorkspaceMarkdownAt headingOffset workspace basePath =
-  renderMarkdownWithOffset headingOffset (workspaceMarkdownLink workspace basePath)
+  renderMarkdownHtmlWithOffset headingOffset (workspaceMarkdownLink workspace basePath)
 
 workspaceMarkdownLink :: Workspace -> Maybe Text -> MarkdownLinkResolver
 workspaceMarkdownLink workspace basePath = MarkdownLinkResolver
@@ -2804,15 +3450,15 @@ withResolvedCommits :: Repository -> Workspace -> [Text] -> IO Workspace
 withResolvedCommits repo workspace texts = do
   let hexCandidates = take 200 $ nub $
         [ tok
-        | text <- texts
-        , tok <- extractHexCandidates text
+        | bodyText <- texts
+        , tok <- extractHexCandidates bodyText
         , isNothing (lookupRefTarget (workspaceRefPrefixes workspace) tok)
         ]
       knownRepoMd = Set.fromList (workspaceRepositoryMarkdown workspace)
       mdCandidates = take 100 $ nub $
         [ path
-        | text <- texts
-        , path <- extractMarkdownCandidates text
+        | bodyText <- texts
+        , path <- extractMarkdownCandidates bodyText
         , not (Set.member path knownRepoMd)
         ]
   commits <- resolveCommitSummaries repo hexCandidates

@@ -94,9 +94,9 @@ import Gremlin.Trust
   )
 import Gremlin.Types (GremlinError (..), VisibilityMode (..), errorCodeHttpStatus)
 import Gremlin.Watch (RepositoryWatch, cachedMarkdownInventory)
+import Gremlin.Web.Html (Html, attr, el, renderHtmlUtf8, text, title_)
 import Gremlin.Web.Markdown
   ( CommitSummary (..)
-  , escape
   , isLowerHexChar
   , resolveCommitSummaries
   , tshow
@@ -551,9 +551,9 @@ statusLabel status = case status of
 statusRank :: Text -> Int
 statusRank status = fromMaybe 6 (lookup status (zip ["in_progress", "blocked", "ready", "backlog", "done", "cancelled"] [0 ..]))
 
-timeElement :: (Text -> Text) -> Text -> Text
-timeElement display raw = "<time datetime='" <> escape raw <> "' title='" <> escape raw <> "'>" <>
-  escape (display raw) <> "</time>"
+timeElement :: (Text -> Text) -> Text -> Html
+timeElement display raw =
+  el "time" [attr "datetime" raw, title_ raw] (text (display raw))
 
 displayTimestamp :: Text -> Text
 displayTimestamp raw = maybe raw (formatUtc timestampFormat) (iso8601ParseM (Text.unpack raw))
@@ -607,9 +607,9 @@ eventStreamHeaders =
   , ("X-Content-Type-Options", "nosniff")
   ]
 
-html :: Status -> Text -> Response
+html :: Status -> Html -> Response
 html status body = responseBuilder status ((hContentType, "text/html; charset=utf-8") : securityHeaders)
-  (BSBuilder.byteString (Text.encodeUtf8 body))
+  (BSBuilder.byteString (renderHtmlUtf8 body))
 
 plain :: Status -> BS.ByteString -> Response
 plain status body = responseBuilder status ((hContentType, "text/plain; charset=utf-8") : securityHeaders)

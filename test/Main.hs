@@ -52,6 +52,7 @@ import Gremlin.Web (BacklinkItem (..), CommitSummary (..), GitFileHistory (..), 
   renderMarkdownWith, resolveCommitSummaries, searchWorkspaceResults)
 import Gremlin.Web.Daemon (DaemonFile (..), DaemonHttpResponse (..), daemonStatePathWithEnv,
   parseHttpResponse, readDaemonFileWithEnv, repairGremlinDaemonStateWithEnv, writeDaemonFileWithEnv)
+import qualified Gremlin.Web.Html as Html
 import Gremlin.Web.Routes (RepoRoute (..), StaticAsset (..), TopRoute (..), parseRepoRoute, parseTopRoute)
 import Gremlin.Watch
 import Network.HTTP.Types (hContentEncoding, methodDelete, methodGet, methodPost, status200, status406)
@@ -128,6 +129,7 @@ main = do
     , ("Pass 1a typed errors retire userError and classifyFailure", testPass1TypedErrors)
     , ("Pass 1b DataEvent carries typed EventPayload parsed at open boundary", testPass1bEventPayload)
     , ("Pass 3 HostEnv injection, Watch fallback TTL, TagParseError, and mermaidScript Accept-Encoding", testPass3HostEnvAndLowFixes)
+    , ("phase-indexed types and typed HTML builder", testPhaseTypesAndHtml)
     ]
   unless (and results) exitFailure
 
@@ -4026,3 +4028,81 @@ testPass3HostEnvAndLowFixes = withScratch "pass3-hostenv-low" $ \directory -> do
     ("Watch out" `Text.isInfixOf` webPlain && "escaped | pipe" `Text.isInfixOf` webPlain)
   assert "TUI renders callout title & cell from shared AST"
     ("Watch out" `Text.isInfixOf` tuiRendered && "escaped | pipe" `Text.isInfixOf` tuiRendered)
+
+testPhaseTypesAndHtml :: IO ()
+testPhaseTypesAndHtml = do
+  -- 1. Sealed Gremlin.Web.Html escapes text and attributes by construction
+  let rendered = Html.renderHtml $
+        Html.doctype <>
+        Html.el "div"
+          [ Html.class_ "card"
+          , Html.attr "data-x" "a'b\"<>&"
+          , Html.boolAttr "hidden" False
+          , Html.boolAttr "open" True
+          ]
+          ( Html.text "<script>alert('x') & \"y\"</script>" <>
+            Html.voidEl "input" [Html.type_ "checkbox", Html.boolAttr "disabled" True, Html.boolAttr "checked" False] <>
+            Html.intercalateHtml (Html.text " · ") [Html.text "one", Html.text "two"] <>
+            Html.rawHtml "<b>trusted</b>"
+          )
+  assertEqual "Gremlin.Web.Html renders escaped text, escaped attrs, bool attrs, void tags, and rawHtml"
+    ("<!doctype html><div class='card' data-x='a&#39;b&quot;&lt;&gt;&amp;' open>" <>
+     "&lt;script&gt;alert(&#39;x&#39;) &amp; &quot;y&quot;&lt;/script&gt;" <>
+     "<input type='checkbox' disabled>one · two<b>trusted</b></div>")
+    rendered
+  assertEqual "renderHtmlUtf8 encodes rendered HTML as UTF-8"
+    (TextEncoding.encodeUtf8 "<span>α</span>")
+    (Html.renderHtmlUtf8 (Html.el "span" [] (Html.text "α")))
+
+  -- 2. Sealed ReplicaId and WritableRepository
+  assert "mkReplicaId rejects empty string" (isLeft (mkReplicaId ""))
+  assert "mkReplicaId rejects path traversal" (isLeft (mkReplicaId "../escape"))
+  assert "mkReplicaId rejects control chars" (isLeft (mkReplicaId "abc\ndef"))
+  assert "mkReplicaId accepts valid replica identifier" (either (const False) (const True) (mkReplicaId "replica_01-abc"))
+
+  withScratch "phase-types" $ \directory -> do
+    let freshDir = directory </> "fresh"
+        initDir = directory </> "init"
+    createDirectoryIfMissing True freshDir
+    createDirectoryIfMissing True initDir
+    callProcess "git" ["-C", freshDir, "init", "-q"]
+    freshRepo <- discoverRepository (Just freshDir)
+    assertEqual "fresh repo has no replicaId" Nothing (repositoryReplicaId freshRepo)
+    missingErr <- try @GremlinError (requireWritableRepository freshRepo)
+    assert "requireWritableRepository fails before replica initialization" (isLeft missingErr)
+
+    (repo, identity, context) <- initializedRepository initDir "phase_key"
+    let otherKeyPath = directory </> "other_key"
+    generateIdentity otherKeyPath
+    otherIdentity <- loadIdentity otherKeyPath
+
+    -- 3. SignedDocument Unverified vs Verified phase separation
+    let payload = object ["kind" .= ("probe" :: Text.Text), "n" .= (1 :: Int)]
+    verifiedDoc <- signDocument identity DomainDataEvent payload
+    let encoded = encodeSignedDocument verifiedDoc
+    unverifiedDoc <- either fail pure (decodeSignedDocument encoded)
+    reVerified <- verifyDocument (identityPublic identity) DomainDataEvent unverifiedDoc
+    assert "verifyDocument promotes valid Unverified document to Verified" (isJust reVerified)
+    wrongVerify <- verifyDocument (identityPublic otherIdentity) DomainDataEvent unverifiedDoc
+    assertEqual "verifyDocument rejects mismatched signer key" Nothing wrongVerify
+    let tampered = BS.take (BS.length encoded - 3) encoded <> "XX}"
+    case decodeSignedDocument tampered of
+      Left _ -> pure ()
+      Right badUnverified -> do
+        badVerify <- verifyDocument (identityPublic identity) DomainDataEvent badUnverified
+        assertEqual "verifyDocument rejects tampered signature bytes" Nothing badVerify
+
+    -- 4. WritableRepository + LiveLease vs released Lease
+    wRepo <- requireWritableRepository repo
+    assert "writableReplicaId is non-empty" (not (Text.null (replicaIdText (writableReplicaId wRepo))))
+    let vView = trustVerificationView context
+    live <- claimIssue repo vView identity "agent-phase" "issue-phase-1" 300
+    assertEqual "claimIssue returns LiveLease for issue" "issue-phase-1" (liveLeaseIssue live)
+    active1 <- activeLeases repo vView
+    assertEqual "activeLeases returns LiveLease list with 1 claim" 1 (length active1)
+    released <- releaseIssue repo vView identity "agent-phase" "issue-phase-1"
+    case leaseStatus released of
+      LeaseStatusReleased _ -> pure ()
+      LeaseStatusActive _ -> fail "expected released lease to carry LeaseStatusReleased"
+    active2 <- activeLeases repo vView
+    assertEqual "activeLeases excludes released lease" 0 (length active2)

@@ -8,6 +8,9 @@ module Gremlin.Web.Markdown
   , renderMarkdown
   , renderMarkdownWith
   , renderMarkdownWithOffset
+  , renderMarkdownHtml
+  , renderMarkdownHtmlWith
+  , renderMarkdownHtmlWithOffset
   , renderPlainWithAutolinks
   , renderCodeSpan
   , markdownPlainText
@@ -25,15 +28,13 @@ module Gremlin.Web.Markdown
   , isWordBoundaryChar
   , isLowerHexChar
   , lookupRefTarget
-  , escape
   , urlComponent
   , tshow
-  , textBuilder
-  , escapedBuilder
   , orElse
   ) where
 
 import Control.Exception (Handler (..), IOException, catches)
+import Control.Monad (mfilter)
 import Data.Char (isAlphaNum, isHexDigit, isSpace)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
@@ -42,8 +43,6 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import qualified Data.Text.Lazy as LazyText
-import qualified Data.Text.Lazy.Builder as Builder
 import Gremlin.Markdown
   ( MdBlock (..)
   , MdCalloutKind (..)
@@ -63,6 +62,28 @@ import Gremlin.Markdown
 import Gremlin.PathSafety (isRepoMarkdownPath)
 import Gremlin.Repository (Repository, gitText, gitTextInput, isInternalEventCommit)
 import Gremlin.Types (GremlinError)
+import Gremlin.Web.Html
+  ( Attr
+  , Html
+  , aria_
+  , attr
+  , boolAttr
+  , class_
+  , el
+  , href_
+  , id_
+  , optAttr
+  , rel_
+  , renderHtml
+  , src_
+  , target_
+  , text
+  , title_
+  , type_
+  , voidEl
+  , whenAttr
+  , whenHtml
+  )
 import Network.HTTP.Types (urlEncode)
 import System.FilePath (takeExtension)
 
@@ -88,41 +109,35 @@ data MarkdownLinkResolver = MarkdownLinkResolver
   , mdAutolinks :: !Bool
   }
 
-escape :: Text -> Text
-escape = Text.concatMap $ \case
-  '&' -> "&amp;"
-  '<' -> "&lt;"
-  '>' -> "&gt;"
-  '\"' -> "&quot;"
-  '\'' -> "&#39;"
-  character -> Text.singleton character
-
 urlComponent :: Text -> Text
 urlComponent = Text.decodeUtf8 . urlEncode True . Text.encodeUtf8
 
 tshow :: Show a => a -> Text
 tshow = Text.pack . show
 
-textBuilder :: Text -> Builder.Builder
-textBuilder = Builder.fromText
-
-escapedBuilder :: Text -> Builder.Builder
-escapedBuilder = Builder.fromText . escape
-
 orElse :: Maybe a -> Maybe a -> Maybe a
 orElse left@(Just _) _ = left
 orElse Nothing right = right
 
 renderMarkdown :: Text -> Text
-renderMarkdown = renderMarkdownWith defaultMarkdownLink
+renderMarkdown = renderHtml . renderMarkdownHtml
 
 renderMarkdownWith :: MarkdownLinkResolver -> Text -> Text
-renderMarkdownWith = renderMarkdownWithOffset 0
+renderMarkdownWith resolve = renderHtml . renderMarkdownHtmlWith resolve
 
 renderMarkdownWithOffset :: Int -> MarkdownLinkResolver -> Text -> Text
-renderMarkdownWithOffset headingOffset resolve input =
-  LazyText.toStrict . Builder.toLazyText $
-    foldMap (renderBlock headingOffset resolve) (parseMarkdownDocument input)
+renderMarkdownWithOffset headingOffset resolve =
+  renderHtml . renderMarkdownHtmlWithOffset headingOffset resolve
+
+renderMarkdownHtml :: Text -> Html
+renderMarkdownHtml = renderMarkdownHtmlWith defaultMarkdownLink
+
+renderMarkdownHtmlWith :: MarkdownLinkResolver -> Text -> Html
+renderMarkdownHtmlWith = renderMarkdownHtmlWithOffset 0
+
+renderMarkdownHtmlWithOffset :: Int -> MarkdownLinkResolver -> Text -> Html
+renderMarkdownHtmlWithOffset headingOffset resolve input =
+  foldMap (renderBlock headingOffset resolve) (parseMarkdownDocument input)
 
 -- | Extract compact plain text directly from the shared Markdown AST.
 markdownPlainText :: Text -> Text
@@ -131,53 +146,43 @@ markdownPlainText = markdownDocumentPlainText . parseMarkdownDocument
 extractMarkdownHeadings :: Int -> Text -> [(Int, Text, Text)]
 extractMarkdownHeadings offset = extractDocumentHeadings offset . parseMarkdownDocument
 
-renderBlock :: Int -> MarkdownLinkResolver -> MdBlock -> Builder.Builder
+renderBlock :: Int -> MarkdownLinkResolver -> MdBlock -> Html
 renderBlock offset resolve = \case
   MdCodeBlock maybeLang codeLines ->
-    let languageAttr = case maybeLang of
-          Just language | not (Text.null language) ->
-            textBuilder " data-language='" <> escapedBuilder language <> textBuilder "'"
-          _ -> mempty
-    in textBuilder "<pre><code" <> languageAttr <> textBuilder ">" <>
-       escapedBuilder (Text.intercalate "\n" codeLines) <>
-       textBuilder "</code></pre>"
+    el "pre" [] $
+      el "code" (optAttr "data-language" (mfilter (not . Text.null) maybeLang)) $
+        text (Text.intercalate "\n" codeLines)
   MdHeading level rawText inlines ->
     let finalLevel = min 6 (level + offset)
-        tag = tshow finalLevel
         identifier = headingIdentifier rawText
-    in textBuilder "<h" <> textBuilder tag <> textBuilder " id='" <>
-       escapedBuilder identifier <> textBuilder "'>" <>
-       renderInlines resolve inlines <> textBuilder "</h" <> textBuilder tag <>
-       textBuilder ">"
+    in el ("h" <> tshow finalLevel) [id_ identifier] (renderInlines resolve inlines)
   MdTable alignments headings rows ->
     renderTable resolve headings alignments rows
-  MdThematicBreak -> textBuilder "<hr>"
+  MdThematicBreak -> voidEl "hr" []
   MdBlockquote inner ->
-    textBuilder "<blockquote>" <> foldMap (renderBlock offset resolve) inner <> textBuilder "</blockquote>"
+    el "blockquote" [] (foldMap (renderBlock offset resolve) inner)
   MdCallout kind foldState titleText inner ->
     let (kindClass, icon) = calloutMeta kind
         bodyHtml = foldMap (renderBlock offset resolve) inner
-        titleHtml = "<span class='callout-icon' aria-hidden='true'>" <> icon <> "</span><span>" <>
-          escape titleText <> "</span>"
+        titleHtml =
+          el "span" [class_ "callout-icon", aria_ "hidden" "true"] (text icon) <>
+          el "span" [] (text titleText)
     in case foldState of
       Just isOpen ->
-        textBuilder ("<details class='callout callout-" <> kindClass <> "'" <> (if isOpen then " open" else "") <>
-          "><summary class='callout-title'>" <> titleHtml <> "</summary><div class='callout-body'>") <>
-        bodyHtml <> textBuilder "</div></details>"
+        el "details" [class_ ("callout callout-" <> kindClass), boolAttr "open" isOpen] $
+          el "summary" [class_ "callout-title"] titleHtml <>
+          el "div" [class_ "callout-body"] bodyHtml
       Nothing ->
-        textBuilder ("<aside class='callout callout-" <> kindClass <> "'><p class='callout-title'>" <>
-          titleHtml <> "</p><div class='callout-body'>") <>
-        bodyHtml <> textBuilder "</div></aside>"
-  MdList kind items ->
-    let (opening, closing) = case kind of
-          MdUnorderedList -> (textBuilder "<ul>", textBuilder "</ul>")
-          MdOrderedList start ->
-            let startAttr = if start == 1 then mempty else
-                  textBuilder " start='" <> textBuilder (tshow start) <> textBuilder "'"
-            in (textBuilder "<ol" <> startAttr <> textBuilder ">", textBuilder "</ol>")
-    in opening <> foldMap (renderListItem offset resolve) items <> closing
+        el "aside" [class_ ("callout callout-" <> kindClass)] $
+          el "p" [class_ "callout-title"] titleHtml <>
+          el "div" [class_ "callout-body"] bodyHtml
+  MdList MdUnorderedList items ->
+    el "ul" [] (foldMap (renderListItem offset resolve) items)
+  MdList (MdOrderedList start) items ->
+    el "ol" (whenAttr (start /= 1) (attr "start" (tshow start)))
+      (foldMap (renderListItem offset resolve) items)
   MdParagraph inlines ->
-    textBuilder "<p>" <> renderInlines resolve inlines <> textBuilder "</p>"
+    el "p" [] (renderInlines resolve inlines)
 
 calloutMeta :: MdCalloutKind -> (Text, Text)
 calloutMeta = \case
@@ -187,60 +192,56 @@ calloutMeta = \case
   CalloutImportant -> ("important", "◆")
   CalloutCaution -> ("caution", "⊘")
 
-renderListItem :: Int -> MarkdownLinkResolver -> MdListItem -> Builder.Builder
+renderListItem :: Int -> MarkdownLinkResolver -> MdListItem -> Html
 renderListItem offset resolve = \case
   MdListInline checkbox inlines ->
     let prefix = case checkbox of
-          Just True -> textBuilder "<input type='checkbox' disabled checked> "
-          Just False -> textBuilder "<input type='checkbox' disabled> "
+          Just True -> voidEl "input" [type_ "checkbox", boolAttr "disabled" True, boolAttr "checked" True] <> text " "
+          Just False -> voidEl "input" [type_ "checkbox", boolAttr "disabled" True] <> text " "
           Nothing -> mempty
-    in textBuilder "<li>" <> prefix <> renderInlines resolve inlines <> textBuilder "</li>"
+    in el "li" [] (prefix <> renderInlines resolve inlines)
   MdListBlocks blocks ->
-    textBuilder "<li>" <> foldMap (renderBlock offset resolve) blocks <> textBuilder "</li>"
+    el "li" [] (foldMap (renderBlock offset resolve) blocks)
 
-renderTable :: MarkdownLinkResolver -> [[MdInline]] -> [MdTableAlign] -> [[[MdInline]]] -> Builder.Builder
+renderTable :: MarkdownLinkResolver -> [[MdInline]] -> [MdTableAlign] -> [[[MdInline]]] -> Html
 renderTable resolve headings alignments rows =
-  textBuilder "<div class='table-scroll'><table><thead><tr>" <>
-  foldMap (uncurry (renderTableCell resolve "th")) (zip alignments headings) <>
-  textBuilder "</tr></thead>" <>
-  (if null rows then mempty else textBuilder "<tbody>" <>
-    foldMap renderRow rows <> textBuilder "</tbody>") <>
-  textBuilder "</table></div>"
+  el "div" [class_ "table-scroll"] $
+    el "table" [] $
+      el "thead" [] (el "tr" [] (foldMap (uncurry (renderTableCell resolve "th")) (zip alignments headings))) <>
+      whenHtml (not (null rows)) (el "tbody" [] (foldMap renderRow rows))
  where
   columnCount = length headings
-  renderRow cells = textBuilder "<tr>" <>
-    foldMap (uncurry (renderTableCell resolve "td"))
-      (zip alignments (take columnCount (cells <> repeat []))) <>
-    textBuilder "</tr>"
+  renderRow cells =
+    el "tr" [] $
+      foldMap (uncurry (renderTableCell resolve "td"))
+        (zip alignments (take columnCount (cells <> repeat [])))
 
-renderTableCell :: MarkdownLinkResolver -> Text -> MdTableAlign -> [MdInline] -> Builder.Builder
+renderTableCell :: MarkdownLinkResolver -> Text -> MdTableAlign -> [MdInline] -> Html
 renderTableCell resolve element alignment content =
-  textBuilder "<" <> textBuilder element <> alignmentClass alignment <> textBuilder ">" <>
-  renderInlines resolve content <>
-  textBuilder "</" <> textBuilder element <> textBuilder ">"
+  el element (alignmentAttr alignment) (renderInlines resolve content)
 
-alignmentClass :: MdTableAlign -> Builder.Builder
-alignmentClass = \case
-  MdAlignDefault -> mempty
-  MdAlignLeft -> textBuilder " class='align-left'"
-  MdAlignCenter -> textBuilder " class='align-center'"
-  MdAlignRight -> textBuilder " class='align-right'"
+alignmentAttr :: MdTableAlign -> [Attr]
+alignmentAttr = \case
+  MdAlignDefault -> []
+  MdAlignLeft -> [class_ "align-left"]
+  MdAlignCenter -> [class_ "align-center"]
+  MdAlignRight -> [class_ "align-right"]
 
-renderInlines :: MarkdownLinkResolver -> [MdInline] -> Builder.Builder
+renderInlines :: MarkdownLinkResolver -> [MdInline] -> Html
 renderInlines resolve = foldMap (renderInline resolve)
 
-renderInline :: MarkdownLinkResolver -> MdInline -> Builder.Builder
+renderInline :: MarkdownLinkResolver -> MdInline -> Html
 renderInline resolve = \case
   MdText value -> renderPlainWithAutolinks resolve value
-  MdSoftBreak -> textBuilder "\n"
-  MdHardBreak -> textBuilder "<br>\n"
+  MdSoftBreak -> text "\n"
+  MdHardBreak -> voidEl "br" [] <> text "\n"
   MdCode code -> renderCodeSpan resolve code
-  MdStrong inner -> textBuilder "<strong>" <> renderInlines resolve inner <> textBuilder "</strong>"
-  MdEmphasis inner -> textBuilder "<em>" <> renderInlines resolve inner <> textBuilder "</em>"
-  MdStrike inner -> textBuilder "<del>" <> renderInlines resolve inner <> textBuilder "</del>"
+  MdStrong inner -> el "strong" [] (renderInlines resolve inner)
+  MdEmphasis inner -> el "em" [] (renderInlines resolve inner)
+  MdStrike inner -> el "del" [] (renderInlines resolve inner)
   MdLink rawLabel labelInlines target -> renderLink resolve rawLabel labelInlines target
   MdImage alt target -> renderImage resolve alt target
-  MdAutoLink target -> externalLink target (escapedBuilder target)
+  MdAutoLink target -> externalLink target (text target)
 
 lookupRefTarget :: Map.Map Text RefTarget -> Text -> Maybe RefTarget
 lookupRefTarget prefixes hexRun
@@ -252,36 +253,30 @@ lookupRefTarget prefixes hexRun
  where
   len = Text.length hexRun
 
-renderRefAnchor :: RefTarget -> Text -> Builder.Builder
+renderRefAnchor :: RefTarget -> Text -> Html
 renderRefAnchor (IssueRef fullId issueTitle) label =
-  textBuilder "<a class='issue-ref-link' href='/issue/" <> escapedBuilder fullId <>
-  textBuilder "' title='Issue: " <> escapedBuilder issueTitle <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
+  el "a" [class_ "issue-ref-link", href_ ("/issue/" <> fullId), title_ ("Issue: " <> issueTitle)] $
+    el "code" [] (text label)
 renderRefAnchor (DocRef fullId docTitle docPath) label =
-  textBuilder "<a class='doc-ref-link' href='/doc/" <> escapedBuilder (urlComponent fullId) <>
-  textBuilder "' title='Document: " <> escapedBuilder docTitle <>
-  textBuilder " (" <> escapedBuilder docPath <> textBuilder ")'><code>" <>
-  escapedBuilder label <> textBuilder "</code></a>"
+  el "a" [class_ "doc-ref-link", href_ ("/doc/" <> urlComponent fullId), title_ ("Document: " <> docTitle <> " (" <> docPath <> ")")] $
+    el "code" [] (text label)
 
-renderDocPathAnchor :: Text -> Text -> Text -> Text -> Builder.Builder
+renderDocPathAnchor :: Text -> Text -> Text -> Text -> Html
 renderDocPathAnchor docId docTitle suffix label =
-  textBuilder "<a class='doc-ref-link' href='/doc/" <> escapedBuilder (urlComponent docId) <>
-  escapedBuilder suffix <> textBuilder "' title='Document: " <> escapedBuilder docTitle <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
+  el "a" [class_ "doc-ref-link", href_ ("/doc/" <> urlComponent docId <> suffix), title_ ("Document: " <> docTitle)] $
+    el "code" [] (text label)
 
-renderRepoFileAnchor :: Text -> Text -> Text -> Builder.Builder
+renderRepoFileAnchor :: Text -> Text -> Text -> Html
 renderRepoFileAnchor normPath suffix label =
-  textBuilder "<a class='doc-ref-link' href='/file?path=" <> escapedBuilder (urlComponent normPath) <>
-  escapedBuilder suffix <> textBuilder "' title='Repository file: " <> escapedBuilder normPath <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
+  el "a" [class_ "doc-ref-link", href_ ("/file?path=" <> urlComponent normPath <> suffix), title_ ("Repository file: " <> normPath)] $
+    el "code" [] (text label)
 
-renderCommitAnchor :: CommitSummary -> Text -> Builder.Builder
+renderCommitAnchor :: CommitSummary -> Text -> Html
 renderCommitAnchor CommitSummary {..} label =
-  textBuilder "<a class='commit-ref-link' href='/commit/" <> escapedBuilder commitFullSha <>
-  textBuilder "' title='Commit: " <> escapedBuilder commitSubject <>
-  textBuilder "'><code>" <> escapedBuilder label <> textBuilder "</code></a>"
+  el "a" [class_ "commit-ref-link", href_ ("/commit/" <> commitFullSha), title_ ("Commit: " <> commitSubject)] $
+    el "code" [] (text label)
 
-renderCodeSpan :: MarkdownLinkResolver -> Text -> Builder.Builder
+renderCodeSpan :: MarkdownLinkResolver -> Text -> Html
 renderCodeSpan resolve code
   | not (mdAutolinks resolve) || Text.null trimmed || Text.any isSpace trimmed = plainCode
   | "gremlin:/" `Text.isPrefixOf` trimmed =
@@ -311,54 +306,54 @@ renderCodeSpan resolve code
   | otherwise = plainCode
  where
   trimmed = Text.strip code
-  plainCode = textBuilder "<code>" <> escapedBuilder code <> textBuilder "</code>"
+  plainCode = el "code" [] (text code)
 
-renderPlainWithAutolinks :: MarkdownLinkResolver -> Text -> Builder.Builder
+renderPlainWithAutolinks :: MarkdownLinkResolver -> Text -> Html
 renderPlainWithAutolinks resolve input
-  | not (mdAutolinks resolve) = escapedBuilder input
+  | not (mdAutolinks resolve) = text input
   | otherwise = go True input
  where
-  go _ text | Text.null text = mempty
-  go atBoundary text
-    | atBoundary, Just (anchor, rest) <- matchBareUrl text =
+  go _ value | Text.null value = mempty
+  go atBoundary value
+    | atBoundary, Just (anchor, rest) <- matchBareUrl value =
         anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareGremlinDoc resolve text =
+    | atBoundary, Just (anchor, rest) <- matchBareGremlinDoc resolve value =
         anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareGremlinHash resolve text =
+    | atBoundary, Just (anchor, rest) <- matchBareGremlinHash resolve value =
         anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareHexRef resolve text =
+    | atBoundary, Just (anchor, rest) <- matchBareHexRef resolve value =
         anchor <> go False rest
-    | atBoundary, Just (anchor, rest) <- matchBareRepoMarkdown resolve text =
+    | atBoundary, Just (anchor, rest) <- matchBareRepoMarkdown resolve value =
         anchor <> go False rest
-    | otherwise = case Text.uncons text of
+    | otherwise = case Text.uncons value of
         Nothing -> mempty
         Just (c, _)
           | isWordBoundaryChar c ->
-              let (wordRun, rest) = Text.span isWordBoundaryChar text
-              in escapedBuilder wordRun <> go False rest
+              let (wordRun, rest) = Text.span isWordBoundaryChar value
+              in text wordRun <> go False rest
           | otherwise ->
-              let (nonWordRun, rest) = Text.span (not . isWordBoundaryChar) text
-              in escapedBuilder nonWordRun <> go True rest
+              let (nonWordRun, rest) = Text.span (not . isWordBoundaryChar) value
+              in text nonWordRun <> go True rest
 
-matchBareUrl :: Text -> Maybe (Builder.Builder, Text)
-matchBareUrl text
-  | isExternalLink text =
-      let (raw, rest) = Text.span isUrlTokenChar text
+matchBareUrl :: Text -> Maybe (Html, Text)
+matchBareUrl value
+  | isExternalLink value =
+      let (raw, rest) = Text.span isUrlTokenChar value
           (url, trailing) = trimUrlSuffix raw
           afterScheme = case Text.breakOn "://" url of
             (_, s) | Text.length s > 3 -> Text.drop 3 s
             _ -> ""
       in if not (Text.null afterScheme) && Text.any isAlphaNum (Text.takeWhile (/= '/') afterScheme)
-           then Just (externalLink url (escapedBuilder url), trailing <> rest)
+           then Just (externalLink url (text url), trailing <> rest)
            else Nothing
   | otherwise = Nothing
  where
   isUrlTokenChar c = not (isSpace c) && c `notElem` ("<>\"'" :: String)
 
-matchBareGremlinDoc :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareGremlinDoc resolve text
-  | "gremlin:/" `Text.isPrefixOf` text =
-      let (raw, rest) = Text.span (\c -> not (isSpace c) && c `notElem` ("<>\"'" :: String)) text
+matchBareGremlinDoc :: MarkdownLinkResolver -> Text -> Maybe (Html, Text)
+matchBareGremlinDoc resolve value
+  | "gremlin:/" `Text.isPrefixOf` value =
+      let (raw, rest) = Text.span (\c -> not (isSpace c) && c `notElem` ("<>\"'" :: String)) value
           (candidate, trailing) = trimUrlSuffix raw
           (rawPath, frag) = splitLinkFragment candidate
       in case resolveMarkdownPath Nothing rawPath >>= (`Map.lookup` mdDocPaths resolve) of
@@ -367,9 +362,9 @@ matchBareGremlinDoc resolve text
            Nothing -> Nothing
   | otherwise = Nothing
 
-matchBareGremlinHash :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareGremlinHash resolve text
-  | Just afterScheme <- Text.stripPrefix "gremlin:" text
+matchBareGremlinHash :: MarkdownLinkResolver -> Text -> Maybe (Html, Text)
+matchBareGremlinHash resolve value
+  | Just afterScheme <- Text.stripPrefix "gremlin:" value
   , not ("/" `Text.isPrefixOf` afterScheme) =
       let (hexRun, afterHex) = Text.span isLowerHexChar afterScheme
           nextBoundary = maybe True (not . isWordBoundaryChar . fst) (Text.uncons afterHex)
@@ -380,10 +375,10 @@ matchBareGremlinHash resolve text
            else Nothing
   | otherwise = Nothing
 
-matchBareHexRef :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareHexRef resolve text = case Text.uncons text of
+matchBareHexRef :: MarkdownLinkResolver -> Text -> Maybe (Html, Text)
+matchBareHexRef resolve value = case Text.uncons value of
   Just (c, _) | isLowerHexChar c ->
-    let (hexRun, afterHex) = Text.span isLowerHexChar text
+    let (hexRun, afterHex) = Text.span isLowerHexChar value
         nextBoundary = maybe True (not . isWordBoundaryChar . fst) (Text.uncons afterHex)
         len = Text.length hexRun
     in if not nextBoundary || len < 7 || len > 40
@@ -395,11 +390,11 @@ matchBareHexRef resolve text = case Text.uncons text of
              Nothing -> Nothing
   _ -> Nothing
 
-matchBareRepoMarkdown :: MarkdownLinkResolver -> Text -> Maybe (Builder.Builder, Text)
-matchBareRepoMarkdown resolve text
+matchBareRepoMarkdown :: MarkdownLinkResolver -> Text -> Maybe (Html, Text)
+matchBareRepoMarkdown resolve value
   | Set.null (mdRepoMarkdown resolve) && Map.null (mdDocPaths resolve) = Nothing
   | otherwise =
-      let (raw, rest) = Text.span (\c -> not (isSpace c) && c `notElem` ("<>\"'()[]{}" :: String)) text
+      let (raw, rest) = Text.span (\c -> not (isSpace c) && c `notElem` ("<>\"'()[]{}" :: String)) value
           (candidate, trailing) = trimUrlSuffix raw
           (rawPath, frag) = splitLinkFragment candidate
       in if isMarkdownPath rawPath
@@ -424,19 +419,21 @@ trimUrlSuffix raw = go raw ""
       | otherwise -> (current, trailing)
   countChar ch = Text.length . Text.filter (== ch)
 
-renderLink :: MarkdownLinkResolver -> Text -> [MdInline] -> Text -> Builder.Builder
+renderLink :: MarkdownLinkResolver -> Text -> [MdInline] -> Text -> Html
 renderLink resolve rawLabel labelInlines target
   | isExternalLink target = externalLink target labelHtml
-  | Just href <- mdLink resolve target = textBuilder "<a href='" <> escapedBuilder href <>
-      textBuilder "'>" <> labelHtml <> textBuilder "</a>"
+  | Just href <- mdLink resolve target = el "a" [href_ href] labelHtml
   | Just (href, _) <- mdMissingFileLink resolve target =
-      textBuilder "<a class='missing-file-link' href='" <> escapedBuilder href <>
-      textBuilder "' title='Not in current checkout — click to search branches, history, or worktrees'>" <>
-      labelHtml <> textBuilder "</a>"
-  | otherwise = textBuilder "<span class='source-link'>" <> labelHtml <>
-      (if Text.strip rawLabel == target then mempty else
-        textBuilder " <code>" <> escapedBuilder target <> textBuilder "</code>") <>
-      textBuilder "</span>"
+      el "a"
+        [ class_ "missing-file-link"
+        , href_ href
+        , title_ "Not in current checkout — click to search branches, history, or worktrees"
+        ]
+        labelHtml
+  | otherwise =
+      el "span" [class_ "source-link"] $
+        labelHtml <>
+        whenHtml (Text.strip rawLabel /= target) (text " " <> el "code" [] (text target))
  where
   labelResolve = resolve
     { mdMissingFileLink = const Nothing
@@ -448,21 +445,18 @@ renderLink resolve rawLabel labelInlines target
     }
   labelHtml = renderInlines labelResolve labelInlines
 
-renderImage :: MarkdownLinkResolver -> Text -> Text -> Builder.Builder
+renderImage :: MarkdownLinkResolver -> Text -> Text -> Html
 renderImage resolve label target
-  | supportedDataImage target = textBuilder "<img src='" <> escapedBuilder target <>
-      textBuilder "' alt='" <> escapedBuilder label <>
-      textBuilder "' loading='lazy' decoding='async'>"
-  | Just assetUrl <- mdImageSrc resolve target = textBuilder "<img src='" <> escapedBuilder assetUrl <>
-      textBuilder "' alt='" <> escapedBuilder label <>
-      textBuilder "' loading='lazy' decoding='async'>"
-  | isExternalLink target = textBuilder "<span class='image-reference'>Image: " <>
-      externalLink target (escapedBuilder displayLabel) <> textBuilder "</span>"
-  | Just href <- mdLink resolve target = textBuilder "<span class='image-reference'>Image: " <>
-      textBuilder "<a href='" <> escapedBuilder href <> textBuilder "'>" <>
-      escapedBuilder displayLabel <> textBuilder "</a></span>"
-  | otherwise = textBuilder "<span class='image-reference'>Image: " <>
-      escapedBuilder displayLabel <> textBuilder "</span>"
+  | supportedDataImage target =
+      voidEl "img" [src_ target, attr "alt" label, attr "loading" "lazy", attr "decoding" "async"]
+  | Just assetUrl <- mdImageSrc resolve target =
+      voidEl "img" [src_ assetUrl, attr "alt" label, attr "loading" "lazy", attr "decoding" "async"]
+  | isExternalLink target =
+      el "span" [class_ "image-reference"] (text "Image: " <> externalLink target (text displayLabel))
+  | Just href <- mdLink resolve target =
+      el "span" [class_ "image-reference"] (text "Image: " <> el "a" [href_ href] (text displayLabel))
+  | otherwise =
+      el "span" [class_ "image-reference"] (text ("Image: " <> displayLabel))
  where
   displayLabel = if Text.null (Text.strip label) then "image" else Text.strip label
 
@@ -478,9 +472,9 @@ supportedDataImage target = Text.length target <= 4 * 1024 * 1024 &&
  where
   foldedPrefix = Text.toCaseFold (Text.take 32 target)
 
-externalLink :: Text -> Builder.Builder -> Builder.Builder
-externalLink target labelHtml = textBuilder "<a href='" <> escapedBuilder target <>
-  textBuilder "' rel='noreferrer' target='_blank'>" <> labelHtml <> textBuilder "</a>"
+externalLink :: Text -> Html -> Html
+externalLink target labelHtml =
+  el "a" [href_ target, rel_ "noreferrer", target_ "_blank"] labelHtml
 
 defaultMarkdownLink :: MarkdownLinkResolver
 defaultMarkdownLink = MarkdownLinkResolver defaultLink (const Nothing) (const Nothing) Map.empty Map.empty Set.empty Map.empty True
@@ -496,9 +490,9 @@ defaultLink target =
         _ -> Nothing
 
 extractMarkdownCandidates :: Text -> [Text]
-extractMarkdownCandidates text =
+extractMarkdownCandidates input =
   [ norm
-  | rawTok <- Text.words text
+  | rawTok <- Text.words input
   , piece <- splitDelims rawTok
   , let (candidate, _) = trimUrlSuffix (stripWrappers piece)
         (rawPath, _) = splitLinkFragment candidate
@@ -516,9 +510,9 @@ extractMarkdownCandidates text =
 extractHexCandidates :: Text -> [Text]
 extractHexCandidates = go True
  where
-  go _ text | Text.null text = []
-  go atBoundary text =
-    let (nonHex, rest) = Text.span (not . isLowerHexChar) text
+  go _ value | Text.null value = []
+  go atBoundary value =
+    let (nonHex, rest) = Text.span (not . isLowerHexChar) value
     in if Text.null rest
          then []
          else
