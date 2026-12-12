@@ -17,6 +17,37 @@ export const setRawTableEffect = StateEffect.define();
 export const setRawFrontmatterEffect = StateEffect.define();
 export const toggleCalloutEffect = StateEffect.define();
 export const themeChangeEffect = StateEffect.define();
+export const setEditorFocusedEffect = StateEffect.define();
+
+export const editorFocusedField = StateField.define({
+  create() {
+    return false;
+  },
+  update(focused, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setEditorFocusedEffect)) return Boolean(e.value);
+    }
+    return focused;
+  },
+});
+
+export const editorFocusSyncExtension = [
+  editorFocusedField,
+  EditorView.focusChangeEffect.of((_state, focusing) => setEditorFocusedEffect.of(focusing)),
+];
+
+function focusAndDispatch(view, spec) {
+  view.focus();
+  const baseEffects = spec.effects
+    ? Array.isArray(spec.effects)
+      ? spec.effects
+      : [spec.effects]
+    : [];
+  const effects = view.hasFocus
+    ? [...baseEffects, setEditorFocusedEffect.of(true)]
+    : baseEffects;
+  view.dispatch(effects.length ? { ...spec, effects } : spec);
+}
 
 export const rawFrontmatterField = StateField.define({
   create() {
@@ -32,6 +63,7 @@ export const rawFrontmatterField = StateField.define({
     }
     for (const e of tr.effects) {
       if (e.is(setRawFrontmatterEffect)) next = e.value;
+      if (e.is(setEditorFocusedEffect) && !e.value) next = null;
     }
     if (next && tr.selection) {
       const sel = tr.state.selection.main;
@@ -212,6 +244,9 @@ export const rawTableFocusField = StateField.define({
     for (const e of tr.effects) {
       if (e.is(setRawTableEffect)) {
         next = e.value;
+      }
+      if (e.is(setEditorFocusedEffect) && !e.value) {
+        next = null;
       }
     }
     // Automatically snap back to interactive TableWidget once cursor leaves raw table.
@@ -442,8 +477,7 @@ class KatexWidget extends WidgetType {
           // fallback to sourceFrom
         }
         const target = Math.min(basePos + this.openLen, view.state.doc.length);
-        view.dispatch({ selection: { anchor: target } });
-        view.focus();
+        focusAndDispatch(view, { selection: { anchor: target } });
       });
     }
     return el;
@@ -637,11 +671,10 @@ class FootnoteRefWidget extends WidgetType {
         target = Math.min(this.defFrom, view.state.doc.length);
       }
       if (target !== null) {
-        view.dispatch({
+        focusAndDispatch(view, {
           selection: { anchor: target },
           effects: EditorView.scrollIntoView(target, { y: 'center' }),
         });
-        view.focus();
       }
     });
     return btn;
@@ -886,8 +919,7 @@ class ImageBlockWidget extends WidgetType {
       } catch {
         // fallback
       }
-      view.dispatch({ selection: { anchor: Math.min(pos, view.state.doc.length) } });
-      view.focus();
+      focusAndDispatch(view, { selection: { anchor: Math.min(pos, view.state.doc.length) } });
     });
 
     wrap.appendChild(fig);
@@ -995,19 +1027,20 @@ function createBlockDecorationsField(structureField, katex) {
     const { frontmatter, mermaidBlocks, displayMath, tables, callouts, images } = state.field(structureField);
     const rawTable = state.field(rawTableFocusField, false);
     const rawFm = state.field(rawFrontmatterField, false);
+    const isFocused = Boolean(state.field(editorFocusedField, false));
+    const touches = (from, to) => isFocused && selectionTouches(state.selection, from, to);
     const decos = [];
 
     if (frontmatter) {
-      const isRawFm = rawFm && rawFm.from <= frontmatter.to && rawFm.to >= frontmatter.from;
+      const isRawFm = isFocused && rawFm && rawFm.from <= frontmatter.to && rawFm.to >= frontmatter.from;
       if (!isRawFm) {
         decos.push(
           Decoration.replace({
             widget: new FrontmatterWidget(frontmatter, (view) => {
-              view.dispatch({
+              focusAndDispatch(view, {
                 effects: setRawFrontmatterEffect.of({ from: frontmatter.from, to: frontmatter.to }),
                 selection: { anchor: frontmatter.from },
               });
-              view.focus();
             }),
             block: true,
           }).range(frontmatter.from, frontmatter.to)
@@ -1016,7 +1049,7 @@ function createBlockDecorationsField(structureField, katex) {
     }
 
     for (const mb of mermaidBlocks) {
-      if (selectionTouches(state.selection, mb.from, mb.to)) {
+      if (touches(mb.from, mb.to)) {
         decos.push(
           Decoration.widget({
             widget: new MermaidBlockWidget(mb.codeText, mb.from, true),
@@ -1027,7 +1060,9 @@ function createBlockDecorationsField(structureField, katex) {
       } else {
         decos.push(
           Decoration.replace({
-            widget: new MermaidBlockWidget(mb.codeText, mb.from, false),
+            widget: new MermaidBlockWidget(mb.codeText, mb.from, false, (view, anchor) => {
+              focusAndDispatch(view, { selection: { anchor } });
+            }),
             block: true,
           }).range(mb.from, mb.to)
         );
@@ -1035,7 +1070,7 @@ function createBlockDecorationsField(structureField, katex) {
     }
 
     for (const m of displayMath) {
-      if (selectionTouches(state.selection, m.from, m.to)) {
+      if (touches(m.from, m.to)) {
         // Show live rendered KaTeX preview beneath the editable LaTeX block.
         decos.push(
           Decoration.widget({
@@ -1055,7 +1090,7 @@ function createBlockDecorationsField(structureField, katex) {
     }
 
     for (const t of tables) {
-      const isRaw = rawTable && rawTable.from <= t.to && rawTable.to >= t.from;
+      const isRaw = isFocused && rawTable && rawTable.from <= t.to && rawTable.to >= t.from;
       if (isRaw) continue;
       decos.push(
         Decoration.replace({
@@ -1068,11 +1103,10 @@ function createBlockDecorationsField(structureField, katex) {
                 (item) => Math.abs(item.from - fromPos) <= 8
               );
               const target = latest || t;
-              view.dispatch({
+              focusAndDispatch(view, {
                 effects: setRawTableEffect.of({ from: target.from, to: target.to }),
                 selection: { anchor: target.from },
               });
-              view.focus();
             }
           ),
           block: true,
@@ -1081,7 +1115,7 @@ function createBlockDecorationsField(structureField, katex) {
     }
 
     for (const c of callouts) {
-      if (isCalloutCollapsed(state, c) && !selectionTouches(state.selection, c.from, c.to)) {
+      if (isCalloutCollapsed(state, c) && !touches(c.from, c.to)) {
         decos.push(
           Decoration.replace({
             widget: new CalloutHeaderWidget(c, true, true),
@@ -1092,7 +1126,7 @@ function createBlockDecorationsField(structureField, katex) {
     }
 
     for (const img of images) {
-      if (!selectionTouches(state.selection, img.from, img.to)) {
+      if (!touches(img.from, img.to)) {
         decos.push(
           Decoration.replace({
             widget: new ImageBlockWidget(img.alt, img.url, img.from),
@@ -1117,6 +1151,7 @@ function createBlockDecorationsField(structureField, katex) {
         !tr.selection &&
         prevStruct !== undefined &&
         prevStruct === nextStruct &&
+        tr.startState.field(editorFocusedField, false) === tr.state.field(editorFocusedField, false) &&
         tr.startState.field(rawTableFocusField, false) === tr.state.field(rawTableFocusField, false) &&
         tr.startState.field(rawFrontmatterField, false) === tr.state.field(rawFrontmatterField, false) &&
         tr.startState.field(calloutCollapseField, false) === tr.state.field(calloutCollapseField, false) &&
@@ -1130,10 +1165,11 @@ function createBlockDecorationsField(structureField, katex) {
   });
 }
 
-function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes) {
+function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused) {
   const text = line.text;
   const base = line.from;
   const occupied = []; // Spans with replace/opaque content (code, inline math, links)
+  const touches = (from, to) => isFocused && selectionTouches(state.selection, from, to);
 
   const overlapsOccupied = (from, to) => occupied.some((o) => from < o.to && to > o.from);
   const reserve = (from, to) => occupied.push({ from, to });
@@ -1163,7 +1199,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
         }
       : { class: 'cm-live-code' };
     decos.push(Decoration.mark(codeSpec).range(from, to));
-    if (!selectionTouches(state.selection, from, to)) {
+    if (!touches(from, to)) {
       decos.push(Decoration.replace({}).range(from, from + tickLen));
       decos.push(Decoration.replace({}).range(to - tickLen, to));
     } else {
@@ -1178,7 +1214,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
     const mathEnd = base + span.end;
     if (overlapsOccupied(mathStart, mathEnd)) continue;
     reserve(mathStart, mathEnd);
-    if (!selectionTouches(state.selection, mathStart, mathEnd)) {
+    if (!touches(mathStart, mathEnd)) {
       decos.push(
         Decoration.replace({
           widget: new KatexWidget(span.tex, false, mathStart, false, katex, span.openLen),
@@ -1202,7 +1238,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
       const defInfo = footnotes.get(id);
       if (!defInfo) continue;
       reserve(from, to);
-      if (!selectionTouches(state.selection, from, to)) {
+      if (!touches(from, to)) {
         decos.push(
           Decoration.replace({
             widget: new FootnoteRefWidget(id, defInfo),
@@ -1237,7 +1273,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
       ? { 'data-href': safeHref, title: `${url} (⌘/Ctrl+Click to open)` }
       : { title: url };
     decos.push(Decoration.mark({ class: 'cm-live-link', attributes: attrs }).range(labelStart, labelEnd));
-    if (!selectionTouches(state.selection, from, to)) {
+    if (!touches(from, to)) {
       decos.push(Decoration.replace({}).range(from, labelStart));
       decos.push(Decoration.replace({}).range(labelEnd, to));
     } else {
@@ -1255,7 +1291,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
     const innerTo = to - 2;
     if (overlapsOccupied(from, innerFrom) || overlapsOccupied(innerTo, to)) continue;
     decos.push(Decoration.mark({ class: 'cm-live-bold' }).range(innerFrom, innerTo));
-    if (!selectionTouches(state.selection, from, to)) {
+    if (!touches(from, to)) {
       decos.push(Decoration.replace({}).range(from, innerFrom));
       decos.push(Decoration.replace({}).range(innerTo, to));
       reserve(from, innerFrom);
@@ -1275,7 +1311,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
     const innerTo = to - 2;
     if (overlapsOccupied(from, innerFrom) || overlapsOccupied(innerTo, to)) continue;
     decos.push(Decoration.mark({ class: 'cm-live-strike' }).range(innerFrom, innerTo));
-    if (!selectionTouches(state.selection, from, to)) {
+    if (!touches(from, to)) {
       decos.push(Decoration.replace({}).range(from, innerFrom));
       decos.push(Decoration.replace({}).range(innerTo, to));
       reserve(from, innerFrom);
@@ -1295,7 +1331,7 @@ function addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes)
     const innerTo = to - 1;
     if (overlapsOccupied(from, innerFrom) || overlapsOccupied(innerTo, to)) continue;
     decos.push(Decoration.mark({ class: 'cm-live-italic' }).range(innerFrom, innerTo));
-    if (!selectionTouches(state.selection, from, to)) {
+    if (!touches(from, to)) {
       decos.push(Decoration.replace({}).range(from, innerFrom));
       decos.push(Decoration.replace({}).range(innerTo, to));
       reserve(from, innerFrom);
@@ -1375,8 +1411,11 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
           update.docChanged ||
           update.selectionSet ||
           update.viewportChanged ||
+          update.focusChanged ||
           prevStruct === undefined ||
           prevStruct !== nextStruct ||
+          update.startState.field(editorFocusedField, false) !==
+            update.state.field(editorFocusedField, false) ||
           update.startState.field(calloutCollapseField, false) !==
             update.state.field(calloutCollapseField, false)
         ) {
@@ -1399,7 +1438,11 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
           footnotes,
           conflictRanges,
         } = struct;
-        const activeLines = activeLineNumbers(state);
+        const isFocused = Boolean(view.hasFocus);
+        const isBlockFocused = Boolean(state.field(editorFocusedField, false));
+        const touches = (from, to) => isFocused && selectionTouches(state.selection, from, to);
+        const blockTouches = (from, to) => isBlockFocused && selectionTouches(state.selection, from, to);
+        const activeLines = isFocused ? activeLineNumbers(state) : new Set();
         const decos = [];
 
         const lineInRanges = (line, ranges) =>
@@ -1408,20 +1451,20 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
         const rawTable = state.field(rawTableFocusField, false);
         const rawFm = state.field(rawFrontmatterField, false);
         const renderedFmRanges =
-          frontmatter && !(rawFm && rawFm.from <= frontmatter.to && rawFm.to >= frontmatter.from)
+          frontmatter && !(isBlockFocused && rawFm && rawFm.from <= frontmatter.to && rawFm.to >= frontmatter.from)
             ? [{ from: frontmatter.from, to: frontmatter.to }]
             : [];
         const renderedTableRanges = tables.filter(
-          (t) => !(rawTable && rawTable.from <= t.to && rawTable.to >= t.from)
+          (t) => !(isBlockFocused && rawTable && rawTable.from <= t.to && rawTable.to >= t.from)
         );
         const collapsedCalloutRanges = callouts.filter(
-          (c) => isCalloutCollapsed(state, c) && !selectionTouches(state.selection, c.from, c.to)
+          (c) => isCalloutCollapsed(state, c) && !blockTouches(c.from, c.to)
         );
         const renderedImageRanges = images.filter(
-          (img) => !selectionTouches(state.selection, img.from, img.to)
+          (img) => !blockTouches(img.from, img.to)
         );
         const renderedMermaidRanges = mermaidBlocks.filter(
-          (mb) => !selectionTouches(state.selection, mb.from, mb.to)
+          (mb) => !blockTouches(mb.from, mb.to)
         );
 
         const decoratedLines = new Set();
@@ -1486,14 +1529,14 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
                     decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(line.from, prefixEnd));
                   }
                 }
-                addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes);
+                addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused);
               }
               continue;
             }
 
             const mathBlock = displayMath.find((m) => line.number >= m.startLine && line.number <= m.endLine);
             if (mathBlock) {
-              if (selectionTouches(state.selection, mathBlock.from, mathBlock.to)) {
+              if (blockTouches(mathBlock.from, mathBlock.to)) {
                 decos.push(Decoration.line({ class: 'cm-live-math-edit-line' }).range(line.from));
               }
               continue;
@@ -1502,7 +1545,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
             // Fenced code blocks (Copy button, optional filename tab, line highlights, line numbers).
             const cb = codeBlocks.find((b) => line.number >= b.startLine && line.number <= b.endLine);
             if (cb) {
-              const blockActive = selectionTouches(state.selection, cb.from, cb.to);
+              const blockActive = touches(cb.from, cb.to);
               const isHeader = line.number === cb.startLine;
               const isCloser = line.number === cb.endLine && cb.closeLineFrom !== null;
               const isBodyLine = !isHeader && !isCloser;
@@ -1563,7 +1606,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
               } else {
                 decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(line.from, prefixEnd));
               }
-              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes);
+              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused);
               continue;
             }
 
@@ -1589,7 +1632,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
               } else {
                 decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(line.from, line.from + prefixLen));
               }
-              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes);
+              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused);
               continue;
             }
 
@@ -1603,7 +1646,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
               } else {
                 decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(line.from, prefixEnd));
               }
-              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes);
+              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused);
               continue;
             }
 
@@ -1622,7 +1665,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
                 decos.push(Decoration.line({ class: 'cm-live-task-done' }).range(line.from));
               }
               // Replace `- [ ]` with interactive checkbox unless cursor is directly inside `- [ ]`.
-              if (!selectionTouches(state.selection, bulletStart, bracketEnd)) {
+              if (!touches(bulletStart, bracketEnd)) {
                 decos.push(
                   Decoration.replace({
                     widget: new CheckboxWidget(checked, bracketStart),
@@ -1631,7 +1674,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
               } else {
                 decos.push(Decoration.mark({ class: 'cm-live-syntax' }).range(bulletStart, contentStart));
               }
-              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes);
+              addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused);
               continue;
             }
 
@@ -1648,7 +1691,7 @@ function createInlinePreviewPlugin(structureField, katex, refs) {
             }
 
             // Standard inline Markdown decorations.
-            addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes);
+            addInlineDecorationsForLine(line, state, decos, katex, refs, footnotes, isFocused);
           }
         }
 
@@ -1688,6 +1731,7 @@ const linkClickHandler = EditorView.domEventHandlers({
 export function createLivePreviewExtension({ katex, refs, cfg }) {
   const structureField = createBlockStructureField(cfg || {});
   return [
+    ...editorFocusSyncExtension,
     rawTableFocusField,
     rawFrontmatterField,
     calloutCollapseField,

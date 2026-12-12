@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorState, Text } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { GFM } from '@lezer/markdown';
@@ -14,7 +15,13 @@ import {
 } from '../src/markdown-structure.js';
 import { normalizeCodeLang, fullInfoCodeParserExtension } from '../src/code-highlight.js';
 import { renderCellInlineHtml } from '../src/table-widget.js';
-import { scanDisplayMathBlocks, scanInlineMathSpans } from '../src/live-preview.js';
+import {
+  scanDisplayMathBlocks,
+  scanInlineMathSpans,
+  createLivePreviewExtension,
+  editorFocusedField,
+  setEditorFocusedEffect,
+} from '../src/live-preview.js';
 import { extractHeadingsFromDoc } from '../src/outline-rail.js';
 import { findSlashTrigger } from '../src/slash-menu.js';
 import { merge3, diffLines, hasConflictSentinels } from '../src/merge3.js';
@@ -214,4 +221,49 @@ test('conflictStateField stays synchronized across resolveConflict, undo, and re
   assert.equal(redo(mockView), true);
   assert.equal(state.field(conflictStateField).length, 0);
   assert.equal(state.doc.toString(), 'top\nmine\nbottom\n');
+});
+
+test('Live Preview keeps line 1 cleanly rendered while unfocused and reveals source only when focused', () => {
+  const doc = '$$\nE = mc^2\n$$\n\n# Heading\n';
+  const mockKatex = { renderToString: (tex) => `<span class="katex">${tex}</span>` };
+  let state = EditorState.create({
+    doc,
+    extensions: [createLivePreviewExtension({ katex: mockKatex, refs: null, cfg: {} })],
+  });
+
+  const collectBlockDecos = (st) => {
+    const out = [];
+    for (const provider of st.facet(EditorView.decorations)) {
+      if (typeof provider === 'function') continue;
+      provider.between(0, st.doc.length, (from, to, value) => {
+        out.push({ from, to, isPreview: Boolean(value.spec?.widget?.isPreview) });
+      });
+    }
+    return out;
+  };
+
+  // Initial load: selection sits at pos 0, but editor is unfocused -> rendered replace widget covers the block.
+  assert.equal(state.field(editorFocusedField), false);
+  const initialDecos = collectBlockDecos(state);
+  assert.equal(initialDecos.length, 1);
+  assert.equal(initialDecos[0].from, 0);
+  assert.ok(initialDecos[0].to > 0, 'unfocused display math at pos 0 should be replaced, not exposed');
+  assert.equal(initialDecos[0].isPreview, false);
+
+  // Focusing the editor with cursor at pos 0 exposes the source with a preview widget at block end.
+  state = state.update({ effects: setEditorFocusedEffect.of(true) }).state;
+  assert.equal(state.field(editorFocusedField), true);
+  const focusedDecos = collectBlockDecos(state);
+  assert.equal(focusedDecos.length, 1);
+  assert.equal(focusedDecos[0].from, focusedDecos[0].to);
+  assert.equal(focusedDecos[0].isPreview, true);
+
+  // Blurring snaps line 1 cleanly back to rendered replace widget.
+  state = state.update({ effects: setEditorFocusedEffect.of(false) }).state;
+  assert.equal(state.field(editorFocusedField), false);
+  const blurredDecos = collectBlockDecos(state);
+  assert.equal(blurredDecos.length, 1);
+  assert.equal(blurredDecos[0].from, 0);
+  assert.ok(blurredDecos[0].to > 0);
+  assert.equal(blurredDecos[0].isPreview, false);
 });

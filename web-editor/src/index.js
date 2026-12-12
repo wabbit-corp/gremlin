@@ -22,7 +22,11 @@ import katex from 'katex';
 
 import { merge3, computeTextChanges, hasConflictSentinels } from './merge3.js';
 import { fullInfoCodeParserExtension, editorHighlightStyle } from './code-highlight.js';
-import { createLivePreviewExtension, themeChangeEffect } from './live-preview.js';
+import {
+  createLivePreviewExtension,
+  editorFocusSyncExtension,
+  themeChangeEffect,
+} from './live-preview.js';
 import { flushActiveTableEdits } from './table-widget.js';
 import {
   conflictExtensions,
@@ -1106,6 +1110,7 @@ function createEditorController(host, cfg) {
       bubbleCtrl.extension,
       ...reviewsCtrl.extensions,
       ...conflictExtensions,
+      ...editorFocusSyncExtension,
       previewCompartment.of(liveExtension),
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {

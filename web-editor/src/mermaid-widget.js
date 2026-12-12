@@ -128,11 +128,12 @@ function enqueueMermaidRender(code, themeKey) {
 }
 
 export class MermaidBlockWidget extends WidgetType {
-  constructor(code, sourceFrom, isPreview = false) {
+  constructor(code, sourceFrom, isPreview = false, onActivate = null) {
     super();
     this.code = code;
     this.sourceFrom = sourceFrom;
     this.isPreview = isPreview;
+    this.onActivate = onActivate;
     this.themeKey = isDarkTheme() ? 'dark' : 'light';
   }
 
@@ -209,8 +210,13 @@ export class MermaidBlockWidget extends WidgetType {
         } catch {
           // fallback
         }
-        view.dispatch({ selection: { anchor: Math.min(pos, view.state.doc.length) } });
-        view.focus();
+        const anchor = Math.min(pos, view.state.doc.length);
+        if (this.onActivate) {
+          this.onActivate(view, anchor);
+        } else {
+          view.focus();
+          view.dispatch({ selection: { anchor } });
+        }
       });
     }
 
