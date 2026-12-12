@@ -54,6 +54,11 @@ library gremlin-internal
       Gremlin.Commands
       Gremlin.Config
       Gremlin.Conversations
+      Gremlin.Conversations.Antigravity
+      Gremlin.Conversations.Claude
+      Gremlin.Conversations.Codex
+      Gremlin.Conversations.Store
+      Gremlin.Conversations.T3
       Gremlin.Conversations.Turns
       Gremlin.Conversations.Types
       Gremlin.Crypto
