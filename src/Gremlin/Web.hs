@@ -90,7 +90,7 @@ import Gremlin.Conversations (ConversationConfig (..), ConversationDetail (..), 
   conversationConfigPath, isRepoConversationsEnabled, loadConversationConfig, loadConversationDetailFocused,
   loadConversationStats, queryConversationMentions, refreshRepoConversationsWithMatcher, saveConversationConfig)
 import Gremlin.Crypto (CryptoError (..), randomBytes, sha256)
-import Gremlin.Database
+import Gremlin.Database (Database, DatabaseError (..), withDatabase)
 import Gremlin.Event
   ( DocAddPayload (..)
   , EventOp (..)
@@ -133,7 +133,55 @@ import Gremlin.PathSafety
 import Gremlin.Projection (ensureProjection, loadVerifiedEvents, newEntityId)
 import Gremlin.Projection.Schema (initializeSchema)
 import Gremlin.Query
-  ( loadMarginReviews
+  ( WebBacklinkCandidates (..)
+  , WebBacklinkCommentRow (..)
+  , WebBacklinkCreationRow (..)
+  , WebBacklinkDocRow (..)
+  , WebBacklinkIssueRow (..)
+  , WebBacklinkRefDocRow (..)
+  , WebDocRecord (..)
+  , WebDocSummary (..)
+  , WebIssueActiveRecord (..)
+  , WebIssueAnchor (..)
+  , WebIssueApiRecord (..)
+  , WebIssueBundle (..)
+  , WebIssueComment (..)
+  , WebIssueCountSummary (..)
+  , WebIssueDetail (..)
+  , WebIssueFilterParams (..)
+  , WebIssuePreview (..)
+  , WebIssuePreviewActive (..)
+  , WebIssueRelation (..)
+  , WebIssueRemovedRecord (..)
+  , WebIssueRow (..)
+  , WebIssueScope (..)
+  , WebSearchIssueRow (..)
+  , WebSearchTagHit (..)
+  , WebTagPreview (..)
+  , WebWorkspaceBase (..)
+  , loadMarginReviews
+  , loadWebAllIssueTags
+  , loadWebBacklinkCandidates
+  , loadWebDecisionIssueBodies
+  , loadWebDocById
+  , loadWebDocByPath
+  , loadWebDocsForUnlinked
+  , loadWebFilteredIssues
+  , loadWebFilteredStatusCounts
+  , loadWebIssueApiRecord
+  , loadWebIssueBundle
+  , loadWebIssueCounts
+  , loadWebIssuePreview
+  , loadWebIssueStatusFlags
+  , loadWebIssueTagsLimited
+  , loadWebIssuesForUnlinked
+  , loadWebRecentDocs
+  , loadWebRecentIssues
+  , loadWebSearchDocCandidates
+  , loadWebSearchIssueCandidates
+  , loadWebSearchTags
+  , loadWebTagPreview
+  , loadWebWorkspaceBase
   , marginReviewToJson
   )
 import Gremlin.Repository
@@ -1007,20 +1055,18 @@ createDocumentWebMutation selected csrfToken request = do
 
 getDocumentApi :: Database -> Text -> IO Response
 getDocumentApi database identifier = do
-  rows <- query database
-    "SELECT id,path,COALESCE(title,''),content,revision,updated_at FROM documents WHERE id=?"
-    [SqlText identifier]
-  pure $ case rows of
-    [[SqlText docId, SqlText path, SqlText title, SqlText content, SqlText rev, SqlText updated]] ->
+  maybeDoc <- loadWebDocById database identifier
+  pure $ case maybeDoc of
+    Just WebDocRecord {..} ->
       jsonResponse status200 $ object
-        [ "id" .= docId
-        , "path" .= path
-        , "title" .= title
-        , "content" .= content
-        , "revision" .= rev
-        , "updated_at" .= updated
+        [ "id" .= wdId
+        , "path" .= wdPath
+        , "title" .= wdTitle
+        , "content" .= wdContent
+        , "revision" .= wdRevision
+        , "updated_at" .= wdUpdatedAt
         ]
-    _ -> jsonResponse status404 (object ["error" .= ("Document not found." :: Text)])
+    Nothing -> jsonResponse status404 (object ["error" .= ("Document not found." :: Text)])
 
 saveDocumentApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 saveDocumentApi selected csrfToken identifier request = do
@@ -1125,22 +1171,20 @@ saveFileApi selected csrfToken request = do
 
 getIssueApi :: Database -> Text -> IO Response
 getIssueApi database identifier = do
-  rows <- query database
-    "SELECT id,title,body,revision,status,archived_at,removed_at,updated_at FROM issues WHERE id=?"
-    [SqlText identifier]
-  pure $ case rows of
-    [[SqlText issueId, SqlText title, SqlText body, SqlText rev, SqlText status, archivedAt, removedAt, SqlText updated]] ->
+  maybeIssue <- loadWebIssueApiRecord database identifier
+  pure $ case maybeIssue of
+    Just WebIssueApiRecord {..} ->
       jsonResponse status200 $ object
-        [ "id" .= issueId
-        , "title" .= title
-        , "body" .= body
-        , "revision" .= rev
-        , "status" .= status
-        , "archived" .= (archivedAt /= SqlNull)
-        , "removed" .= (removedAt /= SqlNull)
-        , "updated_at" .= updated
+        [ "id" .= wiapId
+        , "title" .= wiapTitle
+        , "body" .= wiapBody
+        , "revision" .= wiapRevision
+        , "status" .= wiapStatus
+        , "archived" .= wiapArchived
+        , "removed" .= wiapRemoved
+        , "updated_at" .= wiapUpdatedAt
         ]
-    _ -> jsonResponse status404 (object ["error" .= ("Issue not found." :: Text)])
+    Nothing -> jsonResponse status404 (object ["error" .= ("Issue not found." :: Text)])
 
 saveIssueBodyApi :: WatchedRepo -> Text -> Text -> Request -> IO Response
 saveIssueBodyApi selected csrfToken identifier request = do
@@ -1909,30 +1953,26 @@ queryUnlinkedMentions database repositoryId (targetKind, targetId, targetTitle, 
   if null terms
     then pure []
     else do
-      docRows <- query database
-        "SELECT id,path,COALESCE(title,''),content FROM documents ORDER BY updated_at DESC LIMIT 120"
-        []
-      issueRows <- query database
-        "SELECT id,title,body FROM issues WHERE removed_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 120"
-        []
+      docRows <- loadWebDocsForUnlinked database 120
+      issueRows <- loadWebIssuesForUnlinked database 120
       let docHits =
             [ object
                 [ "sourceKind" .= ("doc" :: Text)
-                , "sourceId" .= did
-                , "label" .= lastPathPart dpath
-                , "title" .= (if Text.null dtitle then lastPathPart dpath else dtitle)
-                , "href" .= ("/doc/" <> urlComponent did <> repoQuery)
+                , "sourceId" .= wdId
+                , "label" .= lastPathPart wdPath
+                , "title" .= (if Text.null wdTitle then lastPathPart wdPath else wdTitle)
+                , "href" .= ("/doc/" <> urlComponent wdId <> repoQuery)
                 , "matchTerm" .= matchTerm
                 , "snippetBefore" .= snBefore
                 , "snippetMatch" .= snMatch
                 , "snippetAfter" .= snAfter
                 , "targetLinkRef" .= targetLinkRef
                 ]
-            | [SqlText did, SqlText dpath, SqlText dtitle, SqlText dcontent] <- docRows
-            , did /= targetId
-            , not (Set.member did alreadyLinked)
-            , not (alreadyExplicit dcontent)
-            , Just (_, _, matchTerm, snBefore, snMatch, snAfter) <- [findUnlinkedTermInMarkdown terms dcontent]
+            | WebDocRecord {..} <- docRows
+            , wdId /= targetId
+            , not (Set.member wdId alreadyLinked)
+            , not (alreadyExplicit wdContent)
+            , Just (_, _, matchTerm, snBefore, snMatch, snAfter) <- [findUnlinkedTermInMarkdown terms wdContent]
             ]
           issueHits =
             [ object
@@ -1947,7 +1987,7 @@ queryUnlinkedMentions database repositoryId (targetKind, targetId, targetTitle, 
                 , "snippetAfter" .= snAfter
                 , "targetLinkRef" .= targetLinkRef
                 ]
-            | [SqlText iid, SqlText ititle, SqlText ibody] <- issueRows
+            | (iid, ititle, ibody) <- issueRows
             , iid /= targetId
             , not (Set.member iid alreadyLinked)
             , not (alreadyExplicit ibody)
@@ -2185,29 +2225,23 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
       sqlFilters = case tagExprResult of
         Just _ -> filters {filterQuery = Nothing}
         Nothing -> filters
-      (filterSql, filterParameters) = issueFilterSql sqlFilters
-      scope = "FROM issues WHERE removed_at IS NULL AND " <> issueViewSql issueView <> " AND " <> filterSql
+      queryScope = toWebIssueScope issueView
+      queryFilter = toWebIssueFilter sqlFilters
       requestedPage = fromMaybe 1 (queryText "page" request >>= readPositivePage)
   workspace <- loadWorkspace database leases refs markdown filters
-  issueTags <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY tag" []
-  let tagMap = Map.fromListWith (<>)
-        [(identifier, [tag]) | [SqlText identifier, SqlText tag] <- issueTags]
-      unblocksMap = workspaceUnblocks workspace
+  tagMap <- loadWebAllIssueTags database
+  let unblocksMap = workspaceUnblocks workspace
       claimedSet = Set.fromList (map leaseIssue (workspaceClaims workspace))
-      matchesQuick = \case
-        [SqlText iid, _, _, _, _] -> case filterQuick filters of
-          Just "claimed" -> Set.member iid claimedSet
-          Just "unclaimed" -> not (Set.member iid claimedSet)
-          Just "blocking" -> Map.findWithDefault 0 iid unblocksMap > 0
-          _ -> True
+      matchesQuick row = case filterQuick filters of
+        Just "claimed" -> Set.member (wiId row) claimedSet
+        Just "unclaimed" -> not (Set.member (wiId row) claimedSet)
+        Just "blocking" -> Map.findWithDefault 0 (wiId row) unblocksMap > 0
         _ -> True
       needsHaskellFilter = isJust tagExprResult || isJust (filterQuick filters) || filterSort filters == SortByImpact
   (issues, finalTotal, finalPage, finalStatusCounts, filterNotice) <- case tagExprResult of
     Just (Left err) -> pure ([], 0, 1, [], Just err)
     _ | needsHaskellFilter -> do
-      rows <- query database
-        ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <> ",updated_at DESC,id")
-        filterParameters
+      rows <- loadWebFilteredIssues database queryScope queryFilter Nothing
       let afterTag = case tagExprResult of
             Just (Right expr) -> filter (rowMatchesTagExpr tagMap expr) rows
             _ -> rows
@@ -2219,14 +2253,11 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
           counts = countRowStatuses ordered
       pure (sliced, matchedTotal, pNum, counts, Nothing)
     _ -> do
-      statusRows <- query database ("SELECT status,COUNT(*) " <> scope <> " GROUP BY status") filterParameters
-      let counts = [(status, fromIntegral count) | [SqlText status, SqlInteger count] <- statusRows]
-          matchedTotal = sum (map snd counts)
+      counts <- loadWebFilteredStatusCounts database queryScope queryFilter
+      let matchedTotal = sum (map snd counts)
           pNum = min requestedPage (max 1 ((matchedTotal + issueLimit - 1) `div` issueLimit))
-      rows <- query database
-        ("SELECT id,title,body,status,updated_at " <> scope <> " ORDER BY " <> statusOrderSql <>
-         ",updated_at DESC,id LIMIT " <> tshow issueLimit <> " OFFSET " <> tshow ((pNum - 1) * issueLimit))
-        filterParameters
+      rows <- loadWebFilteredIssues database queryScope queryFilter
+        (Just (issueLimit, (pNum - 1) * issueLimit))
       pure (rows, matchedTotal, pNum, counts, Nothing)
   let title = viewName issueView <> filterQualifier filters
       hidden = [("view", value) | Just value <- [viewParameter issueView]] <>
@@ -2257,19 +2288,13 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
         issuePagination issueView filters finalTotal finalPage
   pure (html status200 (page revision repositoryId title repos repo workspace (NavIssues issueView) content))
  where
-  rowMatchesTagExpr tagMap expr = \case
-    [SqlText iid, _, _, _, _] ->
-      matchesTagExpression (Set.fromList (Map.findWithDefault [] iid tagMap)) expr
-    _ -> False
+  rowMatchesTagExpr tagMap expr row =
+    matchesTagExpression (Set.fromList (Map.findWithDefault [] (wiId row) tagMap)) expr
   orderIssues SortByUpdated _ rows = rows
   orderIssues SortByImpact unblocks rows =
-    sortOn (\case
-      [SqlText iid, _, _, SqlText st, SqlText upd] ->
-        (Down (Map.findWithDefault 0 iid unblocks), statusRank st, Down upd, iid)
-      _ -> (Down 0, 99, Down "", "")) rows
+    sortOn (\row -> (Down (Map.findWithDefault 0 (wiId row) unblocks), statusRank (wiStatus row), Down (wiUpdatedAt row), wiId row)) rows
   countRowStatuses rows =
-    Map.toList $ Map.fromListWith (+)
-      [(st, 1 :: Int) | [_, _, _, SqlText st, _] <- rows]
+    Map.toList $ Map.fromListWith (+) [(wiStatus row, 1 :: Int) | row <- rows]
 
 quickFilterBar :: IssueView -> IssueFilters -> Text
 quickFilterBar view filters =
@@ -2342,31 +2367,20 @@ topPaginationInline view filters total current
   link number label = "<a href='" <> escape (base <> (if "?" `Text.isInfixOf` base then "&" else "?") <>
     "page=" <> tshow number) <> "'>" <> label <> "</a>"
 
-statusOrderSql :: Text
-statusOrderSql = "CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'ready' THEN 2 " <>
-  "WHEN 'backlog' THEN 3 WHEN 'done' THEN 4 WHEN 'cancelled' THEN 5 ELSE 6 END"
+toWebIssueScope :: IssueView -> WebIssueScope
+toWebIssueScope = \case
+  OpenIssues -> WebScopeOpen
+  CurrentIssues -> WebScopeCurrent
+  ArchivedIssues -> WebScopeArchived
+  StateIssues state archived -> WebScopeState state archived
 
-issueViewSql :: IssueView -> Text
-issueViewSql issueView = case issueView of
-  OpenIssues -> "archived_at IS NULL AND status NOT IN ('done','cancelled')"
-  CurrentIssues -> "archived_at IS NULL"
-  ArchivedIssues -> "archived_at IS NOT NULL"
-  StateIssues state archived -> "archived_at IS " <> (if archived then "NOT " else "") <>
-    "NULL AND status='" <> Text.replace "'" "''" state <> "'"
-
--- One predicate over `issues`, shared by the listing, its status counts and
--- the navigation counts, so every number on a filtered page agrees.
-issueFilterSql :: IssueFilters -> (Text, [SqlValue])
-issueFilterSql IssueFilters {..} =
-  ( "(? IS NULL OR EXISTS (SELECT 1 FROM issue_tags t WHERE t.issue_id=issues.id AND t.tag=?)) AND " <>
-    "(? IS NULL OR instr(lower(issues.id || ' ' || issues.title || ' ' || issues.body), ?) > 0 OR " <>
-    "EXISTS (SELECT 1 FROM issue_tags s WHERE s.issue_id=issues.id AND instr(lower(s.tag), ?) > 0))"
-  , [tag, tag, needle, needle, needle] )
- where
-  tag = maybe SqlNull SqlText filterTag
-  needle = case parseQueryTagExpression filterQuery of
-    Just _ -> SqlNull
-    Nothing -> maybe SqlNull (SqlText . Text.toLower) filterQuery
+toWebIssueFilter :: IssueFilters -> WebIssueFilterParams
+toWebIssueFilter IssueFilters {..} = WebIssueFilterParams
+  { wifTag = filterTag
+  , wifNeedle = case parseQueryTagExpression filterQuery of
+      Just _ -> Nothing
+      Nothing -> filterQuery
+  }
 
 requestFilters :: Request -> IssueFilters
 requestFilters request = IssueFilters (parameter "tag") (parameter "q") sortMode quickMode
@@ -2480,79 +2494,71 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
   revision <- pageRevision revisionRef (Just repositoryId)
   commentAction <- encodeBase64Url <$> randomBytes 16
   rejectAction <- encodeBase64Url <$> randomBytes 16
-  rows <- query database
-    "SELECT id,title,body,status,created_at,updated_at,creation_branch,creation_commit,creation_dirty,archived_at,removed_at,removal_reason,removal_actor,removal_agent_id,revision FROM issues WHERE id=?"
-    [SqlText identifier]
-  tags <- query database "SELECT tag FROM issue_tags WHERE issue_id=? ORDER BY tag"
-    [SqlText identifier]
-  comments <- query database
-    "SELECT id,body,actor,agent_id,created_at FROM issue_comments WHERE issue_id=? ORDER BY created_at,id"
-    [SqlText identifier]
-  outgoing <- query database
-    ("SELECT r.kind,r.target_id,COALESCE(i.title,''),COALESCE(i.status,'') FROM issue_relations r " <>
-     "LEFT JOIN issues i ON i.id=r.target_id WHERE r.source_id=? ORDER BY r.kind,r.target_id")
-    [SqlText identifier]
-  incoming <- query database
-    ("SELECT r.kind,r.source_id,COALESCE(i.title,''),COALESCE(i.status,'') FROM issue_relations r " <>
-     "LEFT JOIN issues i ON i.id=r.source_id WHERE r.target_id=? ORDER BY r.kind,r.source_id")
-    [SqlText identifier]
-  anchors <- query database
-    "SELECT path,snippet,predicate FROM issue_anchors WHERE issue_id=? ORDER BY path,snippet"
-    [SqlText identifier]
-  anchorStatuses <- traverse (\case
-    [SqlText p, SqlText s, SqlText predName] -> do
-      statusRes <- if predName == "absent"
-        then checkSourceAnchor repo p s
-        else pure AnchorSatisfied
-      pure (p, s, predName, statusRes)
-    _ -> pure ("", "", "", AnchorInvalid "invalid source-anchor projection")) anchors
+  maybeBundle <- loadWebIssueBundle database identifier
+  let tags = maybe [] wibTags maybeBundle
+      comments = maybe [] wibComments maybeBundle
+      outgoing = maybe [] wibOutgoing maybeBundle
+      incoming = maybe [] wibIncoming maybeBundle
+      anchors = maybe [] wibAnchors maybeBundle
+  anchorStatuses <- traverse (\WebIssueAnchor {..} -> do
+    statusRes <- if wiaAnchorPredicate == "absent"
+      then checkSourceAnchor repo wiaAnchorPath wiaAnchorSnippet
+      else pure AnchorSatisfied
+    pure (wiaAnchorPath, wiaAnchorSnippet, wiaAnchorPredicate, statusRes)) anchors
   let claims = filter ((== identifier) . leaseIssue) leases
       pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
       failingAnchorCount = length [() | (_, _, "absent", res) <- anchorStatuses, res /= AnchorSatisfied]
   workspace0 <- loadWorkspace database leases refs markdown noFilters
-  let commitTexts = case rows of
-        [[_, _, SqlText body, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
-          body : [cBody | [_, SqlText cBody, _, _, _] <- comments]
+  let commitTexts = case wibDetail <$> maybeBundle of
+        Just (WebIssueActive WebIssueActiveRecord {..}) ->
+          wiaBody : map wicBody comments
         _ -> []
   workspace <- withResolvedCommits repo workspace0 commitTexts
-  (backlinks, fileMentions, convMentions) <- case rows of
-    [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
-      (,,) <$> findBacklinks database "issue" issueId Nothing
-           <*> queryFileMentions repo "issue" issueId
-           <*> queryConversationMentions Nothing repositoryId "issue" issueId
+  (backlinks, fileMentions, convMentions) <- case wibDetail <$> maybeBundle of
+    Just (WebIssueActive WebIssueActiveRecord {..}) ->
+      (,,) <$> findBacklinks database "issue" wiaId Nothing
+           <*> queryFileMentions repo "issue" wiaId
+           <*> queryConversationMentions Nothing repositoryId "issue" wiaId
     _ -> pure ([], [], [])
-  unlinkedMentions <- case rows of
-    [[SqlText issueId, SqlText title, _, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] ->
+  unlinkedMentions <- case wibDetail <$> maybeBundle of
+    Just (WebIssueActive WebIssueActiveRecord {..}) ->
       let linkedIds = Set.fromList $
             [ case b of IssueBacklink iid _ _ _ _ _ _ -> iid; DocBacklink did _ _ _ _ _ -> did | b <- backlinks ] <>
-            [ tid | [_, SqlText tid, _, _] <- outgoing ] <>
-            [ sid | [_, SqlText sid, _, _] <- incoming ]
-      in queryUnlinkedMentions database repositoryId ("issue", issueId, title, Nothing, "/issue/" <> issueId) linkedIds
+            map wirOtherId outgoing <>
+            map wirOtherId incoming
+      in queryUnlinkedMentions database repositoryId ("issue", wiaId, wiaTitle, Nothing, "/issue/" <> wiaId) linkedIds
     _ -> pure []
   let reviewsEnabled = configReviewsEnabled (workspaceConfig workspace)
-  marginReviews <- case rows of
-    [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlNull, _, _, _, _]] | reviewsEnabled ->
-      loadMarginReviewsJson database ReviewTargetIssue issueId
+  marginReviews <- case wibDetail <$> maybeBundle of
+    Just (WebIssueActive WebIssueActiveRecord {..}) | reviewsEnabled ->
+      loadMarginReviewsJson database ReviewTargetIssue wiaId
     _ -> pure []
   let totalBacklinks = length backlinks + length fileMentions + length convMentions
       render status title = html status . page revision repositoryId title repos repo workspace NavRecord
-  pure $ case rows of
-    [[SqlText issueId, _, _, _, _, _, _, _, _, _, SqlText removedAt,
-      SqlText reason, SqlText actor, agentId, _]] ->
+  pure $ case wibDetail <$> maybeBundle of
+    Just (WebIssueRemoved WebIssueRemovedRecord {..}) ->
         render pageStatus "Removed issue" $
           breadcrumb "/" "Open work" <>
           "<header class='record-header'><div class='record-title'><p class='eyebrow'>Issue tombstone</p>" <>
           "<h1>Removed issue</h1></div><div class='record-status'><span class='status status-cancelled'>Removed</span></div>" <>
-          "<p class='record-meta'><code>" <> escape issueId <> "</code><span>Removed " <>
-          timeElement displayTimestamp removedAt <> " by " <> escape actor <>
-          (case agentId of SqlText value -> " (" <> escape value <> ")"; _ -> "") <> "</span></p></header>" <>
-          "<article class='markdown paper'><p>" <> escape reason <> "</p></article>" <>
+          "<p class='record-meta'><code>" <> escape wirId <> "</code><span>Removed " <>
+          timeElement displayTimestamp wirRemovedAt <> " by " <> escape wirActor <>
+          maybe "" (\value -> " (" <> escape value <> ")") wirAgentId <> "</span></p></header>" <>
+          "<article class='markdown paper'><p>" <> escape wirReason <> "</p></article>" <>
           maybe "" unsentResponse formFailure
-    [[SqlText issueId, SqlText title, SqlText body, SqlText status,
-      SqlText created, SqlText updated, branch, commit, dirty, archivedAt,
-      SqlNull, _, _, _, SqlText issueRevision]] ->
-        let archived = archivedAt /= SqlNull
+    Just (WebIssueActive WebIssueActiveRecord {..}) ->
+        let issueId = wiaId
+            title = wiaTitle
+            body = wiaBody
+            status = wiaStatus
+            created = wiaCreatedAt
+            updated = wiaUpdatedAt
+            branch = wiaBranch
+            commit = wiaCommit
+            dirty = wiaDirty
+            archived = wiaArchived
+            issueRevision = wiaRevision
             blockerCount = Map.findWithDefault 0 issueId (workspaceBlockerCounts workspace)
             whyHtml = if archived || status `elem` ["done", "cancelled"]
               then ""
@@ -2577,12 +2583,12 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
               else ""
             repoQuery = "?repo=" <> urlComponent repositoryId
             relOutEdges =
-              [ (tid, "issue", Text.take 8 tid, if Text.null ttitle then Text.take 8 tid else ttitle, kind, kind)
-              | [SqlText kind, SqlText tid, SqlText ttitle, _] <- outgoing
+              [ (wirOtherId, "issue", Text.take 8 wirOtherId, if Text.null wirOtherTitle then Text.take 8 wirOtherId else wirOtherTitle, wirRelKind, wirRelKind)
+              | WebIssueRelation {..} <- outgoing
               ]
             relInEdges =
-              [ (sid, "issue", Text.take 8 sid, if Text.null stitle then Text.take 8 sid else stitle, kind, "incoming " <> kind)
-              | [SqlText kind, SqlText sid, SqlText stitle, _] <- incoming
+              [ (wirOtherId, "issue", Text.take 8 wirOtherId, if Text.null wirOtherTitle then Text.take 8 wirOtherId else wirOtherTitle, wirRelKind, "incoming " <> wirRelKind)
+              | WebIssueRelation {..} <- incoming
               ]
             issueLocalGraph = localGraphJson repositoryId ("issue", issueId, title)
               (relOutEdges <> relInEdges <> backlinkGraphEdges backlinks fileMentions <> bodyOutboundGraphEdges workspace body)
@@ -2775,10 +2781,8 @@ decisionsPage repos csrfToken repo database leases refs markdown revisionRef rep
         (reportWaitingOnUser (workspaceHealthReport workspace0))
       totalBlocked = summaryIssuesWaitingOnUser (reportSummary (workspaceHealthReport workspace0))
       autoExpand = length waiting <= 3
-  bodyRows <- query database "SELECT id,body,status,updated_at FROM issues WHERE removed_at IS NULL" []
-  let issueInfo = Map.fromList
-        [(iid, (body, st, upd)) | [SqlText iid, SqlText body, SqlText st, SqlText upd] <- bodyRows]
-      decisionBodies =
+  issueInfo <- loadWebDecisionIssueBodies database
+  let decisionBodies =
         [ body
         | WaitingOnUser {..} <- waiting
         , Just (body, _, _) <- [Map.lookup waitingDecisionId issueInfo]
@@ -3099,10 +3103,10 @@ whyPanel workspace WhyReport {..}
     in "<li><a href='/issue/" <> escape whyDepId <> "'>" <> statusHtml <> "<span>" <> escape titleText <>
        "</span></a>" <> claimHtml <> waitingNote <> "</li>"
 
-editableTagRow :: Text -> Bool -> [Text] -> [[SqlValue]] -> Text
-editableTagRow csrf archived allTags rows =
+editableTagRow :: Text -> Bool -> [Text] -> [Text] -> Text
+editableTagRow csrf archived allTags tags =
   "<div class='tag-row record-tags'>" <>
-  foldMap renderTag rows <>
+  foldMap renderTag tags <>
   (if archived then "" else
     "<details class='tag-add-disclosure' data-live-key='tag-add-disclosure'><summary>+ Tag</summary>" <>
     "<form method='post' class='inline-tag-add' data-live-key='tag-add-form'>" <>
@@ -3113,7 +3117,7 @@ editableTagRow csrf archived allTags rows =
     tagDatalist allTags) <>
   "</div>"
  where
-  renderTag [SqlText tag]
+  renderTag tag
     | archived = tagPill tag
     | otherwise =
         "<span class='tag-pill-group'>" <> tagPill tag <>
@@ -3121,7 +3125,6 @@ editableTagRow csrf archived allTags rows =
         hiddenField "action" "tag_remove" <> hiddenField "tag" tag <>
         "<button type='submit' class='tag-remove-btn' title='Remove tag " <> escape tag <>
         "' aria-label='Remove tag " <> escape tag <> "'>×</button></form></span>"
-  renderTag _ = ""
 
 triageSection :: Text -> Text -> Text -> Text -> Bool -> Bool -> Int -> Maybe FormFailure -> Text
 triageSection csrf title body status archived claimed failingAnchors failure
@@ -3207,33 +3210,31 @@ documentToc headings
 documentPage :: [WatchedRepo] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
 documentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId identifier = do
   revision <- pageRevision revisionRef (Just repositoryId)
-  rows <- query database
-    "SELECT id,path,COALESCE(title,''),content,updated_at,revision FROM documents WHERE id=?"
-    [SqlText identifier]
+  maybeDoc <- loadWebDocById database identifier
   workspace0 <- loadWorkspace database leases refs markdown noFilters
-  let docTexts = [content | [_, _, _, SqlText content, _, _] <- rows]
+  let docTexts = maybe [] (pure . wdContent) maybeDoc
   workspace <- withResolvedCommits repo workspace0 docTexts
-  (backlinks, fileMentions, convMentions) <- case rows of
-    [[SqlText docId, SqlText path, _, _, _, _]] ->
-      (,,) <$> findBacklinks database "doc" docId (Just path)
-           <*> queryFileMentions repo "doc" docId
-           <*> queryConversationMentions Nothing repositoryId "doc" docId
-    _ -> pure ([], [], [])
-  unlinkedMentions <- case rows of
-    [[SqlText docId, SqlText path, SqlText title, _, _, _]] ->
-      let displayTitle = if Text.null title then lastPathPart path else title
+  (backlinks, fileMentions, convMentions) <- case maybeDoc of
+    Just WebDocRecord {..} ->
+      (,,) <$> findBacklinks database "doc" wdId (Just wdPath)
+           <*> queryFileMentions repo "doc" wdId
+           <*> queryConversationMentions Nothing repositoryId "doc" wdId
+    Nothing -> pure ([], [], [])
+  unlinkedMentions <- case maybeDoc of
+    Just WebDocRecord {..} ->
+      let displayTitle = if Text.null wdTitle then lastPathPart wdPath else wdTitle
           linkedIds = Set.fromList
             [ case b of IssueBacklink iid _ _ _ _ _ _ -> iid; DocBacklink did _ _ _ _ _ -> did | b <- backlinks ]
-      in queryUnlinkedMentions database repositoryId ("doc", docId, displayTitle, Just path, path) linkedIds
-    _ -> pure []
+      in queryUnlinkedMentions database repositoryId ("doc", wdId, displayTitle, Just wdPath, wdPath) linkedIds
+    Nothing -> pure []
   let reviewsEnabled = configReviewsEnabled (workspaceConfig workspace)
-  marginReviews <- case rows of
-    [[SqlText docId, _, _, _, _, _]] | reviewsEnabled ->
-      loadMarginReviewsJson database ReviewTargetDoc docId
+  marginReviews <- case maybeDoc of
+    Just WebDocRecord {..} | reviewsEnabled ->
+      loadMarginReviewsJson database ReviewTargetDoc wdId
     _ -> pure []
   let render status title = html status . page revision repositoryId title repos repo workspace NavDocuments
-  pure $ case rows of
-    [[SqlText docId, SqlText path, SqlText title, SqlText content, SqlText updated, SqlText docRevision]] ->
+  pure $ case maybeDoc of
+    Just WebDocRecord {wdId = docId, wdPath = path, wdTitle = title, wdContent = content, wdUpdatedAt = updated, wdRevision = docRevision} ->
       let displayTitle = if Text.null title then lastPathPart path else title
           cleanedContent = stripDuplicateLeadingHeading displayTitle content
           tocHtml = documentToc (extractMarkdownHeadings 1 cleanedContent)
@@ -3427,10 +3428,10 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
                 let exactDoc = Map.lookup ("gremlin:/" <> path) (workspaceDocPaths workspace0)
                     targetBase = Text.toCaseFold (lastPathPart path)
                     sameNameDocs =
-                      [ (docId, docPath, if Text.null docTitle then lastPathPart docPath else docTitle)
-                      | [SqlText docId, SqlText docPath, SqlText docTitle] <- workspaceDocuments workspace0
-                      , Text.toCaseFold (lastPathPart docPath) == targetBase
-                      , docPath /= ("gremlin:/" <> path)
+                      [ (wdsId, wdsPath, if Text.null wdsTitle then lastPathPart wdsPath else wdsTitle)
+                      | WebDocSummary {..} <- workspaceDocuments workspace0
+                      , Text.toCaseFold (lastPathPart wdsPath) == targetBase
+                      , wdsPath /= ("gremlin:/" <> path)
                       ]
                     sameNameRepo =
                       [ repoPath
@@ -3674,11 +3675,10 @@ documentsPage repos repo database leases refs markdown revisionRef repositoryId 
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace database leases refs markdown noFilters
   let needle = filterQuery (requestFilters request)
-      matches row = case (needle, row) of
-        (Nothing, _) -> True
-        (Just value, [_, SqlText path, SqlText documentTitle]) ->
-          Text.toLower value `Text.isInfixOf` Text.toLower (path <> " " <> documentTitle)
-        _ -> False
+      matches doc = case needle of
+        Nothing -> True
+        Just value ->
+          Text.toLower value `Text.isInfixOf` Text.toLower (wdsPath doc <> " " <> wdsTitle doc)
       memory = filter matches (workspaceDocuments workspace)
       files = filter matches (repositoryMarkdownRows (workspaceRepositoryMarkdown workspace))
       total = length memory + length files
@@ -3715,9 +3715,9 @@ notFoundPage repos repo database leases refs markdown revisionRef repositoryId =
     breadcrumb "/" "Open work" <> emptyState False "Page not found" "This address is not part of the Gremlin workspace."
 
 data Workspace = Workspace
-  { workspaceDocuments :: ![[SqlValue]]
+  { workspaceDocuments :: ![WebDocSummary]
   , workspaceRepositoryMarkdown :: ![Text]
-  , workspaceTagCounts :: ![[SqlValue]]
+  , workspaceTagCounts :: ![(Text, Int)]
   , workspaceClaims :: ![Lease]
   , workspaceIssueTitles :: !(Map.Map Text Text)
   , workspaceRefPrefixes :: !(Map.Map Text RefTarget)
@@ -3741,13 +3741,7 @@ data Workspace = Workspace
 -- Navigation counts honor the dashboard's filters so they match its listing.
 loadWorkspace :: Database -> [Lease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
 loadWorkspace database leases refs repositoryMarkdown filters = do
-  documents <- query database
-    "SELECT id,path,COALESCE(title,'') FROM documents ORDER BY path" []
-  tagCounts <- query database
-    "SELECT t.tag,COUNT(*) FROM issue_tags t JOIN issues i ON i.id=t.issue_id WHERE i.removed_at IS NULL AND i.archived_at IS NULL AND i.status NOT IN ('done','cancelled') GROUP BY t.tag ORDER BY COUNT(*) DESC,t.tag" []
-  allTagRows <- query database "SELECT DISTINCT tag FROM issue_tags ORDER BY tag" []
-  activeIssueRows <- query database "SELECT id,title FROM issues WHERE removed_at IS NULL" []
-  commentCountRows <- query database "SELECT issue_id,COUNT(*) FROM issue_comments GROUP BY issue_id" []
+  WebWorkspaceBase {..} <- loadWebWorkspaceBase database
   cfg <- loadRepoConfig database
   let totalLeaseRefs = length (filter (("refs/gremlin/leases/" `Text.isPrefixOf`) . fst) refs)
   graph <- loadHealthGraphWithLeases database leases totalLeaseRefs
@@ -3764,26 +3758,23 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
         , let count = length (filter (not . isDoneDep) (healthIssueDependsOn issue))
         , count > 0
         ]
-      commentCounts = Map.fromList
-        [(iid, fromIntegral count) | [SqlText iid, SqlInteger count] <- commentCountRows]
-      issueTitles = Map.fromList [(identifier, title) | [SqlText identifier, SqlText title] <- activeIssueRows]
+      issueTitles = Map.fromList wwbActiveIssues
       issueBuckets =
         [ (Text.toLower (Text.take 8 identifier), [IssueRef identifier title])
-        | [SqlText identifier, SqlText title] <- activeIssueRows, Text.length identifier >= 8
+        | (identifier, title) <- wwbActiveIssues, Text.length identifier >= 8
         ]
       docBuckets =
-        [ (Text.toLower (Text.take 8 identifier), [DocRef identifier displayTitle path])
-        | [SqlText identifier, SqlText path, SqlText title] <- documents
-        , Text.length identifier >= 8
-        , let displayTitle = if Text.null title then lastPathPart path else title
+        [ (Text.toLower (Text.take 8 wdsId), [DocRef wdsId displayTitle wdsPath])
+        | WebDocSummary {..} <- wwbDocuments
+        , Text.length wdsId >= 8
+        , let displayTitle = if Text.null wdsTitle then lastPathPart wdsPath else wdsTitle
         ]
       prefixBuckets = Map.fromListWith (<>) (issueBuckets <> docBuckets)
       refPrefixes = Map.mapMaybe (\case [single] -> Just single; _ -> Nothing) prefixBuckets
       docPaths = Map.fromList
-        [ (path, (identifier, if Text.null title then lastPathPart path else title))
-        | [SqlText identifier, SqlText path, SqlText title] <- documents
+        [ (wdsPath, (wdsId, if Text.null wdsTitle then lastPathPart wdsPath else wdsTitle))
+        | WebDocSummary {..} <- wwbDocuments
         ]
-      allTags = [tag | [SqlText tag] <- allTagRows]
       claims = filter ((`Map.member` issueTitles) . leaseIssue) leases
       claimedSet = Set.fromList (map leaseIssue claims)
       matchesQuick iid = case filterQuick filters of
@@ -3791,7 +3782,7 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
         Just "unclaimed" -> not (Set.member iid claimedSet)
         Just "blocking" -> Map.findWithDefault 0 iid unblocks > 0
         _ -> True
-      (filterSql, filterParameters) = issueFilterSql filters
+      queryFilter = toWebIssueFilter filters
   (openCount, totalCount, archivedCount, backlogCount) <- case parseQueryTagExpression (filterQuery filters) of
     Just (Left _) -> pure (0, 0, 0, 0)
     Just (Right expr) -> do
@@ -3810,36 +3801,27 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
       pure (openC, totalC, archC, backC)
     Nothing -> case filterQuick filters of
       Just _ -> do
-        rows <- query database
-          ("SELECT id,status,archived_at FROM issues WHERE removed_at IS NULL AND " <> filterSql) filterParameters
-        let matched = [(st, arch /= SqlNull) | [SqlText iid, SqlText st, arch] <- rows, matchesQuick iid]
+        rows <- loadWebIssueStatusFlags database queryFilter
+        let matched = [(st, arch) | (iid, st, arch) <- rows, matchesQuick iid]
             openC = length [() | (st, arch) <- matched, not arch, st `notElem` ["done", "cancelled"]]
             totalC = length [() | (_, arch) <- matched, not arch]
             archC = length [() | (_, arch) <- matched, arch]
             backC = length [() | (st, arch) <- matched, not arch, st == "backlog"]
         pure (openC, totalC, archC, backC)
       Nothing -> do
-        counts <- query database
-          ("SELECT SUM(CASE WHEN archived_at IS NULL AND status NOT IN ('done','cancelled') THEN 1 ELSE 0 END)," <>
-           "SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END)," <>
-           "SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END)," <>
-           "SUM(CASE WHEN archived_at IS NULL AND status='backlog' THEN 1 ELSE 0 END) FROM issues WHERE removed_at IS NULL AND " <>
-           filterSql) filterParameters
-        pure $ case counts of
-          [[openValue, totalValue, archivedValue, backlogValue]] ->
-            (sqlCount openValue, sqlCount totalValue, sqlCount archivedValue, sqlCount backlogValue)
-          _ -> (0, 0, 0, 0)
+        WebIssueCountSummary {..} <- loadWebIssueCounts database queryFilter
+        pure (wcsOpen, wcsTotal, wcsArchived, wcsBacklog)
   pure Workspace
-    { workspaceDocuments = documents
+    { workspaceDocuments = wwbDocuments
     , workspaceRepositoryMarkdown = repositoryMarkdown
-    , workspaceTagCounts = tagCounts
+    , workspaceTagCounts = wwbTagCounts
     , workspaceClaims = claims
     , workspaceIssueTitles = issueTitles
     , workspaceRefPrefixes = refPrefixes
     , workspaceDocPaths = docPaths
     , workspaceLocalMarkdown = Set.empty
     , workspaceCommits = Map.empty
-    , workspaceAllTags = allTags
+    , workspaceAllTags = wwbAllTags
     , workspaceFilters = filters
     , workspaceOpenIssues = openCount
     , workspaceTotalIssues = totalCount
@@ -3850,11 +3832,8 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
     , workspaceHealthReport = report
     , workspaceUnblocks = unblocks
     , workspaceBlockerCounts = blockerCounts
-    , workspaceCommentCounts = commentCounts
+    , workspaceCommentCounts = wwbCommentCounts
     }
- where
-  sqlCount (SqlInteger value) = fromIntegral value
-  sqlCount _ = 0
 
 repositoryMarkdownFiles :: Repository -> IO [Text]
 repositoryMarkdownFiles repo = do
@@ -4074,31 +4053,27 @@ readGitMarkdownBlob repo refSpec normPath = do
 previewEndpoint :: Repository -> Database -> [Lease] -> [Text] -> Maybe Text -> Maybe Text -> IO Response
 previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKind, mfilter (not . Text.null) (Text.strip <$> maybeId)) of
   (Just "issue", Just ident) -> do
-    rows <- query database
-      "SELECT id,title,body,status,updated_at,archived_at,removed_at FROM issues WHERE id=? LIMIT 1"
-      [SqlText ident]
-    case rows of
-      [[SqlText iid, SqlText title, SqlText body, SqlText st, SqlText updated, archivedAt, SqlNull]] -> do
-        tagRows <- query database "SELECT tag FROM issue_tags WHERE issue_id=? ORDER BY tag" [SqlText iid]
-        let tags = [t | [SqlText t] <- tagRows]
-            issueClaims = [leaseAgentId l | l <- leases, leaseIssue l == iid]
-            excerpt = summarize (markdownPlainText body)
-        pure $ jsonResponse status200 $ object
+    maybePreview <- loadWebIssuePreview database ident
+    pure $ case maybePreview of
+      Just (WebIssuePreviewLive WebIssuePreviewActive {..}) ->
+        let issueClaims = [leaseAgentId l | l <- leases, leaseIssue l == wipaId]
+            excerpt = summarize (markdownPlainText wipaBody)
+        in jsonResponse status200 $ object
           [ "kind" .= ("issue" :: Text)
-          , "id" .= iid
-          , "short_id" .= Text.take 8 iid
-          , "title" .= title
-          , "status" .= st
-          , "status_label" .= statusLabel st
-          , "status_class" .= statusClass st
-          , "archived" .= (archivedAt /= SqlNull)
-          , "tags" .= tags
+          , "id" .= wipaId
+          , "short_id" .= Text.take 8 wipaId
+          , "title" .= wipaTitle
+          , "status" .= wipaStatus
+          , "status_label" .= statusLabel wipaStatus
+          , "status_class" .= statusClass wipaStatus
+          , "archived" .= wipaArchived
+          , "tags" .= wipaTags
           , "claims" .= issueClaims
           , "excerpt" .= excerpt
-          , "updated_at" .= displayTimestamp updated
+          , "updated_at" .= displayTimestamp wipaUpdatedAt
           ]
-      [[SqlText iid, _, _, _, _, _, SqlText removedAt]] ->
-        pure $ jsonResponse status200 $ object
+      Just (WebIssuePreviewGone iid removedAt) ->
+        jsonResponse status200 $ object
           [ "kind" .= ("issue" :: Text)
           , "id" .= iid
           , "short_id" .= Text.take 8 iid
@@ -4112,26 +4087,24 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
           , "excerpt" .= ("Removed " <> displayTimestamp removedAt)
           , "updated_at" .= displayTimestamp removedAt
           ]
-      _ -> pure (jsonResponse status404 (object ["error" .= ("not_found" :: Text)]))
+      Nothing -> jsonResponse status404 (object ["error" .= ("not_found" :: Text)])
 
   (Just "doc", Just ident) -> do
-    rows <- query database
-      "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE id=? LIMIT 1"
-      [SqlText ident]
-    case rows of
-      [[SqlText did, SqlText path, SqlText title, SqlText content, SqlText updated]] -> do
-        let displayTitle = if Text.null title then lastPathPart path else title
-            excerpt = summarize (markdownPlainText (stripDuplicateLeadingHeading displayTitle content))
-        pure $ jsonResponse status200 $ object
+    maybeDoc <- loadWebDocById database ident
+    pure $ case maybeDoc of
+      Just WebDocRecord {..} ->
+        let displayTitle = if Text.null wdTitle then lastPathPart wdPath else wdTitle
+            excerpt = summarize (markdownPlainText (stripDuplicateLeadingHeading displayTitle wdContent))
+        in jsonResponse status200 $ object
           [ "kind" .= ("doc" :: Text)
-          , "id" .= did
-          , "short_id" .= Text.take 8 did
+          , "id" .= wdId
+          , "short_id" .= Text.take 8 wdId
           , "title" .= displayTitle
-          , "path" .= path
+          , "path" .= wdPath
           , "excerpt" .= excerpt
-          , "updated_at" .= displayTimestamp updated
+          , "updated_at" .= displayTimestamp wdUpdatedAt
           ]
-      _ -> pure (jsonResponse status404 (object ["error" .= ("not_found" :: Text)]))
+      Nothing -> jsonResponse status404 (object ["error" .= ("not_found" :: Text)])
 
   (Just "commit", Just rawSha) -> do
     let sha = Text.toLower rawSha
@@ -4189,23 +4162,21 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
                 , "excerpt" .= msg
                 ]
         else do
-          docRows <- query database
-            "SELECT id,path,COALESCE(title,''),content,updated_at FROM documents WHERE path=? LIMIT 1"
-            [SqlText ("gremlin:/" <> normPath)]
-          case docRows of
-            [[SqlText did, SqlText dpath, SqlText title, SqlText content, SqlText updated]] -> do
-              let displayTitle = if Text.null title then lastPathPart dpath else title
-                  excerpt = summarize (markdownPlainText (stripDuplicateLeadingHeading displayTitle content))
-              pure $ jsonResponse status200 $ object
+          maybeDoc <- loadWebDocByPath database ("gremlin:/" <> normPath)
+          pure $ case maybeDoc of
+            Just WebDocRecord {..} ->
+              let displayTitle = if Text.null wdTitle then lastPathPart wdPath else wdTitle
+                  excerpt = summarize (markdownPlainText (stripDuplicateLeadingHeading displayTitle wdContent))
+              in jsonResponse status200 $ object
                 [ "kind" .= ("doc" :: Text)
-                , "id" .= did
-                , "short_id" .= Text.take 8 did
+                , "id" .= wdId
+                , "short_id" .= Text.take 8 wdId
                 , "title" .= displayTitle
-                , "path" .= dpath
+                , "path" .= wdPath
                 , "excerpt" .= excerpt
-                , "updated_at" .= displayTimestamp updated
+                , "updated_at" .= displayTimestamp wdUpdatedAt
                 ]
-            _ -> pure $ jsonResponse status200 $ object
+            Nothing -> jsonResponse status200 $ object
               [ "kind" .= ("file" :: Text)
               , "id" .= normPath
               , "title" .= lastPathPart normPath
@@ -4217,20 +4188,8 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
     _ -> pure (jsonResponse status404 (object ["error" .= ("not_found" :: Text)]))
 
   (Just "tag", Just tagName) -> do
-    countRows <- query database
-      ("SELECT SUM(CASE WHEN i.archived_at IS NULL AND i.status NOT IN ('done','cancelled') THEN 1 ELSE 0 END)," <>
-       "COUNT(*) FROM issue_tags t JOIN issues i ON i.id=t.issue_id WHERE i.removed_at IS NULL AND t.tag=?")
-      [SqlText tagName]
-    sampleRows <- query database
-      ("SELECT i.id,i.title,i.status FROM issue_tags t JOIN issues i ON i.id=t.issue_id " <>
-       "WHERE i.removed_at IS NULL AND i.archived_at IS NULL AND t.tag=? " <>
-       "ORDER BY CASE WHEN i.status IN ('done','cancelled') THEN 1 ELSE 0 END, " <> statusOrderSql <> ", i.updated_at DESC LIMIT 4")
-      [SqlText tagName]
-    let (openCount, totalCount) = case countRows of
-          [[SqlInteger o, SqlInteger tot]] -> (o, tot)
-          [[SqlNull, SqlInteger tot]] -> (0, tot)
-          _ -> (0, 0)
-        issuesJson =
+    WebTagPreview {..} <- loadWebTagPreview database tagName
+    let issuesJson =
           [ object
               [ "id" .= iid
               , "short_id" .= Text.take 8 iid
@@ -4239,14 +4198,14 @@ previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKin
               , "status_label" .= statusLabel st
               , "status_class" .= statusClass st
               ]
-          | [SqlText iid, SqlText title, SqlText st] <- sampleRows
+          | (iid, title, st) <- wtpSampleIssues
           ]
     pure $ jsonResponse status200 $ object
       [ "kind" .= ("tag" :: Text)
       , "id" .= tagName
       , "title" .= tagName
-      , "open_count" .= openCount
-      , "total_count" .= totalCount
+      , "open_count" .= wtpOpenCount
+      , "total_count" .= wtpTotalCount
       , "issues" .= issuesJson
       ]
 
@@ -4297,100 +4256,46 @@ findBacklinks database targetKind targetId maybeDocPath = do
         [ escapeFts shortId <> "*" | hasShortId ] <>
         [ escapeFts bp | Just bp <- [bareDocPath] ]
       ftsQuery = Text.intercalate " OR " ftsTerms
-      excludeIssueId = if targetKind == "issue" then targetId else ""
-      excludeDocId = if targetKind == "doc" then targetId else ""
   if null ftsTerms
     then pure []
     else do
-      -- 1. Candidate issue bodies (via FTS5 search_index with INSTR fallback)
-      issueBodyRows <- do
-        res <- tryDatabaseOrIO $ query database
-          ("SELECT i.id,i.title,i.status,i.archived_at,i.body,i.updated_at " <>
-           "FROM search_index s JOIN issues i ON i.id=s.entity_id " <>
-           "WHERE s.entity_type='issue' AND search_index MATCH ? AND i.removed_at IS NULL AND i.id<>? LIMIT 80")
-          [SqlText ftsQuery, SqlText excludeIssueId]
-        case res of
-          Right rs -> pure rs
-          Left _ -> query database
-            ("SELECT id,title,status,archived_at,body,updated_at FROM issues " <>
-             "WHERE removed_at IS NULL AND id<>? AND (INSTR(lower(body),?)>0 OR (?<>'' AND INSTR(body,?)>0)) LIMIT 80")
-            [SqlText excludeIssueId, SqlText shortId, SqlText (fromMaybe "" bareDocPath), SqlText (fromMaybe "" bareDocPath)]
-
-      -- 1b. For commits, also include issues whose creation_commit matches this commit
-      creationCommitRows <- if targetKind == "commit"
-        then query database
-          "SELECT id,title,status,archived_at,updated_at FROM issues WHERE removed_at IS NULL AND lower(creation_commit)=? LIMIT 40"
-          [SqlText lowerTarget]
-        else pure []
-
-      -- 2. Candidate issue comments (issue_comments is not in search_index)
-      commentRows <- query database
-        ("SELECT c.issue_id,i.title,i.status,i.archived_at,c.body,c.created_at " <>
-         "FROM issue_comments c JOIN issues i ON i.id=c.issue_id " <>
-         "WHERE i.removed_at IS NULL AND c.issue_id<>? AND " <>
-         "(INSTR(lower(c.body),?)>0 OR (?<>'' AND INSTR(c.body,?)>0)) " <>
-         "ORDER BY c.created_at DESC LIMIT 120")
-        [SqlText excludeIssueId, SqlText shortId, SqlText (fromMaybe "" bareDocPath), SqlText (fromMaybe "" bareDocPath)]
-
+      WebBacklinkCandidates {..} <- loadWebBacklinkCandidates database targetKind targetId maybeDocPath bareDocPath shortId ftsQuery
       let bodyHits = Map.fromList
-            [ (iid, (title, st, arch /= SqlNull, True, 0 :: Int, False, snippet, upd))
-            | [SqlText iid, SqlText title, SqlText st, arch, SqlText body, SqlText upd] <- issueBodyRows
-            , Just snippet <- [extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath body]
+            [ (wbiId, (wbiTitle, wbiStatus, wbiArchived, True, 0 :: Int, False, snippet, wbiUpdatedAt))
+            | WebBacklinkIssueRow {..} <- wbkIssues
+            , Just snippet <- [extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath wbiBody]
             ]
-          mergeComment acc [SqlText iid, SqlText title, SqlText st, arch, SqlText cBody, SqlText created] =
-            case extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath cBody of
+          mergeComment acc WebBacklinkCommentRow {..} =
+            case extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath wbcmBody of
               Nothing -> acc
               Just snippet ->
                 let combine (t, s, a, hasB, cCnt, hasC, existingSnip, prevTime) =
                       let bestSnip = if Text.null existingSnip then snippet else existingSnip
-                          bestTime = max prevTime created
+                          bestTime = max prevTime wbcmCreatedAt
                       in (t, s, a, hasB, cCnt + 1, hasC, bestSnip, bestTime)
-                    initial = (title, st, arch /= SqlNull, False, 1, False, snippet, created)
-                in Map.insertWith (\_ old -> combine old) iid initial acc
-          mergeComment acc _ = acc
-          mergeCreation acc [SqlText iid, SqlText title, SqlText st, arch, SqlText upd] =
+                    initial = (wbcmTitle, wbcmStatus, wbcmArchived, False, 1, False, snippet, wbcmCreatedAt)
+                in Map.insertWith (\_ old -> combine old) wbcmIssueId initial acc
+          mergeCreation acc WebBacklinkCreationRow {..} =
             let combine (t, s, a, hasB, cCnt, _, existingSnip, prevTime) =
-                  (t, s, a, hasB, cCnt, True, existingSnip, max prevTime upd)
-                initial = (title, st, arch /= SqlNull, False, 0, True, "", upd)
-            in Map.insertWith (\_ old -> combine old) iid initial acc
-          mergeCreation acc _ = acc
-          mergedIssues = foldl' mergeCreation (foldl' mergeComment bodyHits commentRows) creationCommitRows
+                  (t, s, a, hasB, cCnt, True, existingSnip, max prevTime wbcUpdatedAt)
+                initial = (wbcTitle, wbcStatus, wbcArchived, False, 0, True, "", wbcUpdatedAt)
+            in Map.insertWith (\_ old -> combine old) wbcId initial acc
+          mergedIssues = foldl' mergeCreation (foldl' mergeComment bodyHits wbkComments) wbkCreation
           issueBacklinks =
             [ IssueBacklink iid title st archived (IssueBacklinkOrigin hasB cCnt hasC) snip upd
             | (iid, (title, st, archived, hasB, cCnt, hasC, snip, upd)) <- Map.toList mergedIssues
             ]
 
-      -- 3. Candidate documents (FTS5 + explicit references_index)
-      docBodyRows <- do
-        res <- tryDatabaseOrIO $ query database
-          ("SELECT d.id,d.path,COALESCE(d.title,''),d.content,d.updated_at " <>
-           "FROM search_index s JOIN documents d ON d.id=s.entity_id " <>
-           "WHERE s.entity_type='doc' AND search_index MATCH ? AND d.id<>? LIMIT 80")
-          [SqlText ftsQuery, SqlText excludeDocId]
-        case res of
-          Right rs -> pure rs
-          Left _ -> query database
-            ("SELECT id,path,COALESCE(title,''),content,updated_at FROM documents " <>
-             "WHERE id<>? AND (INSTR(lower(content),?)>0 OR (?<>'' AND INSTR(content,?)>0)) LIMIT 80")
-            [SqlText excludeDocId, SqlText shortId, SqlText (fromMaybe "" bareDocPath), SqlText (fromMaybe "" bareDocPath)]
-
-      refDocRows <- query database
-        ("SELECT d.id,d.path,COALESCE(d.title,''),d.updated_at,r.kind " <>
-         "FROM references_index r JOIN documents d ON d.id=r.source_id " <>
-         "WHERE r.source_type='doc' AND d.id<>? AND (r.target=? OR (?<>'' AND r.target=?)) LIMIT 40")
-        [SqlText excludeDocId, SqlText targetId, SqlText (fromMaybe "" maybeDocPath), SqlText (fromMaybe "" maybeDocPath)]
-
-      let docHits0 = Map.fromList
-            [ (did, DocBacklink did path (if Text.null title then lastPathPart path else title) "document" snippet upd)
-            | [SqlText did, SqlText path, SqlText title, SqlText content, SqlText upd] <- docBodyRows
-            , Just snippet <- [extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath content]
+          docHits0 = Map.fromList
+            [ (wbdId, DocBacklink wbdId wbdPath (if Text.null wbdTitle then lastPathPart wbdPath else wbdTitle) "document" snippet wbdUpdatedAt)
+            | WebBacklinkDocRow {..} <- wbkDocs
+            , Just snippet <- [extractMentionSnippet minHexLen maxHexLen lowerTarget maybeDocPath wbdContent]
             ]
-          addRefDoc acc [SqlText did, SqlText path, SqlText title, SqlText upd, SqlText kind] =
-            Map.insertWith (\_ existing -> existing) did
-              (DocBacklink did path (if Text.null title then lastPathPart path else title) ("linked (" <> kind <> ")") "" upd)
+          addRefDoc acc WebBacklinkRefDocRow {..} =
+            Map.insertWith (\_ existing -> existing) wbrId
+              (DocBacklink wbrId wbrPath (if Text.null wbrTitle then lastPathPart wbrPath else wbrTitle) ("linked (" <> wbrKind <> ")") "" wbrUpdatedAt)
               acc
-          addRefDoc acc _ = acc
-          docBacklinks = Map.elems (foldl' addRefDoc docHits0 refDocRows)
+          docBacklinks = Map.elems (foldl' addRefDoc docHits0 wbkRefDocs)
 
       let issueRank (IssueBacklink _ _ st arch _ _ upd) =
             let activeBucket :: Int
@@ -4783,11 +4688,8 @@ searchWorkspaceResults repo database markdown rawQuery = do
       terms = filter (not . Text.null) (Text.words q)
   if Text.null q
     then do
-      recentIssues <- query database
-        ("SELECT id,title,status FROM issues WHERE removed_at IS NULL AND archived_at IS NULL " <>
-         "AND status NOT IN ('done','cancelled') ORDER BY updated_at DESC LIMIT 5") []
-      recentDocs <- query database
-        "SELECT id,path,COALESCE(title,'') FROM documents ORDER BY updated_at DESC LIMIT 4" []
+      recentIssues <- loadWebRecentIssues database 5
+      recentDocs <- loadWebRecentDocs database 4
       let issueResults =
             [ object
                 [ "kind" .= ("issue" :: Text)
@@ -4799,18 +4701,18 @@ searchWorkspaceResults repo database markdown rawQuery = do
                 , "status_class" .= statusClass st
                 , "href" .= ("/issue/" <> urlComponent iid)
                 ]
-            | [SqlText iid, SqlText title, SqlText st] <- recentIssues
+            | (iid, title, st) <- recentIssues
             ]
           docResults =
             [ object
                 [ "kind" .= ("doc" :: Text)
-                , "id" .= did
-                , "short_id" .= Text.take 8 did
-                , "title" .= (if Text.null title then lastPathPart path else title)
-                , "subtitle" .= path
-                , "href" .= ("/doc/" <> urlComponent did)
+                , "id" .= wdsId
+                , "short_id" .= Text.take 8 wdsId
+                , "title" .= (if Text.null wdsTitle then lastPathPart wdsPath else wdsTitle)
+                , "subtitle" .= wdsPath
+                , "href" .= ("/doc/" <> urlComponent wdsId)
                 ]
-            | [SqlText did, SqlText path, SqlText title] <- recentDocs
+            | WebDocSummary {..} <- recentDocs
             ]
           fileResults =
             [ object
@@ -4849,76 +4751,49 @@ searchWorkspaceResults repo database markdown rawQuery = do
           prefixPat = escapeLike qLower <> "%"
 
       -- 2. Issues (ID prefix + FTS5 + title substring)
-      idIssueRows <- query database
-        ("SELECT id,title,status,archived_at,updated_at FROM issues " <>
-         "WHERE removed_at IS NULL AND lower(id) LIKE ? ESCAPE '\\' LIMIT 6")
-        [SqlText prefixPat]
-      ftsIssueRows <- do
-        res <- tryDatabaseOrIO $ query database
-          ("SELECT i.id,i.title,i.status,i.archived_at,i.updated_at " <>
-           "FROM search_index s JOIN issues i ON i.id=s.entity_id " <>
-           "WHERE s.entity_type='issue' AND search_index MATCH ? AND i.removed_at IS NULL " <>
-           "ORDER BY rank LIMIT 12")
-          [SqlText ftsQuery]
-        pure (either (const []) id res)
-      likeIssueRows <- query database
-        ("SELECT id,title,status,archived_at,updated_at FROM issues " <>
-         "WHERE removed_at IS NULL AND lower(title) LIKE ? ESCAPE '\\' " <>
-         "ORDER BY updated_at DESC LIMIT 10")
-        [SqlText likePat]
+      (idIssueRows, likeIssueRows, ftsIssueRows) <-
+        loadWebSearchIssueCandidates database prefixPat likePat ftsQuery
 
       let dedupIssues = Map.elems $ Map.fromListWith (\_ old -> old)
-            [ (iid, (rankBoost, iid, title, st, arch /= SqlNull, upd))
+            [ (wsiId row, (rankBoost, row))
             | (rankBoost, row) <-
                 [(0 :: Int, r) | r <- idIssueRows] <>
                 [(1 :: Int, r) | r <- likeIssueRows] <>
                 [(2 :: Int, r) | r <- ftsIssueRows]
-            , [SqlText iid, SqlText title, SqlText st, arch, SqlText upd] <- [row]
             ]
-          sortedIssues = take 8 $ sortOn (\(_, _, _, st, arch, upd) ->
+          sortedIssues = take 8 $ sortOn (\(_, WebSearchIssueRow {..}) ->
             let activeBucket :: Int
-                activeBucket = if arch then 2 else if st `elem` ["done", "cancelled"] then 1 else 0
-            in (activeBucket, Down upd)) $ sortOn (\(b, _, _, _, _, _) -> b) dedupIssues
+                activeBucket = if wsiArchived then 2 else if wsiStatus `elem` ["done", "cancelled"] then 1 else 0
+            in (activeBucket, Down wsiUpdatedAt)) $ sortOn fst dedupIssues
 
       -- Fetch tags for the top matched issues
-      issueTagPairs <- concat <$> mapM (\(_, iid, _, _, _, _) -> do
-        tRows <- query database "SELECT tag FROM issue_tags WHERE issue_id=? ORDER BY tag LIMIT 4" [SqlText iid]
-        pure [(iid, [t | [SqlText t] <- tRows])]) sortedIssues
+      issueTagPairs <- mapM (\(_, row) -> do
+        ts <- loadWebIssueTagsLimited database (wsiId row) 4
+        pure (wsiId row, ts)) sortedIssues
       let issueTagMap = Map.fromList issueTagPairs
           issueResults =
             [ object
                 [ "kind" .= ("issue" :: Text)
-                , "id" .= iid
-                , "short_id" .= Text.take 8 iid
-                , "title" .= title
+                , "id" .= wsiId
+                , "short_id" .= Text.take 8 wsiId
+                , "title" .= wsiTitle
                 , "subtitle" .=
-                    let ts = Map.findWithDefault [] iid issueTagMap
+                    let ts = Map.findWithDefault [] wsiId issueTagMap
                         tagPart = if null ts then "" else " · " <> Text.intercalate " " (map ("#" <>) ts)
-                        archPart = if arch then " · Archived" else ""
-                    in statusLabel st <> archPart <> tagPart
-                , "status_label" .= statusLabel st
-                , "status_class" .= statusClass st
-                , "href" .= ("/issue/" <> urlComponent iid)
+                        archPart = if wsiArchived then " · Archived" else ""
+                    in statusLabel wsiStatus <> archPart <> tagPart
+                , "status_label" .= statusLabel wsiStatus
+                , "status_class" .= statusClass wsiStatus
+                , "href" .= ("/issue/" <> urlComponent wsiId)
                 ]
-            | (_, iid, title, st, arch, _) <- sortedIssues
+            | (_, WebSearchIssueRow {..}) <- sortedIssues
             ]
 
       -- 3. Gremlin Docs (ID prefix + path/title substring + FTS5)
-      likeDocRows <- query database
-        ("SELECT id,path,COALESCE(title,''),updated_at FROM documents " <>
-         "WHERE lower(id) LIKE ? ESCAPE '\\' OR lower(path) LIKE ? ESCAPE '\\' OR lower(COALESCE(title,'')) LIKE ? ESCAPE '\\' " <>
-         "ORDER BY updated_at DESC LIMIT 8")
-        [SqlText prefixPat, SqlText likePat, SqlText likePat]
-      ftsDocRows <- do
-        res <- tryDatabaseOrIO $ query database
-          ("SELECT d.id,d.path,COALESCE(d.title,''),d.updated_at " <>
-           "FROM search_index s JOIN documents d ON d.id=s.entity_id " <>
-           "WHERE s.entity_type='doc' AND search_index MATCH ? ORDER BY rank LIMIT 8")
-          [SqlText ftsQuery]
-        pure (either (const []) id res)
+      (likeDocRows, ftsDocRows) <- loadWebSearchDocCandidates database prefixPat likePat ftsQuery
       let dedupDocs = take 6 $ Map.elems $ Map.fromListWith (\_ old -> old)
-            [ (did, (did, path, if Text.null title then lastPathPart path else title))
-            | [SqlText did, SqlText path, SqlText title, _] <- likeDocRows <> ftsDocRows
+            [ (wdsId, (wdsId, wdsPath, if Text.null wdsTitle then lastPathPart wdsPath else wdsTitle))
+            | WebDocSummary {..} <- likeDocRows <> ftsDocRows
             ]
           docResults =
             [ object
@@ -4957,22 +4832,16 @@ searchWorkspaceResults repo database markdown rawQuery = do
       -- 5. Tags
       let tagQuery = fromMaybe qLower (Text.stripPrefix "#" qLower)
           tagLike = "%" <> escapeLike tagQuery <> "%"
-      tagRows <- if Text.null tagQuery then pure [] else query database
-        ("SELECT t.tag, SUM(CASE WHEN i.archived_at IS NULL AND i.status NOT IN ('done','cancelled') THEN 1 ELSE 0 END), COUNT(*) " <>
-         "FROM issue_tags t JOIN issues i ON i.id=t.issue_id " <>
-         "WHERE i.removed_at IS NULL AND lower(t.tag) LIKE ? ESCAPE '\\' " <>
-         "GROUP BY t.tag ORDER BY CASE WHEN lower(t.tag)=? THEN 0 ELSE 1 END, 2 DESC, t.tag LIMIT 4")
-        [SqlText tagLike, SqlText tagQuery]
+      tagHits <- if Text.null tagQuery then pure [] else loadWebSearchTags database tagLike tagQuery
       let tagResults =
             [ object
                 [ "kind" .= ("tag" :: Text)
-                , "id" .= tagName
-                , "title" .= ("#" <> tagName)
-                , "subtitle" .= (tshow openC <> " open" <> if totC > openC then " · " <> tshow totC <> " total" else "")
-                , "href" .= ("/?tag=" <> urlComponent tagName)
+                , "id" .= wstTag
+                , "title" .= ("#" <> wstTag)
+                , "subtitle" .= (tshow wstOpenCount <> " open" <> if wstTotalCount > wstOpenCount then " · " <> tshow wstTotalCount <> " total" else "")
+                , "href" .= ("/?tag=" <> urlComponent wstTag)
                 ]
-            | [SqlText tagName, openVal, SqlInteger totC] <- tagRows
-            , let openC = case openVal of SqlInteger n -> n; _ -> 0
+            | WebSearchTagHit {..} <- tagHits
             ]
 
       pure (commitResults <> issueResults <> docResults <> fileResults <> tagResults)
@@ -5091,16 +4960,13 @@ sidebar workspace location =
     (if location == target then " aria-current='page'" else "") <> "><span>" <> label <>
     "</span>" <> (if Text.null badgeText then "" else "<b class='" <> Text.strip badgeClass <> "'>" <> badgeText <> "</b>") <> "</a>"
 
-issueGroups :: Workspace -> Bool -> Map.Map Text [Text] -> [[SqlValue]] -> Text
+issueGroups :: Workspace -> Bool -> Map.Map Text [Text] -> [WebIssueRow] -> Text
 issueGroups workspace showHeading byIssue rows =
-  foldMap issueGroup (groupBy (\left right -> rowStatus left == rowStatus right) rows)
+  foldMap issueGroup (groupBy (\left right -> wiStatus left == wiStatus right) rows)
  where
-  rowStatus = \case
-    [_, _, _, SqlText status, _] -> status
-    _ -> ""
   issueGroup [] = ""
   issueGroup members@(first : _) =
-    let status = rowStatus first
+    let status = wiStatus first
         headingHtml = if showHeading
           then "<h2><i class='status-dot status-" <> statusClass status <> "'></i>" <>
                escape (statusLabel status) <> "<b>" <> tshow (length members) <> "</b></h2>"
@@ -5109,13 +4975,13 @@ issueGroups workspace showHeading byIssue rows =
        statusClass status <> "'>" <> headingHtml <> "<div class='issue-list'>" <>
        foldMap (issueCard workspace byIssue) members <> "</div></section>"
 
-issueFlatList :: Workspace -> Map.Map Text [Text] -> [[SqlValue]] -> Text
+issueFlatList :: Workspace -> Map.Map Text [Text] -> [WebIssueRow] -> Text
 issueFlatList workspace byIssue rows =
   "<section class='status-group' id='status-impact' data-live-key='group:impact'><div class='issue-list'>" <>
   foldMap (issueCard workspace byIssue) rows <> "</div></section>"
 
-issueCard :: Workspace -> Map.Map Text [Text] -> [SqlValue] -> Text
-issueCard workspace byIssue [SqlText identifier, SqlText title, SqlText body, SqlText status, SqlText updated] =
+issueCard :: Workspace -> Map.Map Text [Text] -> WebIssueRow -> Text
+issueCard workspace byIssue WebIssueRow {wiId = identifier, wiTitle = title, wiBody = body, wiStatus = status, wiUpdatedAt = updated} =
   let sortedTags = sort (Map.findWithDefault [] identifier byIssue)
       allLeases = workspaceClaims workspace
       issueLeases = filter ((== identifier) . leaseIssue) allLeases
@@ -5153,7 +5019,6 @@ issueCard workspace byIssue [SqlText identifier, SqlText title, SqlText body, Sq
      timeElement displayDate updated <> "</div>" <>
      "<h3><a href='/issue/" <> escape identifier <> "'>" <> escape title <> "</a></h3>" <>
      "<p>" <> escape (summarize (markdownPlainText body)) <> "</p>" <> footerHtml <> "</article>"
-issueCard _ _ _ = ""
 
 summarize :: Text -> Text
 summarize compact =
@@ -5162,7 +5027,7 @@ summarize compact =
       clipped = if Text.null wholeWords then prefix else wholeWords
   in if Text.length compact > 220 then clipped <> "…" else compact
 
-tagCloud :: IssueView -> IssueFilters -> [[SqlValue]] -> Text
+tagCloud :: IssueView -> IssueFilters -> [(Text, Int)] -> Text
 tagCloud _ _ [] = "<p class='empty compact'>No tags on open work.</p>"
 tagCloud issueView filters rows =
   "<div class='tag-cloud'>" <> foldMap tag leading <> "</div>" <>
@@ -5173,14 +5038,13 @@ tagCloud issueView filters rows =
  where
   (leading, rest) = splitAt 12 rows
   selected = filterTag filters
-  selectedInRest = any (\case [SqlText name, _] -> selected == Just name; _ -> False) rest
-  tag [SqlText name, SqlInteger count] =
+  selectedInRest = any (\(name, _) -> selected == Just name) rest
+  tag (name, count) =
     let active = selected == Just name
         target = filters {filterTag = if active then Nothing else Just name}
     in "<a class='tag-filter" <> (if active then " selected" else "") <> "'" <>
        (if active then " aria-current='true'" else "") <> " href='" <> escape (issuesHref issueView target) <>
        "'><span>" <> escape name <> "</span><b>" <> tshow count <> "</b></a>"
-  tag _ = ""
 
 tagPill :: Text -> Text
 tagPill tag = "<a class='tag-pill' href='/?tag=" <> urlComponent tag <> "'>" <> escape tag <> "</a>"
@@ -5219,18 +5083,18 @@ claimSummary csrf localFingerprint claims failure =
        "</strong> until " <> escape (formatUtc timestampFormat (leaseExpiresAt lease)) <>
        claimStateLabel claims lease <> "</span>" <> control <> "</li>"
 
-renderRepositoryState :: SqlValue -> SqlValue -> SqlValue -> Text
+renderRepositoryState :: Maybe Text -> Maybe Text -> Maybe Bool -> Text
 renderRepositoryState branch commit dirty
   | null parts = ""
   | otherwise = "<span>Source " <> Text.intercalate " · " parts <> "</span>"
  where
   parts =
-    (case branch of SqlText value -> ["branch " <> escape value]; _ -> []) <>
-    (case commit of SqlText value -> ["commit <a class='commit-ref-link' href='/commit/" <> escape value <> "' title='Inspect commit " <> escape value <> "'><code>" <> escape (Text.take 12 value) <> "</code></a>"]; _ -> []) <>
+    maybe [] (\value -> ["branch " <> escape value]) branch <>
+    maybe [] (\value -> ["commit <a class='commit-ref-link' href='/commit/" <> escape value <> "' title='Inspect commit " <> escape value <> "'><code>" <> escape (Text.take 12 value) <> "</code></a>"]) commit <>
     (case dirty of
-      SqlInteger 0 -> ["clean worktree"]
-      SqlInteger _ -> ["work in progress present"]
-      _ -> [])
+      Just False -> ["clean worktree"]
+      Just True -> ["work in progress present"]
+      Nothing -> [])
 
 -- Comments come first; rejection is a deliberate, collapsed secondary action.
 issueActions :: Text -> Text -> Text -> Text -> Bool -> Maybe FormFailure -> Text
@@ -5303,29 +5167,28 @@ claimStateLabel leases lease = case claimState leases lease of
   ClaimActive -> ""
   state -> " · " <> escape (claimStateText state)
 
-commentSection :: Workspace -> [[SqlValue]] -> Text
+commentSection :: Workspace -> [WebIssueComment] -> Text
 commentSection workspace rows =
   "<section class='detail-section comments' id='comments' data-live-key='comments'><h2>Comments" <>
   (if null rows then "" else "<b>" <> tshow (length rows) <> "</b>") <> "</h2>" <>
   commentList workspace rows <> "</section>"
 
-commentList :: Workspace -> [[SqlValue]] -> Text
+commentList :: Workspace -> [WebIssueComment] -> Text
 commentList _ [] = "<p class='empty'>No comments yet.</p>"
 commentList workspace rows = "<div class='comment-list'>" <> foldMap comment rows <> "</div>"
  where
-  comment [SqlText identifier, SqlText body, SqlText actor, agentId, SqlText created] =
-    "<article class='comment' data-live-key='comment:" <> escape identifier <> "'><header><strong>" <>
-    escape (displayActor actor agentId) <> "</strong>" <> timeElement displayTimestamp created <>
-    "</header><div class='markdown'>" <> renderWorkspaceMarkdownAt 2 workspace Nothing body <> "</div></article>"
-  comment _ = ""
+  comment WebIssueComment {..} =
+    "<article class='comment' data-live-key='comment:" <> escape wicId <> "'><header><strong>" <>
+    escape (displayActor wicActor wicAgentId) <> "</strong>" <> timeElement displayTimestamp wicCreatedAt <>
+    "</header><div class='markdown'>" <> renderWorkspaceMarkdownAt 2 workspace Nothing wicBody <> "</div></article>"
   displayActor actor agentId
     | actor == "user" = "User"
-    | SqlText agent <- agentId = agent
+    | Just agent <- agentId = agent
     | otherwise = Text.take 18 actor <> "…"
 
 -- Relations read from this issue's point of view, with the other issue's
 -- title and status instead of a bare identifier, plus add/remove link controls.
-relationSection :: Text -> Bool -> [[SqlValue]] -> [[SqlValue]] -> Maybe FormFailure -> Text
+relationSection :: Text -> Bool -> [WebIssueRelation] -> [WebIssueRelation] -> Maybe FormFailure -> Text
 relationSection csrf archived outgoing incoming failure
   | null entries && archived = ""
   | otherwise = "<section class='detail-section relations' id='relations' data-live-key='relations'><h2>Relations" <>
@@ -5352,11 +5215,9 @@ relationSection csrf archived outgoing incoming failure
       "</section>"
  where
   entries = sortOn (\((rank, _), _, _, _, (_, title, status)) -> (rank, statusRank status, title))
-    ([entry True row | row <- outgoing] <> [entry False row | row <- incoming] >>= maybe [] pure)
-  entry outgoingDirection = \case
-    [SqlText kind, SqlText other, SqlText title, SqlText status] ->
-      Just (relationLabel outgoingDirection kind, outgoingDirection, kind, other, (other, title, status))
-    _ -> Nothing
+    ([entry True row | row <- outgoing] <> [entry False row | row <- incoming])
+  entry outgoingDirection WebIssueRelation {..} =
+    (relationLabel outgoingDirection wirRelKind, outgoingDirection, wirRelKind, wirOtherId, (wirOtherId, wirOtherTitle, wirOtherStatus))
   relationGroup [] = ""
   relationGroup members@(((_, label), _, _, _, _) : _) =
     "<div><dt>" <> escape label <> "<b>" <> tshow (length members) <> "</b></dt><dd><ul>" <>
@@ -5432,19 +5293,18 @@ formatUtc format = Text.pack . formatTime defaultTimeLocale format
 data DocumentLeaf = DocumentLeaf !Text !Text
 data DocumentTree = DocumentTree !(Maybe DocumentLeaf) !(Map.Map Text DocumentTree)
 
-repositoryMarkdownRows :: [Text] -> [[SqlValue]]
+repositoryMarkdownRows :: [Text] -> [WebDocSummary]
 repositoryMarkdownRows = map $ \path ->
-  [SqlText path, SqlText path, SqlText (Text.pack (takeFileName (Text.unpack path)))]
+  WebDocSummary path path (Text.pack (takeFileName (Text.unpack path)))
 
-documentTree :: Bool -> Text -> [[SqlValue]] -> Text
+documentTree :: Bool -> Text -> [WebDocSummary] -> Text
 documentTree _ _ [] = "<p class='empty compact'>No documents yet.</p>"
 documentTree expandDefault route rows = "<nav class='document-tree' aria-label='Document tree'>" <>
   renderTree expandDefault route (foldl insertRow emptyTree rows) <> "</nav>"
  where
   emptyTree = DocumentTree Nothing Map.empty
-  insertRow tree [SqlText identifier, SqlText path, SqlText title] =
-    insertDocument (pathParts path) (DocumentLeaf identifier title) tree
-  insertRow tree _ = tree
+  insertRow tree WebDocSummary {..} =
+    insertDocument (pathParts wdsPath) (DocumentLeaf wdsId wdsTitle) tree
 
 insertDocument :: [Text] -> DocumentLeaf -> DocumentTree -> DocumentTree
 insertDocument [] leaf (DocumentTree _ children) = DocumentTree (Just leaf) children
@@ -5508,8 +5368,7 @@ workspaceMarkdownLink workspace basePath = MarkdownLinkResolver
            _ -> Nothing
   allRepoMarkdown = Set.union (Set.fromList (workspaceRepositoryMarkdown workspace))
     (workspaceLocalMarkdown workspace)
-  documents = [(identifier, path) |
-    [SqlText identifier, SqlText path, _] <- workspaceDocuments workspace]
+  documents = [(wdsId, wdsPath) | WebDocSummary {..} <- workspaceDocuments workspace]
   resolve target =
     let (rawPath, fragment) = splitLinkFragment target
         directDocument = listToMaybe [identifier | (identifier, path) <- documents,

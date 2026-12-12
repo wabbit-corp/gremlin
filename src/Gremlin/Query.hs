@@ -26,6 +26,7 @@ module Gremlin.Query
   , setTuiTags
   , readTuiIssues
   , readTuiDetail
+  , module Gremlin.Query.Web
   ) where
 
 import Control.Exception (Handler (..), IOException, catches)
@@ -37,6 +38,7 @@ import qualified Data.Text as Text
 import Gremlin.Config (configReviewsEnabled, loadRepoConfig)
 import Gremlin.Database (Database, SqlValue (..), query)
 import Gremlin.PathSafety (normalizePortableRelPath, safeRepoFile)
+import Gremlin.Query.Web
 import Gremlin.Repository (Repository, gitText)
 import Gremlin.TagExpression
   ( TagExpression (..)

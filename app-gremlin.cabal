@@ -67,6 +67,7 @@ library gremlin-internal
       Gremlin.Projection
       Gremlin.Projection.Schema
       Gremlin.Query
+      Gremlin.Query.Web
       Gremlin.Repository
       Gremlin.TagExpression
       Gremlin.Trust
