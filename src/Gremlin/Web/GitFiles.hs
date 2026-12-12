@@ -79,7 +79,7 @@ import Gremlin.Crypto (CryptoError (..))
 import Gremlin.Database (Database, DatabaseError (..), withDatabase)
 import Gremlin.Health (HealthFinding (..), findingCode)
 import Gremlin.Identity (Identity)
-import Gremlin.Lease (Lease, LeaseCache, activeLeasesCached)
+import Gremlin.Lease (LeaseCache, LiveLease, activeLeasesCached)
 import Gremlin.PathSafety (isRepoMarkdownPath, safeRepoMarkdown, safeRepoMarkdownInRoot)
 import Gremlin.Projection (ensureProjection)
 import Gremlin.Projection.Schema (initializeSchema)
@@ -166,7 +166,7 @@ watchedRepoView w = WatchedRepoView
   , watchedViewRepository = watchedRepository w
   }
 
-withLiveState :: WatchedRepo -> (TrustContext -> [(Text, Text)] -> Database -> [Lease] -> [Text] -> IO a) -> IO a
+withLiveState :: WatchedRepo -> (TrustContext -> [(Text, Text)] -> Database -> [LiveLease] -> [Text] -> IO a) -> IO a
 withLiveState watched action = do
   let repo = watchedRepository watched
       identity = watchedIdentity watched

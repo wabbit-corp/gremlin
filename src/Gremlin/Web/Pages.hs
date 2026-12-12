@@ -83,7 +83,7 @@ import Gremlin.Health
   , severityText
   )
 import Gremlin.Identity (encodeBase64Url)
-import Gremlin.Lease (Lease, claimState, leaseAgentId, leaseExpiresAt, leaseFingerprint, leaseIssue)
+import Gremlin.Lease (LiveLease, claimState, liveLeaseAgentId, liveLeaseExpiresAt, liveLeaseFingerprint, liveLeaseIssue)
 import Gremlin.PathSafety (isRepoMarkdownPath)
 import Gremlin.Query
   ( WebDocRecord (..)
@@ -356,7 +356,7 @@ noRepositoriesPage revisionRef repos = do
     "<p>The daemon will stop after 15 minutes without an attached browser.</p></main></body></html>"
 
 
-dashboard :: [WatchedRepoView] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
+dashboard :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 dashboard repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
   let filters = requestFilters request
@@ -376,7 +376,7 @@ dashboard repos repo database leases refs markdown revisionRef repositoryId requ
   workspace <- loadWorkspace database leases refs markdown filters
   tagMap <- loadWebAllIssueTags database
   let unblocksMap = workspaceUnblocks workspace
-      claimedSet = Set.fromList (map leaseIssue (workspaceClaims workspace))
+      claimedSet = Set.fromList (map liveLeaseIssue (workspaceClaims workspace))
       matchesQuick row = case filterQuick filters of
         Just "claimed" -> Set.member (wiId row) claimedSet
         Just "unclaimed" -> not (Set.member (wiId row) claimedSet)
@@ -633,7 +633,7 @@ issueEmptyState issueView filters
       StateIssues state _ -> emptyState False ("No " <> Text.toLower (statusLabel state) <> " issues")
         "Choose Open work or All issues to see other states."
 
-issuePage :: [WatchedRepoView] -> Text -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
+issuePage :: [WatchedRepoView] -> Text -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Text -> Maybe (Status, FormFailure) -> IO Response
 issuePage repos csrfToken localFingerprint repo database leases refs markdown revisionRef repositoryId identifier failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
@@ -650,7 +650,7 @@ issuePage repos csrfToken localFingerprint repo database leases refs markdown re
       then checkSourceAnchor repo wiaAnchorPath wiaAnchorSnippet
       else pure AnchorSatisfied
     pure (wiaAnchorPath, wiaAnchorSnippet, wiaAnchorPredicate, statusRes)) anchors
-  let claims = filter ((== identifier) . leaseIssue) leases
+  let claims = filter ((== identifier) . liveLeaseIssue) leases
       pageStatus = maybe status200 fst failure
       formFailure = snd <$> failure
       failingAnchorCount = length [() | (_, _, "absent", res) <- anchorStatuses, res /= AnchorSatisfied]
@@ -807,7 +807,7 @@ tagDatalist tags =
   "<datalist id='repo-tags-list'>" <>
   foldMap (\t -> "<option value='" <> escape t <> "'></option>") tags <> "</datalist>"
 
-newIssuePage :: [WatchedRepoView] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
+newIssuePage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Maybe (Status, FormFailure) -> IO Response
 newIssuePage repos csrfToken repo database leases refs markdown revisionRef repositoryId failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
@@ -866,7 +866,7 @@ newIssuePage repos csrfToken repo database leases refs markdown revisionRef repo
         "<a class='btn-secondary' href='/'>Cancel</a></div></form></section>"
   pure (html pageStatus (page revision repositoryId "New issue" repos repo workspace NavRecord content))
 
-newDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
+newDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions ->
   Text -> Maybe (Status, DocFormFailure) -> IO Response
 newDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId failure = do
   revision <- pageRevision revisionRef (Just repositoryId)
@@ -918,7 +918,7 @@ newDocumentPage repos csrfToken repo database leases refs markdown revisionRef r
         "<a class='btn-secondary' href='/docs'>Cancel</a></div></form></section>"
   pure (html pageStatus (page revision repositoryId "New document" repos repo workspace NavDocuments content))
 
-decisionsPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
+decisionsPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
 decisionsPage repos csrfToken repo database leases refs markdown revisionRef repositoryId = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace0 <- loadWorkspace database leases refs markdown noFilters
@@ -986,7 +986,7 @@ decisionsPage repos csrfToken repo database leases refs markdown revisionRef rep
       "<div class='form-actions'><button type='submit' class='btn-primary'>Answer &amp; mark ready</button>" <>
       "<a class='btn-secondary' href='/issue/" <> escape waitingDecisionId <> "'>Open full issue</a></div></form></details></article>"
 
-healthPage :: [WatchedRepoView] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
+healthPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 healthPage repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace database leases refs markdown noFilters
@@ -1061,7 +1061,7 @@ healthPage repos repo database leases refs markdown revisionRef repositoryId req
        "</code></header>" <> rootLink <> "<p class='finding-message'>" <> renderDiagnosticTextWith workspace findingMessage <> "</p>" <>
        waitingHtml <> hintHtml <> "</article>"
 
-repoPage :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> [(Text, Text)] -> Database -> [Lease] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
+repoPage :: [WatchedRepoView] -> Text -> Repository -> TrustContext -> [(Text, Text)] -> Database -> [LiveLease] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> IO Response
 repoPage repos csrfToken repo context refs database leases markdown revisionRef repositoryId maybeNotice = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace database leases refs markdown noFilters
@@ -1243,7 +1243,7 @@ whyPanel workspace WhyReport {..}
   depItem WhyDependency {..} =
     let titleText = fromMaybe (Map.findWithDefault (Text.take 8 whyDepId) whyDepId (workspaceIssueTitles workspace)) whyDepTitle
         statusHtml = maybe "" statusBadge whyDepStatus
-        claimHtml = maybe "" (\l -> " <span class='card-chip chip-claim'><span class='claim-dot'></span>" <> escape (leaseAgentId l) <> "</span>") whyDepClaim
+        claimHtml = maybe "" (\l -> " <span class='card-chip chip-claim'><span class='claim-dot'></span>" <> escape (liveLeaseAgentId l) <> "</span>") whyDepClaim
         waitingNote = if null whyDepWaitingOnUser then "" else " <span class='card-chip chip-warn'>Waiting on user</span>"
     in "<li><a href='/issue/" <> escape whyDepId <> "'>" <> statusHtml <> "<span>" <> escape titleText <>
        "</span></a>" <> claimHtml <> waitingNote <> "</li>"
@@ -1352,7 +1352,7 @@ documentToc headings
     "<li class='toc-l" <> tshow (min 4 lvl) <> "'><a href='#" <> escape ident <> "'>" <>
     renderDiagnosticText heading <> "</a></li>"
 
-documentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
+documentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
 documentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId identifier = do
   revision <- pageRevision revisionRef (Just repositoryId)
   maybeDoc <- loadWebDocById database identifier
@@ -1432,7 +1432,7 @@ documentPage repos csrfToken repo database leases refs markdown revisionRef repo
       breadcrumb "/docs" "Documents" <>
       emptyState False "Document not found" "It may have been removed or moved to another path."
 
-repositoryDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Response
+repositoryDocumentPage :: [WatchedRepoView] -> Text -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Response
 repositoryDocumentPage repos csrfToken repo database leases refs markdown revisionRef repositoryId requestedPath requestedRef requestedWorktree = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace0 <- loadWorkspace database leases refs markdown noFilters
@@ -1707,7 +1707,7 @@ repositoryDocumentPage repos csrfToken repo database leases refs markdown revisi
         escape (lastPathPart path) <> "</h1></div><p class='record-meta'><code>" <> escape path <> "</code></p></header>" <>
         mconcat sections
 
-commitPage :: [WatchedRepoView] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
+commitPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Text -> IO Response
 commitPage repos repo database leases refs markdown revisionRef repositoryId rawSha = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace0 <- loadWorkspace database leases refs markdown noFilters
@@ -1815,7 +1815,7 @@ renderDiffHtml = Text.intercalate "\n" . map styleLine . Text.lines
         "<span class='diff-del'>" <> escape line <> "</span>"
     | otherwise = escape line
 
-documentsPage :: [WatchedRepoView] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
+documentsPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> Request -> IO Response
 documentsPage repos repo database leases refs markdown revisionRef repositoryId request = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace database leases refs markdown noFilters
@@ -1852,7 +1852,7 @@ documentsPage repos repo database leases refs markdown revisionRef repositoryId 
               files "/file?path=")
   pure (html status200 (page revision repositoryId title repos repo workspace NavDocuments content))
 
-notFoundPage :: [WatchedRepoView] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
+notFoundPage :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IORef Revisions -> Text -> IO Response
 notFoundPage repos repo database leases refs markdown revisionRef repositoryId = do
   revision <- pageRevision revisionRef (Just repositoryId)
   workspace <- loadWorkspace database leases refs markdown noFilters
@@ -1863,7 +1863,7 @@ data Workspace = Workspace
   { workspaceDocuments :: ![WebDocSummary]
   , workspaceRepositoryMarkdown :: ![Text]
   , workspaceTagCounts :: ![(Text, Int)]
-  , workspaceClaims :: ![Lease]
+  , workspaceClaims :: ![LiveLease]
   , workspaceIssueTitles :: !(Map.Map Text Text)
   , workspaceRefPrefixes :: !(Map.Map Text RefTarget)
   , workspaceDocPaths :: !(Map.Map Text (Text, Text))
@@ -1884,7 +1884,7 @@ data Workspace = Workspace
   }
 
 -- Navigation counts honor the dashboard's filters so they match its listing.
-loadWorkspace :: Database -> [Lease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
+loadWorkspace :: Database -> [LiveLease] -> [(Text, Text)] -> [Text] -> IssueFilters -> IO Workspace
 loadWorkspace database leases refs repositoryMarkdown filters = do
   WebWorkspaceBase {..} <- loadWebWorkspaceBase database
   cfg <- loadRepoConfig database
@@ -1920,8 +1920,8 @@ loadWorkspace database leases refs repositoryMarkdown filters = do
         [ (wdsPath, (wdsId, if Text.null wdsTitle then lastPathPart wdsPath else wdsTitle))
         | WebDocSummary {..} <- wwbDocuments
         ]
-      claims = filter ((`Map.member` issueTitles) . leaseIssue) leases
-      claimedSet = Set.fromList (map leaseIssue claims)
+      claims = filter ((`Map.member` issueTitles) . liveLeaseIssue) leases
+      claimedSet = Set.fromList (map liveLeaseIssue claims)
       matchesQuick iid = case filterQuick filters of
         Just "claimed" -> Set.member iid claimedSet
         Just "unclaimed" -> not (Set.member iid claimedSet)
@@ -2100,7 +2100,7 @@ conversationSourceLabel "t3" = "T3 Code"
 conversationSourceLabel other = other
 
 conversationPage
-  :: [WatchedRepoView] -> Repository -> Database -> [Lease] -> [(Text, Text)] -> [Text]
+  :: [WatchedRepoView] -> Repository -> Database -> [LiveLease] -> [(Text, Text)] -> [Text]
   -> IORef Revisions -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Bool -> IO Response
 conversationPage repos repo database leases refs markdown revisionRef repositoryId rawRoute maybeTType maybeTId maybeLaunched showAll = do
   revision <- pageRevision revisionRef (Just repositoryId)
@@ -2420,12 +2420,12 @@ issueCard :: Workspace -> Map.Map Text [Text] -> WebIssueRow -> Text
 issueCard workspace byIssue WebIssueRow {wiId = identifier, wiTitle = title, wiBody = body, wiStatus = status, wiUpdatedAt = updated} =
   let sortedTags = sort (Map.findWithDefault [] identifier byIssue)
       allLeases = workspaceClaims workspace
-      issueLeases = filter ((== identifier) . leaseIssue) allLeases
+      issueLeases = filter ((== identifier) . liveLeaseIssue) allLeases
       claimChips = foldMap (\lease ->
         let state = claimState allLeases lease
             contested = state /= ClaimActive
             cls = if contested then "card-chip chip-contested" else "card-chip chip-claim"
-        in "<span class='" <> cls <> "'><span class='claim-dot'></span>" <> escape (leaseAgentId lease) <>
+        in "<span class='" <> cls <> "'><span class='claim-dot'></span>" <> escape (liveLeaseAgentId lease) <>
            (if contested then " · " <> escape (claimStateText state) else "") <> "</span>") issueLeases
       unclaimedInProgressChip = if status == "in_progress" && null issueLeases
         then "<span class='card-chip chip-warn' title='In progress without an active agent claim'>Unclaimed</span>"
@@ -2485,22 +2485,22 @@ compactClaims workspace = case workspaceClaims workspace of
   leases -> "<ul class='claim-list'>" <> foldMap (claim leases) leases <> "</ul>"
  where
   claim leases lease =
-    let issue = leaseIssue lease
+    let issue = liveLeaseIssue lease
     in "<li><span class='claim-dot'></span><a href='/issue/" <> escape issue <> "'><strong>" <>
        escape (Map.findWithDefault (Text.take 8 issue) issue (workspaceIssueTitles workspace)) <>
-       "</strong><small>" <> escape (leaseAgentId lease) <> " · until " <>
-       escape (formatUtc "%H:%M UTC" (leaseExpiresAt lease)) <> claimStateLabel leases lease <>
+       "</strong><small>" <> escape (liveLeaseAgentId lease) <> " · until " <>
+       escape (formatUtc "%H:%M UTC" (liveLeaseExpiresAt lease)) <> claimStateLabel leases lease <>
        "</small></a></li>"
 
-claimSummary :: Text -> Text -> [Lease] -> Maybe FormFailure -> Text
+claimSummary :: Text -> Text -> [LiveLease] -> Maybe FormFailure -> Text
 claimSummary _ _ [] _ = ""
 claimSummary csrf localFingerprint claims failure =
   "<ul class='record-claims'>" <> foldMap claim claims <> "</ul>" <>
   maybe "" failureNotice (mfilter ((== "release_claim") . failureAction) failure)
  where
   claim lease =
-    let agent = leaseAgentId lease
-        control = if leaseFingerprint lease == localFingerprint
+    let agent = liveLeaseAgentId lease
+        control = if liveLeaseFingerprint lease == localFingerprint
           then "<details class='claim-release-disclosure' data-live-key='release-claim:" <> escape agent <>
                "'><summary>Release…</summary><div class='claim-release-panel'>" <>
                "<span>Drops this lease without stopping the agent.</span>" <>
@@ -2510,7 +2510,7 @@ claimSummary csrf localFingerprint claims failure =
                "<button type='submit' class='claim-release-btn'>Force release</button></form></div></details>"
           else "<span class='claim-other-owner' title='Signed by another trusted identity key'>(other identity)</span>"
     in "<li><span class='claim-dot'></span><span>Claimed by <strong>" <> escape agent <>
-       "</strong> until " <> escape (formatUtc timestampFormat (leaseExpiresAt lease)) <>
+       "</strong> until " <> escape (formatUtc timestampFormat (liveLeaseExpiresAt lease)) <>
        claimStateLabel claims lease <> "</span>" <> control <> "</li>"
 
 renderRepositoryState :: Maybe Text -> Maybe Text -> Maybe Bool -> Text
@@ -2588,7 +2588,7 @@ unsentResponse failure = failureNotice failure <>
 detailSection :: Text -> Text -> Text
 detailSection title content = "<section class='detail-section'><h2>" <> escape title <> "</h2>" <> content <> "</section>"
 
-claimStateLabel :: [Lease] -> Lease -> Text
+claimStateLabel :: [LiveLease] -> LiveLease -> Text
 claimStateLabel leases lease = case claimState leases lease of
   ClaimActive -> ""
   state -> " · " <> escape (claimStateText state)

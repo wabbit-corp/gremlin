@@ -80,7 +80,7 @@ import Gremlin.Event
   , dataEventPayload
   )
 import Gremlin.Identity (encodeBase64Url)
-import Gremlin.Lease (Lease, leaseAgentId, leaseIssue)
+import Gremlin.Lease (LiveLease, liveLeaseAgentId, liveLeaseIssue)
 import Gremlin.PathSafety (ensureSafeSubdirectory, isRepoMarkdownPath)
 import Gremlin.Projection (loadVerifiedEvents, newEntityId)
 import Gremlin.Query
@@ -1211,13 +1211,13 @@ issueWebMutation selected csrfToken identifier request = do
           _ -> failure status400 "This form was not recognized. Your text is kept below."
 
 
-previewEndpoint :: Repository -> Database -> [Lease] -> [Text] -> Maybe Text -> Maybe Text -> IO Response
+previewEndpoint :: Repository -> Database -> [LiveLease] -> [Text] -> Maybe Text -> Maybe Text -> IO Response
 previewEndpoint repo database leases markdown maybeKind maybeId = case (maybeKind, mfilter (not . Text.null) (Text.strip <$> maybeId)) of
   (Just "issue", Just ident) -> do
     maybePreview <- loadWebIssuePreview database ident
     pure $ case maybePreview of
       Just (WebIssuePreviewLive WebIssuePreviewActive {..}) ->
-        let issueClaims = [leaseAgentId l | l <- leases, leaseIssue l == wipaId]
+        let issueClaims = [liveLeaseAgentId l | l <- leases, liveLeaseIssue l == wipaId]
             excerpt = summarize (markdownPlainText wipaBody)
         in jsonResponse status200 $ object
           [ "kind" .= ("issue" :: Text)

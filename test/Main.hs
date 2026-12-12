@@ -1034,9 +1034,9 @@ testClaims = withScratch "claims" $ \directory -> do
   assertThrows "empty claim agent" (claimIssue repo view identity "" "issue" 60)
   first <- claimIssue repo view identity "agent-one" "issue" 60
   second <- claimIssue repo view identity "agent-one" "issue" 60
-  assertEqual "claim renewal increments counter" (leaseCounter first + 1) (leaseCounter second)
+  assertEqual "claim renewal increments counter" (liveLeaseCounter first + 1) (liveLeaseCounter second)
   leases <- activeLeases repo view
-  assertEqual "one active renewed claim" [leaseId second] (map leaseId leases)
+  assertEqual "one active renewed claim" [liveLeaseId second] (map liveLeaseId leases)
   [(firstRef, firstOid)] <- listRefTips repo "refs/gremlin/leases/"
   void (gitText repo ["update-ref", "-d", Text.unpack firstRef, Text.unpack firstOid])
   _ <- claimIssue repo view identity "agent-two" "issue" 60
@@ -1057,16 +1057,16 @@ testLeaseCache = withScratch "lease-cache" $ \directory -> do
   let view = trustVerificationView context
   cache <- newLeaseCache
   first <- claimIssue repo view identity "cached-agent" "cached-issue" 60
-  assertEqual "cold lease cache" [leaseId first] . map leaseId =<< activeLeasesCached cache repo view
+  assertEqual "cold lease cache" [liveLeaseId first] . map liveLeaseId =<< activeLeasesCached cache repo view
   uncached <- activeLeases repo view
   assertEqual "warm lease cache agrees" uncached =<< activeLeasesCached cache repo view
   renewed <- claimIssue repo view identity "cached-agent" "cached-issue" 60
-  assertEqual "changed lease object invalidates cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo view
+  assertEqual "changed lease object invalidates cache" [liveLeaseId renewed] . map liveLeaseId =<< activeLeasesCached cache repo view
   [(refName, oid)] <- listRefTips repo "refs/gremlin/leases/"
   _ <- writeRefDocument repo refName "malformed lease"
   assertThrows "cached lease changes are validated" (activeLeasesCached cache repo view)
   void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
-  assertEqual "failed validation does not poison cache" [leaseId renewed] . map leaseId =<< activeLeasesCached cache repo view
+  assertEqual "failed validation does not poison cache" [liveLeaseId renewed] . map liveLeaseId =<< activeLeasesCached cache repo view
   void (gitText repo ["update-ref", "-d", Text.unpack refName, Text.unpack oid])
   assertEqual "removed ref is not cached as active" [] =<< activeLeasesCached cache repo view
   void (gitText repo ["update-ref", Text.unpack refName, Text.unpack oid])
@@ -1075,7 +1075,7 @@ testLeaseCache = withScratch "lease-cache" $ \directory -> do
   -- Wire timestamps have second precision; leave time for the Git write and
   -- initial cache read even when other integration tests load the machine.
   short <- claimIssue repo view identity "expiry-agent" "expiry-issue" 3
-  assert "short claim initially active" . any ((== leaseId short) . leaseId) =<< activeLeasesCached cache repo view
+  assert "short claim initially active" . any ((== liveLeaseId short) . liveLeaseId) =<< activeLeasesCached cache repo view
   threadDelay 3100000
   assertEqual "unchanged cached claim expires" [] =<< activeLeasesCached cache repo view
   let otherPath = directory </> "other"
@@ -3327,7 +3327,7 @@ testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
   let view = trustVerificationView ctxPriv
   _ <- claimIssue repo view id1 "agent-a2" "issue-a2" 60
   renewed <- claimIssue repo view id1 "agent-a2" "issue-a2" 60
-  assertEqual "renewed lease counter is 1" 1 (leaseCounter renewed)
+  assertEqual "renewed lease counter is 1" 1 (liveLeaseCounter renewed)
   [(leaseRefName, leaseOid)] <- listRefTips repo "refs/gremlin/leases/"
   commitCount <- Text.strip <$> gitText repo ["rev-list", "--count", Text.unpack leaseOid]
   assertEqual "parentless lease ref has commit depth 1 (no history bloat)" "1" commitCount
@@ -3350,14 +3350,14 @@ testLayerA2SecurityAndStorage = withScratch "layer-a2" $ \directory -> do
   _ <- syncPullRefsWith compareLeaseRefDocuments peerRepo0 (Text.pack bareRemote)
   -- Renew again on local (counter 2) and push parentless lease snapshot to remote
   renewed2 <- claimIssue repo view id1 "agent-a2" "issue-a2" 60
-  assertEqual "second renewal counter is 2" 2 (leaseCounter renewed2)
+  assertEqual "second renewal counter is 2" 2 (liveLeaseCounter renewed2)
   _ <- syncPushRefs repo (Text.pack bareRemote)
   -- Peer pulls counter 2 over counter 1 cleanly via compareLeaseRefDocuments
   pulledCount <- syncPullRefsWith compareLeaseRefDocuments peerRepo0 (Text.pack bareRemote)
   assert "peer pulls renewed parentless lease ref" (pulledCount >= 1)
   peerCtx <- loadTrust peerRepo0 id1
   peerLeases <- activeLeases peerRepo0 (trustVerificationView peerCtx)
-  assertEqual "peer sees updated lease counter 2" [2] (map leaseCounter peerLeases)
+  assertEqual "peer sees updated lease counter 2" [2] (map liveLeaseCounter peerLeases)
   -- Verify compareLeaseRefDocuments keeps higher local counter (no downgrade)
   [(_, _, c2Bytes)] <- readRefDocuments repo leaseRefName
   [(_, _, c1Bytes)] <- readRefDocumentsAt repo [(leaseRefName, leaseOid)]
@@ -3584,7 +3584,7 @@ testLayerCCommandsAndHealth = withScratch "layer-c" $ \directory -> do
         Just rep -> do
           assert "claimed issue is not ready" (not (whyReady rep))
           assert "whyReasons includes typed WhyClaimed with UTCTime"
-            (WhyClaimed "agent-c" (leaseExpiresAt lease) `elem` whyReasons rep)
+            (WhyClaimed "agent-c" (liveLeaseExpiresAt lease) `elem` whyReasons rep)
       -- Verify FindingKind <-> findingCode alignment
       assertEqual "FindingCycle code" "cycle" (findingKindCode FindingCycle)
       assertEqual "FindingLeaseRefBloat code" "leases.ref-bloat" (findingKindCode FindingLeaseRefBloat)

@@ -66,14 +66,14 @@ import Gremlin.Config
   )
 import Gremlin.Database (Database, SqlValue (..), query)
 import Gremlin.Lease
-  ( Lease
+  ( LiveLease
   , activeLeasesWithCount
   , claimState
-  , leaseAgentId
-  , leaseExpiresAt
-  , leaseFingerprint
-  , leaseId
-  , leaseIssue
+  , liveLeaseAgentId
+  , liveLeaseExpiresAt
+  , liveLeaseFingerprint
+  , liveLeaseId
+  , liveLeaseIssue
   )
 import Gremlin.Repository (Repository)
 import Gremlin.TagExpression (matchesTagExpression)
@@ -94,8 +94,8 @@ data HealthIssue = HealthIssue
   , healthIssueRemoved :: !Bool
   , healthIssueTags :: !(Set Text)
   , healthIssueDependsOn :: ![Text]
-  , healthIssueActiveClaim :: !(Maybe Lease)
-  , healthIssueAllClaims :: ![Lease]
+  , healthIssueActiveClaim :: !(Maybe LiveLease)
+  , healthIssueAllClaims :: ![LiveLease]
   }
   deriving stock (Eq, Show)
 
@@ -174,7 +174,7 @@ data WhyDependency = WhyDependency
   , whyDepTitle :: !(Maybe Text)
   , whyDepStatus :: !(Maybe Text)
   , whyDepRemoved :: !Bool
-  , whyDepClaim :: !(Maybe Lease)
+  , whyDepClaim :: !(Maybe LiveLease)
   , whyDepFindings :: ![HealthFinding]
   , whyDepWaitingOnUser :: ![WaitingOnUser]
   }
@@ -206,7 +206,7 @@ data WhyReport = WhyReport
   , whyIssueRemoved :: !Bool
   , whyReady :: !Bool
   , whyReasons :: ![WhyReason]
-  , whyClaims :: ![Lease]
+  , whyClaims :: ![LiveLease]
   , whyUnsatisfiedDeps :: ![WhyDependency]
   , whySelfFindings :: ![HealthFinding]
   }
@@ -217,7 +217,7 @@ loadHealthGraph repo view database = do
   (leases, totalRefs) <- activeLeasesWithCount repo view
   loadHealthGraphWithLeases database leases totalRefs
 
-loadHealthGraphWithLeases :: Database -> [Lease] -> Int -> IO HealthGraph
+loadHealthGraphWithLeases :: Database -> [LiveLease] -> Int -> IO HealthGraph
 loadHealthGraphWithLeases database leases totalRefs = do
   issueRows <- query database
     "SELECT id,title,status,archived_at,removed_at FROM issues" []
@@ -230,7 +230,7 @@ loadHealthGraphWithLeases database leases totalRefs = do
       tagsByIssue = Map.fromListWith Set.union
         [(iid, Set.singleton tag) | [SqlText iid, SqlText tag] <- tagRows]
       claimsByIssue = Map.fromListWith (<>)
-        [(leaseIssue l, [l]) | l <- leases]
+        [(liveLeaseIssue l, [l]) | l <- leases]
       mkIssue [SqlText iid, SqlText title, SqlText status, archivedAt, removedAt] =
         let issueLeases = Map.findWithDefault [] iid claimsByIssue
             winner = winningClaim leases issueLeases
@@ -253,7 +253,7 @@ loadHealthGraphWithLeases database leases totalRefs = do
     , healthGraphActiveLeases = length leases
     }
 
-winningClaim :: [Lease] -> [Lease] -> Maybe Lease
+winningClaim :: [LiveLease] -> [LiveLease] -> Maybe LiveLease
 winningClaim allLeases = find (\lease -> claimState allLeases lease /= ClaimContestedLoser)
 
 isActiveStatus :: Text -> Bool
@@ -796,7 +796,7 @@ explainWhy cfg graph issueId = do
         | status /= "ready" = [WhyStatusNotReady status]
         | otherwise = []
       claimReasons = case activeClaim of
-        Just lease -> [WhyClaimed (leaseAgentId lease) (leaseExpiresAt lease)]
+        Just lease -> [WhyClaimed (liveLeaseAgentId lease) (liveLeaseExpiresAt lease)]
         Nothing -> []
       depReasons = map WhyUnsatisfiedDep unsatisfiedDeps
       reasons = statusReasons <> claimReasons <> depReasons
@@ -887,7 +887,7 @@ summarizeDepReason dep =
       statusPart = case (whyDepRemoved dep, whyDepStatus dep) of
         (True, _) -> "removed"
         (False, Nothing) -> "missing"
-        (False, Just st) -> st <> maybe ", unclaimed" (\c -> ", claimed by " <> leaseAgentId c) (whyDepClaim dep)
+        (False, Just st) -> st <> maybe ", unclaimed" (\c -> ", claimed by " <> liveLeaseAgentId c) (whyDepClaim dep)
       tailPart = case (whyDepFindings dep, whyDepWaitingOnUser dep) of
         (f : _, _)
           | findingRoot f == whyDepId dep -> ": " <> findingCode f
@@ -935,7 +935,7 @@ healthReportToJson HealthReport {..} = object
       ]
   ]
 
-whyReportToJson :: [Lease] -> WhyReport -> Value
+whyReportToJson :: [LiveLease] -> WhyReport -> Value
 whyReportToJson allLeases WhyReport {..} = object
   [ "id" .= whyIssueId
   , "title" .= whyIssueTitle
@@ -959,12 +959,12 @@ whyReportToJson allLeases WhyReport {..} = object
     , "waiting_on_user" .= map waitingOnUserToJson whyDepWaitingOnUser
     ]
 
-leaseJsonSummary :: [Lease] -> Lease -> Value
+leaseJsonSummary :: [LiveLease] -> LiveLease -> Value
 leaseJsonSummary allLeases lease = object
-  [ "id" .= leaseId lease
-  , "agent_id" .= leaseAgentId lease
-  , "fingerprint" .= leaseFingerprint lease
-  , "expires_at" .= renderUtc (leaseExpiresAt lease)
+  [ "id" .= liveLeaseId lease
+  , "agent_id" .= liveLeaseAgentId lease
+  , "fingerprint" .= liveLeaseFingerprint lease
+  , "expires_at" .= renderUtc (liveLeaseExpiresAt lease)
   , "state" .= claimStateText (claimState allLeases lease)
   ]
 
@@ -1101,7 +1101,7 @@ virtReleaseClaim iid fingerprint agentId graph =
   graph {healthGraphIssues = Map.adjust update iid (healthGraphIssues graph)}
  where
   update issue =
-    let remaining = filter (\l -> not (leaseFingerprint l == fingerprint && leaseAgentId l == agentId))
+    let remaining = filter (\l -> not (liveLeaseFingerprint l == fingerprint && liveLeaseAgentId l == agentId))
           (healthIssueAllClaims issue)
     in issue
         { healthIssueAllClaims = remaining

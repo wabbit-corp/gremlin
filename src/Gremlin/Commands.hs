@@ -86,7 +86,7 @@ import Gremlin.Health
   )
 import Gremlin.HostEnv (HostEnv (..), defaultHostEnv)
 import Gremlin.Identity (Identity)
-import Gremlin.Lease (activeLeases, leaseIssue, releaseIssue)
+import Gremlin.Lease (activeLeases, liveLeaseIssue, releaseIssue)
 import Gremlin.PathSafety (portableAbsolutePath)
 import Gremlin.Projection (appendPayload, ensureProjection, newEntityId)
 import Gremlin.Query
@@ -805,7 +805,7 @@ cmdIssueAction timeoutSeconds repo identity identifier action =
         when (currentStatus `notElem` ["done", "cancelled"]) $
           throwGremlinError ErrConflict "Only done or cancelled issues can be archived."
         leases <- activeLeases lockedRepo (trustVerificationView context)
-        when (any ((== identifier) . leaseIssue) leases) $
+        when (any ((== identifier) . liveLeaseIssue) leases) $
           throwGremlinError ErrConflict "Claimed issues cannot be archived."
         runPayload (object
           [ "operation" .= ("issue.archive" :: Text)

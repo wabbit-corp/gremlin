@@ -1,15 +1,27 @@
 module Gremlin.Lease
   ( Lease
+  , LeaseStatus (..)
   , leaseId
   , leaseRepository
   , leaseIssue
   , leaseFingerprint
   , leaseAgentId
   , leaseIssuedAt
+  , leaseStatus
   , leaseExpiresAt
   , leaseCounter
   , leaseReleased
   , leaseTrust
+  , LiveLease
+  , liveLease
+  , liveLeaseId
+  , liveLeaseIssue
+  , liveLeaseFingerprint
+  , liveLeaseAgentId
+  , liveLeaseIssuedAt
+  , liveLeaseExpiresAt
+  , liveLeaseCounter
+  , liveLeaseTrust
   , LeaseCache
   , newLeaseCache
   , activeLeasesCached
@@ -88,6 +100,11 @@ import Gremlin.Trust
   )
 import Gremlin.Types (ClaimState (..), ErrorCode (..), throwGremlinError)
 
+data LeaseStatus
+  = LeaseStatusActive !UTCTime
+  | LeaseStatusReleased !UTCTime
+  deriving stock (Eq, Show)
+
 data Lease = Lease
   { leaseId :: !Text
   , leaseRepository :: !Text
@@ -95,12 +112,50 @@ data Lease = Lease
   , leaseFingerprint :: !Text
   , leaseAgentId :: !Text
   , leaseIssuedAt :: !UTCTime
-  , leaseExpiresAt :: !UTCTime
+  , leaseStatus :: !LeaseStatus
   , leaseCounter :: !Int
-  , leaseReleased :: !Bool
   , leaseTrust :: !Text
   }
   deriving stock (Eq, Show)
+
+leaseExpiresAt :: Lease -> UTCTime
+leaseExpiresAt lease = case leaseStatus lease of
+  LeaseStatusActive t -> t
+  LeaseStatusReleased t -> t
+
+leaseReleased :: Lease -> Bool
+leaseReleased lease = case leaseStatus lease of
+  LeaseStatusReleased _ -> True
+  LeaseStatusActive _ -> False
+
+-- | Phase-indexed witness proving that a 'Lease' was verified as non-released,
+-- unexpired at the check clock, and signed by a currently trusted member.
+data LiveLease = LiveLease
+  { liveLease :: !Lease
+  , liveLeaseExpiresAt :: !UTCTime
+  }
+  deriving stock (Eq, Show)
+
+liveLeaseId :: LiveLease -> Text
+liveLeaseId = leaseId . liveLease
+
+liveLeaseIssue :: LiveLease -> Text
+liveLeaseIssue = leaseIssue . liveLease
+
+liveLeaseFingerprint :: LiveLease -> Text
+liveLeaseFingerprint = leaseFingerprint . liveLease
+
+liveLeaseAgentId :: LiveLease -> Text
+liveLeaseAgentId = leaseAgentId . liveLease
+
+liveLeaseIssuedAt :: LiveLease -> UTCTime
+liveLeaseIssuedAt = leaseIssuedAt . liveLease
+
+liveLeaseCounter :: LiveLease -> Int
+liveLeaseCounter = leaseCounter . liveLease
+
+liveLeaseTrust :: LiveLease -> Text
+liveLeaseTrust = leaseTrust . liveLease
 
 data LeaseWire = LeaseWire
   { wireRepository :: !Text
@@ -141,16 +196,16 @@ instance FromJSON LeaseWire where
       <*> value .: "issued_at" <*> value .: "expires_at"
       <*> value .: "counter" <*> value .: "released" <*> value .: "trust"
 
-activeLeases :: Repository -> TrustVerificationView -> IO [Lease]
+activeLeases :: Repository -> TrustVerificationView -> IO [LiveLease]
 activeLeases = activeLeasesWithEnv defaultHostEnv
 
-activeLeasesWithEnv :: HostEnv -> Repository -> TrustVerificationView -> IO [Lease]
+activeLeasesWithEnv :: HostEnv -> Repository -> TrustVerificationView -> IO [LiveLease]
 activeLeasesWithEnv env repo view = fst <$> activeLeasesWithCountWithEnv env repo view
 
-activeLeasesWithCount :: Repository -> TrustVerificationView -> IO ([Lease], Int)
+activeLeasesWithCount :: Repository -> TrustVerificationView -> IO ([LiveLease], Int)
 activeLeasesWithCount = activeLeasesWithCountWithEnv defaultHostEnv
 
-activeLeasesWithCountWithEnv :: HostEnv -> Repository -> TrustVerificationView -> IO ([Lease], Int)
+activeLeasesWithCountWithEnv :: HostEnv -> Repository -> TrustVerificationView -> IO ([LiveLease], Int)
 activeLeasesWithCountWithEnv env repo view = do
   documents <- readRefDocuments repo "refs/gremlin/leases/"
   leases <- forM documents $ \(refName, _oid, bytes) -> validateLease env view refName bytes
@@ -166,10 +221,10 @@ newtype LeaseCache = LeaseCache
 newLeaseCache :: IO LeaseCache
 newLeaseCache = LeaseCache <$> newMVar (Nothing, Map.empty)
 
-activeLeasesCached :: LeaseCache -> Repository -> TrustVerificationView -> IO [Lease]
+activeLeasesCached :: LeaseCache -> Repository -> TrustVerificationView -> IO [LiveLease]
 activeLeasesCached = activeLeasesCachedWithEnv defaultHostEnv
 
-activeLeasesCachedWithEnv :: HostEnv -> LeaseCache -> Repository -> TrustVerificationView -> IO [Lease]
+activeLeasesCachedWithEnv :: HostEnv -> LeaseCache -> Repository -> TrustVerificationView -> IO [LiveLease]
 activeLeasesCachedWithEnv env (LeaseCache cache) repo view = do
   leases <- modifyMVar cache $ \(basis, previous) -> do
     let state = trustViewState view
@@ -188,7 +243,7 @@ activeLeasesCachedWithEnv env (LeaseCache cache) repo view = do
     pure ((Just currentBasis, current), map (snd . snd) (Map.toAscList current))
   liveLeases env view leases
 
-liveLeases :: HostEnv -> TrustVerificationView -> [Lease] -> IO [Lease]
+liveLeases :: HostEnv -> TrustVerificationView -> [Lease] -> IO [LiveLease]
 liveLeases env view leases = do
   now <- hostNow env
   -- Keep the time-dependent validation live even for cached objects (for
@@ -196,27 +251,32 @@ liveLeases env view leases = do
   unless (all ((<= addUTCTime 300 now) . leaseIssuedAt) leases) $
     throwGremlinError ErrValidation "lease issue time is implausibly far in the future"
   let currentMembers = trustStateMembers (trustViewState view)
-  pure [lease | lease <- leases, not (leaseReleased lease), leaseExpiresAt lease > now,
-    Map.member (leaseFingerprint lease) currentMembers]
+  pure
+    [ LiveLease lease expiresAt
+    | lease <- leases
+    , LeaseStatusActive expiresAt <- [leaseStatus lease]
+    , expiresAt > now
+    , Map.member (leaseFingerprint lease) currentMembers
+    ]
 
 -- All live lease refs remain visible for diagnostics.  When disconnected
 -- replicas create competing claims, every replica elects the same advisory
 -- winner from the stable claimant identity rather than whichever ref it read
 -- first.
-claimState :: [Lease] -> Lease -> ClaimState
+claimState :: [LiveLease] -> LiveLease -> ClaimState
 claimState leases lease
   | length contenders <= 1 = ClaimActive
   | claimant winner == claimant lease = ClaimContestedWinner
   | otherwise = ClaimContestedLoser
  where
-  contenders = filter ((== leaseIssue lease) . leaseIssue) leases
+  contenders = filter ((== liveLeaseIssue lease) . liveLeaseIssue) leases
   winner = minimumBy (comparing claimant) contenders
-  claimant item = (leaseFingerprint item, leaseAgentId item)
+  claimant item = (liveLeaseFingerprint item, liveLeaseAgentId item)
 
-claimIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO Lease
+claimIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO LiveLease
 claimIssue = claimIssueWithEnv defaultHostEnv
 
-claimIssueWithEnv :: HostEnv -> Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO Lease
+claimIssueWithEnv :: HostEnv -> Repository -> TrustVerificationView -> Identity -> Text -> Text -> Int -> IO LiveLease
 claimIssueWithEnv env repo view identity agentId issueId durationSeconds = do
   ensureViewWriterCompatible view
   validateClaimIdentity agentId issueId
@@ -225,39 +285,41 @@ claimIssueWithEnv env repo view identity agentId issueId durationSeconds = do
   now <- hostNow env
   leases <- activeLeasesWithEnv env repo view
   let fingerprint = publicIdentityFingerprint (identityPublic identity)
-      own = [lease | lease <- leases, leaseIssue lease == issueId,
-        (leaseFingerprint lease, leaseAgentId lease) == (fingerprint, agentId)]
-      competing = [lease | lease <- leases, leaseIssue lease == issueId,
-        (leaseFingerprint lease, leaseAgentId lease) /= (fingerprint, agentId)]
+      own = [lease | lease <- leases, liveLeaseIssue lease == issueId,
+        (liveLeaseFingerprint lease, liveLeaseAgentId lease) == (fingerprint, agentId)]
+      competing = [lease | lease <- leases, liveLeaseIssue lease == issueId,
+        (liveLeaseFingerprint lease, liveLeaseAgentId lease) /= (fingerprint, agentId)]
   case competing of
     _ : _ | not (null own) -> do
-      let winner = minimumBy (comparing (\lease -> (leaseFingerprint lease, leaseAgentId lease)))
+      let winner = minimumBy (comparing (\lease -> (liveLeaseFingerprint lease, liveLeaseAgentId lease)))
             (own <> competing)
-      unless ((leaseFingerprint winner, leaseAgentId winner) == (fingerprint, agentId)) $
+      unless ((liveLeaseFingerprint winner, liveLeaseAgentId winner) == (fingerprint, agentId)) $
         throwGremlinError ErrClaimContested
-          ("claim is contested; the deterministic winner is " <> leaseAgentId winner)
+          ("claim is contested; the deterministic winner is " <> liveLeaseAgentId winner)
     competingLease : _ -> do
-      let winner = minimumBy (comparing (\lease -> (leaseFingerprint lease, leaseAgentId lease)))
+      let winner = minimumBy (comparing (\lease -> (liveLeaseFingerprint lease, liveLeaseAgentId lease)))
             (competingLease : drop 1 competing)
       throwGremlinError ErrClaimUnavailable
-        ("issue is already claimed by " <> leaseAgentId winner)
+        ("issue is already claimed by " <> liveLeaseAgentId winner)
     [] -> pure ()
   refName <- leaseRef issueId fingerprint agentId
   previous <- currentLeaseAt env repo view refName
   let counter = maybe 0 ((+ 1) . leaseCounter) previous
+      expiresAt = addUTCTime (fromIntegral durationSeconds) now
       wire = LeaseWire
         { wireRepository = trustStateRepository state
         , wireIssue = issueId
         , wireFingerprint = fingerprint
         , wireAgentId = agentId
         , wireIssuedAt = renderTime now
-        , wireExpiresAt = renderTime (addUTCTime (fromIntegral durationSeconds) now)
+        , wireExpiresAt = renderTime expiresAt
         , wireCounter = counter
         , wireReleased = False
         , wireTrust = trustStateId state
         }
       state = trustViewState view
-  writeLease repo identity refName wire
+  written <- writeLease repo identity refName wire
+  pure (LiveLease written (leaseExpiresAt written))
 
 releaseIssue :: Repository -> TrustVerificationView -> Identity -> Text -> Text -> IO Lease
 releaseIssue = releaseIssueWithEnv defaultHostEnv
@@ -381,9 +443,8 @@ wireToLease document LeaseWire {..} = do
     , leaseFingerprint = wireFingerprint
     , leaseAgentId = wireAgentId
     , leaseIssuedAt = issued
-    , leaseExpiresAt = expires
+    , leaseStatus = if wireReleased then LeaseStatusReleased issued else LeaseStatusActive expires
     , leaseCounter = wireCounter
-    , leaseReleased = wireReleased
     , leaseTrust = wireTrust
     }
 

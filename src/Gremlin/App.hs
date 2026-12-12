@@ -296,7 +296,7 @@ dispatchCommand env = \case
       , "active_claims" .= length leases
       , "lease_refs" .= totalLeaseRefs
       , "conflicts" .= conflicts
-      , "claims" .= map (leaseJsonWith leases) leases
+      , "claims" .= map (liveLeaseJsonWith leases) leases
       ]) warnings
   Doctor True True -> throwGremlinError ErrValidation "doctor --pre-commit and --repair cannot be combined"
   Doctor _ True -> runDoctorRepair env
@@ -785,7 +785,7 @@ runIssue env command = case command of
     anchors <- query database "SELECT path,snippet,predicate FROM issue_anchors WHERE issue_id=? ORDER BY path,snippet" [SqlText identifier]
     resolutions <- query database "SELECT event_id,actor,agent_id,forced,COALESCE(reason,''),failed_anchors,created_at FROM issue_resolutions WHERE issue_id=? ORDER BY created_at,event_id" [SqlText identifier]
     conflicts <- query database "SELECT event_id,operation,COALESCE(expected_revision,''),COALESCE(actual_revision,''),detail FROM conflicts WHERE entity_type='issue' AND entity_id=? ORDER BY event_id" [SqlText identifier]
-    claims <- filter ((== identifier) . leaseIssue) <$> activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
+    claims <- filter ((== identifier) . liveLeaseIssue) <$> activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
     emit env (issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims)
   IssueEdit reference title body bodyFile status force -> withMutationIdentity env $ \wrepo identity context database -> do
     let repo = writableRepository wrepo
@@ -815,7 +815,7 @@ runIssue env command = case command of
       , "updated" .= True
       , "status" .= statusValue
       , "claim_renewed" .= isJust renewed
-      , "claim" .= fmap leaseJson renewed
+      , "claim" .= fmap liveLeaseJson renewed
       ]) warnings
   IssueComment reference bodyOption file -> withMutationIdentity env $ \wrepo identity context database -> do
     let repo = writableRepository wrepo
@@ -832,7 +832,7 @@ runIssue env command = case command of
       , "issue_id" .= identifier
       , "agent_id" .= globalAgentId options
       , "claim_renewed" .= isJust renewed
-      , "claim" .= fmap leaseJson renewed
+      , "claim" .= fmap liveLeaseJson renewed
       ])
   IssueClaim requested duration -> withLockedContext env $ \wrepo identity context database -> do
     let repo = writableRepository wrepo
@@ -853,7 +853,7 @@ runIssue env command = case command of
       [[SqlText _]] -> pure ()
       _ -> throwGremlinError ErrInternal "invalid issue projection"
     lease <- claimIssueWithEnv (envHost env) repo (trustVerificationView context) identity agent identifier duration
-    emit env (leaseJson lease)
+    emit env (liveLeaseJson lease)
   IssueRelease reference force -> withLockedContext env $ \wrepo identity context database -> do
     let repo = writableRepository wrepo
         options = envOptions env
@@ -883,7 +883,7 @@ runIssue env command = case command of
       [ "id" .= identifier
       , "updated" .= True
       , "claim_renewed" .= isJust renewed
-      , "claim" .= fmap leaseJson renewed
+      , "claim" .= fmap liveLeaseJson renewed
       ]) warnings
   IssueLink add reference rawRelation target force -> withMutationIdentity env $ \wrepo identity context database -> do
     let repo = writableRepository wrepo
@@ -914,7 +914,7 @@ runIssue env command = case command of
       , "target" .= targetId
       , "updated" .= True
       , "claim_renewed" .= isJust renewed
-      , "claim" .= fmap leaseJson renewed
+      , "claim" .= fmap liveLeaseJson renewed
       ]) warnings
   IssueResolve reference force reason -> do
     when (force && maybe True Text.null reason) (throwGremlinError ErrValidation "--reason is required with --force")
@@ -958,7 +958,7 @@ runIssue env command = case command of
       [ "id" .= identifier
       , "updated" .= True
       , "claim_renewed" .= isJust renewed
-      , "claim" .= fmap leaseJson renewed
+      , "claim" .= fmap liveLeaseJson renewed
       ]) warnings
   IssueArchive archive references status before dryRun ->
     runIssueArchive env archive references status before dryRun
@@ -975,7 +975,7 @@ runIssue env command = case command of
     unless (status `elem` ["done", "cancelled"]) $
       throwGremlinError ErrValidation "an issue cannot be removed unless it is done or cancelled"
     leases <- activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
-    when (any ((== identifier) . leaseIssue) leases) $
+    when (any ((== identifier) . liveLeaseIssue) leases) $
       throwGremlinError ErrValidation "a claimed issue cannot be removed; release its claim first"
     cfg <- loadRepoConfig database
     warnings <- evaluatePendingHealth cfg repo context database force (virtRemove identifier)
@@ -1083,7 +1083,7 @@ runIssueArchive env archive references status before dryRun
       _ -> throwGremlinError ErrInternal "invalid issue archive projection"
     leases <- activeLeasesWithEnv (envHost env) repo (trustVerificationView context)
     let claimed = [identifier | identifier <- identifiers,
-          any ((== identifier) . leaseIssue) leases]
+          any ((== identifier) . liveLeaseIssue) leases]
     when (archive && not (null claimed)) $ throwGremlinError ErrValidation
       ("claimed issues cannot be archived: " <>
        Text.intercalate ", " claimed)
@@ -1842,7 +1842,7 @@ listIssues database status tagFilterValue archives readyOnly claimed limit = que
 
 readyIssues :: HostEnv -> Repository -> TrustContext -> Database -> TagFilter -> Maybe Int -> IO [[SqlValue]]
 readyIssues hostEnv repo context database tagFilterValue limit = do
-  claimed <- map leaseIssue <$> activeLeasesWithEnv hostEnv repo (trustVerificationView context)
+  claimed <- map liveLeaseIssue <$> activeLeasesWithEnv hostEnv repo (trustVerificationView context)
   listIssues database (Just "ready") tagFilterValue ExcludeArchived True claimed limit
 
 loadBulkIssueMetadata
@@ -1850,7 +1850,7 @@ loadBulkIssueMetadata
   -> Repository
   -> TrustContext
   -> Database
-  -> IO (Map.Map Text [Text], Map.Map Text [[SqlValue]], Map.Map Text [[SqlValue]], Map.Map Text [Lease], [Lease], Map.Map Text Int)
+  -> IO (Map.Map Text [Text], Map.Map Text [[SqlValue]], Map.Map Text [[SqlValue]], Map.Map Text [LiveLease], [LiveLease], Map.Map Text Int)
 loadBulkIssueMetadata hostEnv repo context database = do
   tagRows <- query database "SELECT issue_id,tag FROM issue_tags ORDER BY issue_id,tag" []
   relRows <- query database "SELECT source_id,kind,target_id FROM issue_relations ORDER BY source_id,kind,target_id" []
@@ -1861,7 +1861,7 @@ loadBulkIssueMetadata hostEnv repo context database = do
         [(src, [[SqlText kind, SqlText dst]]) | [SqlText src, SqlText kind, SqlText dst] <- relRows]
       incomingByIssue = Map.fromListWith (<>)
         [(dst, [[SqlText kind, SqlText src]]) | [SqlText src, SqlText kind, SqlText dst] <- relRows]
-      claimsByIssue = Map.fromListWith (<>) [(leaseIssue l, [l]) | l <- leases]
+      claimsByIssue = Map.fromListWith (<>) [(liveLeaseIssue l, [l]) | l <- leases]
       impacts = computeUnblocksCounts graph
   pure (tagsByIssue, outgoingByIssue, incomingByIssue, claimsByIssue, leases, impacts)
 
@@ -1869,8 +1869,8 @@ enrichIssueJson
   :: Map.Map Text [Text]
   -> Map.Map Text [[SqlValue]]
   -> Map.Map Text [[SqlValue]]
-  -> Map.Map Text [Lease]
-  -> [Lease]
+  -> Map.Map Text [LiveLease]
+  -> [LiveLease]
   -> Map.Map Text Int
   -> [Text]
   -> [SqlValue]
@@ -1883,7 +1883,7 @@ enrichIssueJson tagsByIssue outgoingByIssue incomingByIssue claimsByIssue allLea
         , "relations" .=
             (map (relationJson "outgoing" "target_id") (Map.findWithDefault [] iid outgoingByIssue) <>
              map (relationJson "incoming" "source_id") (Map.findWithDefault [] iid incomingByIssue))
-        , "claims" .= map (leaseJsonWith allLeases) (Map.findWithDefault [] iid claimsByIssue)
+        , "claims" .= map (liveLeaseJsonWith allLeases) (Map.findWithDefault [] iid claimsByIssue)
         , "unblocks_count" .= Map.findWithDefault 0 iid impacts
         ]
   in object (base <> extra)
@@ -2093,7 +2093,7 @@ requireAgentId options = case globalAgentId options of
   Just value | not (Text.null (Text.strip value)) -> pure value
   _ -> throwGremlinError ErrValidation "claims require a non-empty --agent-id or GREMLIN_AGENT_ID"
 
-renewOwnClaim :: AppEnv -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe Lease)
+renewOwnClaim :: AppEnv -> Repository -> TrustContext -> Identity -> Text -> IO (Maybe LiveLease)
 renewOwnClaim env repo context identity identifier = do
   case globalAgentId (envOptions env) of
     Nothing -> pure Nothing
@@ -2101,8 +2101,8 @@ renewOwnClaim env repo context identity identifier = do
       let view = trustVerificationView context
       leases <- activeLeasesWithEnv (envHost env) repo view
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
-          held = find (\lease -> leaseIssue lease == identifier &&
-            leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
+          held = find (\lease -> liveLeaseIssue lease == identifier &&
+            liveLeaseFingerprint lease == fingerprint && liveLeaseAgentId lease == agent) leases
       case held of
         Just lease | claimState leases lease /= ClaimContestedLoser ->
           Just <$> claimIssueWithEnv (envHost env) repo view identity agent identifier 7200
@@ -2116,18 +2116,15 @@ releaseOwnClaim env repo context identity identifier = do
       let view = trustVerificationView context
       leases <- activeLeasesWithEnv (envHost env) repo view
       let fingerprint = publicIdentityFingerprint (identityPublic identity)
-          held = any (\lease -> leaseIssue lease == identifier &&
-            leaseFingerprint lease == fingerprint && leaseAgentId lease == agent) leases
+          held = any (\lease -> liveLeaseIssue lease == identifier &&
+            liveLeaseFingerprint lease == fingerprint && liveLeaseAgentId lease == agent) leases
       if held then Just <$> releaseIssueWithEnv (envHost env) repo view identity agent identifier else pure Nothing
 
 timestamp :: AppEnv -> IO Text
 timestamp env = utcTimestampWithEnv (envHost env)
 
 leaseJson :: Lease -> Value
-leaseJson = leaseJsonWith []
-
-leaseJsonWith :: [Lease] -> Lease -> Value
-leaseJsonWith leases lease = object $
+leaseJson lease = object
   [ "id" .= leaseId lease
   , "issue" .= leaseIssue lease
   , "agent_id" .= leaseAgentId lease
@@ -2136,7 +2133,26 @@ leaseJsonWith leases lease = object $
   , "expires_at" .= renderUtc (leaseExpiresAt lease)
   , "counter" .= leaseCounter lease
   , "released" .= leaseReleased lease
-  ] <> if null leases then [] else ["state" .= claimStateText (claimState leases lease)]
+  ]
+ where
+  renderUtc = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"
+
+liveLeaseJson :: LiveLease -> Value
+liveLeaseJson = leaseJson . liveLease
+
+liveLeaseJsonWith :: [LiveLease] -> LiveLease -> Value
+liveLeaseJsonWith leases lease =
+  let base = liveLease lease
+  in object $
+    [ "id" .= leaseId base
+    , "issue" .= leaseIssue base
+    , "agent_id" .= leaseAgentId base
+    , "fingerprint" .= leaseFingerprint base
+    , "issued_at" .= renderUtc (leaseIssuedAt base)
+    , "expires_at" .= renderUtc (liveLeaseExpiresAt lease)
+    , "counter" .= leaseCounter base
+    , "released" .= False
+    ] <> if null leases then [] else ["state" .= claimStateText (claimState leases lease)]
  where
   renderUtc = Text.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"
 
@@ -2221,7 +2237,7 @@ issueListFields = ["id", "title", "status", "updated_at", "archived_at"]
 
 issueDetailsJson
   :: [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]]
-  -> [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]] -> [Lease] -> Value
+  -> [[SqlValue]] -> [[SqlValue]] -> [[SqlValue]] -> [LiveLease] -> Value
 issueDetailsJson rows tags comments outgoing incoming anchors resolutions conflicts claims = case rows of
   [[SqlText identifier, _, _, _, _, _, _, _, _, _, SqlText removedAt,
     SqlText reason, SqlText actor, agentId]] -> object
@@ -2257,7 +2273,7 @@ issueDetailsJson rows tags comments outgoing incoming anchors resolutions confli
       , "source_anchors" .= rowsJson ["path", "snippet", "predicate"] anchors
       , "resolutions" .= rowsJson ["event_id", "actor", "agent_id", "forced", "reason", "failed_anchors", "created_at"] resolutions
       , "conflicts" .= rowsJson ["event_id", "operation", "expected_revision", "actual_revision", "detail"] conflicts
-      , "claims" .= map (leaseJsonWith claims) claims
+      , "claims" .= map (liveLeaseJsonWith claims) claims
       ]
   _ -> object ["error" .= ("invalid issue projection" :: Text)]
 
